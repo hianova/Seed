@@ -1,0 +1,210 @@
+namespace v50_arm64_edge_cases
+
+// Comprehensive ARM64 backend vs SDAG interpreter parity regression suite.
+// Exercises every corner case audited in compiler/seed_emit_arm64.c.
+
+pub struct Odd5 {
+    a: u32,
+    b: u8,
+}
+
+pub fn match_neg(x: i64) -> u64 {
+    match x {
+        -1 => 101,
+        -42 => 202,
+        0 => 303,
+        _ => 999,
+    }
+}
+
+pub fn match_fin3(tag: Fin<3>, base: u64) -> u64 {
+    match tag {
+        0 => base wrap+ 11,
+        1 => base wrap+ 22,
+        2 => base wrap+ 33,
+    }
+}
+
+pub fn match_bool_val(flag: bool) -> u64 {
+    match flag {
+        true => 7,
+        false => 3,
+    }
+}
+
+pub fn step_dyn_where(lim: u64, stop: u64) -> u64 {
+    let mut acc: u64 = 0
+    step(10, lim) i where acc < stop {
+        acc = acc wrap+ (i wrap+ 1)
+    }
+    acc
+}
+
+pub fn deep_temps(x: u64) -> u64 {
+    let a = (x wrap+ 1) wrap+ (x wrap+ 2)
+    let b = (x wrap+ 3) wrap+ (x wrap+ 4)
+    ((((a wrap+ b) wrap+ ((x wrap+ 5) wrap+ (x wrap+ 6))) wrap+ (((x wrap+ 7) wrap+ (x wrap+ 8)) wrap+ ((x wrap+ 9) wrap+ (x wrap+ 10)))) ^ (((x wrap+ 11) wrap+ (x wrap+ 12)) wrap+ ((x wrap+ 13) wrap+ (x wrap+ 14))))
+}
+
+pub fn slice_edge_ops() -> u64 {
+    let mut a: Arena<16>
+    let mut b: Arena<16>
+    let mut s: Slice<u8> = slice_of(a, 16)
+    let mut d: Slice<u8> = slice_of(b, 16)
+
+    // Store & wrap-around OOB bounds checks (off near UINT64_MAX)
+    let w_ok: u64 = slice_store_u32_le(s, 0, 0x04030201)
+    let w_wrap1: u64 = slice_store_u32_le(s, 0xFFFFFFFFFFFFFFFE, 0xDEADBEEF)
+    let w_wrap2: u64 = slice_store_u32_le(s, 0xFFFFFFFFFFFFFFFF, 0xDEADBEEF)
+    let r_wrap32: u64 = slice_load_u32_le(s, 0xFFFFFFFFFFFFFFFE)
+    let r_wrap64: u64 = slice_load_u64_le(s, 0xFFFFFFFFFFFFFFFA)
+    let r_ok: u64 = slice_load_u32_le(s, 0)
+
+    // slice_copy exact, clamped dst/src, zero-len, OOB wrap
+    let c1: u64 = slice_copy(d, 0, s, 0, 4)
+    let c2: u64 = slice_copy(d, 14, s, 0, 8)
+    let c3: u64 = slice_copy(d, 8, s, 14, 8)
+    let c4: u64 = slice_copy(d, 0, s, 0, 0)
+    let c5: u64 = slice_copy(d, 0xFFFFFFFFFFFFFFFF, s, 0, 4)
+    let c6: u64 = slice_copy(d, 0, s, 0xFFFFFFFFFFFFFFFF, 4)
+    let d0: u64 = slice_load_u32_le(d, 0)
+
+    // Overlapping forward copy matches seed_interp.c & seed_emit_c17.c
+    s[0] = 1
+    s[1] = 2
+    s[2] = 3
+    s[3] = 4
+    let co: u64 = slice_copy(s, 1, s, 0, 4)
+    let ov: u64 = s[1] wrap+ s[2] wrap+ s[3] wrap+ s[4]
+
+    (w_ok wrap+ w_wrap1 wrap+ w_wrap2 wrap+ r_wrap32 wrap+ r_wrap64 wrap+
+     c1 wrap+ c2 wrap+ c3 wrap+ c4 wrap+ c5 wrap+ c6 wrap+ co wrap+ ov) ^ (r_ok ^ d0)
+}
+
+pub fn large_arena_check() -> u64 {
+    let mut big: Arena<4200>
+    let mut s: Slice<u8> = slice_of(big, 4200)
+    let z0: u64 = s[0]
+    let z1: u64 = s[4199]
+    s[4100] = 0x5A
+    let v: u64 = s[4100]
+    z0 wrap+ z1 wrap+ v
+}
+
+pub fn odd_struct_check(a0: u64, b0: u64) -> u64 {
+    let st: Odd5 = Odd5 { a: a0, b: b0 }
+    st.a wrap+ st.b
+}
+
+test "arm64_cmp_signed_unsigned" {
+    let imin: i64 = -9223372036854775807 - 1
+    let imax: i64 = 9223372036854775807
+    let umax: u64 = 0xFFFFFFFFFFFFFFFF
+    let zero_u: u64 = 0
+    assert_eq(imin < 0, true)
+    assert_eq(imin < imax, true)
+    assert_eq(imax > imin, true)
+    assert_eq(imin <= imin, true)
+    assert_eq(imax >= 0, true)
+    assert_eq(umax > zero_u, true)
+    assert_eq(zero_u < umax, true)
+    assert_eq(umax >= umax, true)
+    assert_eq(umax <= zero_u, false)
+}
+
+test "arm64_sat_and_neg" {
+    let imin: i64 = -9223372036854775807 - 1
+    let imax: i64 = 9223372036854775807
+    assert_eq(imax sat+ 1, imax)
+    assert_eq(imax sat+ imax, imax)
+    assert_eq(imin sat- 1, imin)
+    assert_eq(imin sat- imax, imin)
+    assert_eq(0 sat- imin, imax)
+    assert_eq(imin sat- imin, 0)
+    assert_eq(imax sat- (-1), imax)
+    assert_eq(-imin, imin)
+    assert_eq(imin sat+ imax, -1)
+}
+
+pub fn shift_dyn(x: u64, k: u64) -> u64 {
+    (x << k)
+}
+
+pub fn shr_dyn(x: u64, k: u64) -> u64 {
+    (x >> k)
+}
+
+pub fn ashr_dyn(x: i64, k: u64) -> i64 {
+    ashr(x, k)
+}
+
+pub fn rotl_dyn(x: u64, k: u64) -> u64 {
+    rotl(x, k)
+}
+
+pub fn rotr_dyn(x: u64, k: u64) -> u64 {
+    rotr(x, k)
+}
+
+pub fn mul_shr_dyn(a: i64, b: i64, k: u64) -> i64 {
+    mul_shr(a, b, k)
+}
+
+test "arm64_shifts_bits_mulshr" {
+    let imin: i64 = -9223372036854775807 - 1
+    let umax: u64 = 0xFFFFFFFFFFFFFFFF
+    let sh64: u64 = 64
+    let sh128: u64 = 128
+    assert_eq(shift_dyn(1, 0), 1)
+    assert_eq(shift_dyn(1, 63), 0x8000000000000000)
+    assert_eq(shift_dyn(1, sh64), 1)
+    assert_eq(shr_dyn(0x8000000000000000, 0), 0x8000000000000000)
+    assert_eq(shr_dyn(0x8000000000000000, 63), 1)
+    assert_eq(shr_dyn(0x8000000000000000, sh64), 0x8000000000000000)
+    assert_eq(ashr_dyn(imin, 0), imin)
+    assert_eq(ashr_dyn(imin, 63), umax)
+    assert_eq(ashr_dyn(imin, sh64), imin)
+    assert_eq(rotl_dyn(0x8000000000000001, 1), 3)
+    assert_eq(rotl_dyn(42, 0), 42)
+    assert_eq(rotl_dyn(42, sh64), 42)
+    assert_eq(rotr_dyn(3, 1), 0x8000000000000001)
+    assert_eq(rotr_dyn(42, 0), 42)
+    assert_eq(rotr_dyn(42, sh64), 42)
+    assert_eq(sym_shr(-7, 0), -7)
+    assert_eq(sym_shr(-7, 1), -4)
+    assert_eq(sym_shr(-1, 63), 0)
+    assert_eq(sym_shr(imin, 63), -1)
+    assert_eq(sym_shr(imin, 1), 0xC000000000000000)
+    assert_eq(mul_shr_dyn(imin, imin, 0), 0)
+    assert_eq(mul_shr_dyn(imin, imin, 63), 0x8000000000000000)
+    assert_eq(mul_shr_dyn(imin, imin, 64), 0x4000000000000000)
+    assert_eq(mul_shr_dyn(imin, imin, 126), 1)
+    assert_eq(mul_shr_dyn(imin, imin, 127), 0)
+    assert_eq(mul_shr_dyn(imin, imin, sh128), 0)
+    assert_eq(clz(0), 64)
+    assert_eq(clz(umax), 0)
+    assert_eq(ctz(0), 64)
+    assert_eq(ctz(umax), 0)
+    assert_eq(popcnt(0), 0)
+    assert_eq(popcnt(umax), 64)
+}
+
+test "arm64_match_step_slice_frame" {
+    assert_eq(match_neg(-1), 101)
+    assert_eq(match_neg(-42), 202)
+    assert_eq(match_neg(0), 303)
+    assert_eq(match_neg(7), 999)
+    assert_eq(match_fin3(0, 100), 111)
+    assert_eq(match_fin3(1, 100), 122)
+    assert_eq(match_fin3(2, 100), 133)
+    assert_eq(match_bool_val(true), 7)
+    assert_eq(match_bool_val(false), 3)
+    assert_eq(step_dyn_where(4, 100), 10)
+    assert_eq(step_dyn_where(20, 100), 55)
+    assert_eq(step_dyn_where(0, 100), 0)
+    assert_eq(step_dyn_where(10, 6), 6)
+    assert_eq(slice_edge_ops(), 20)
+    assert_eq(large_arena_check(), 0x5A)
+    assert_eq(odd_struct_check(0x12345678, 0xAB), 0x12345723)
+    assert_eq(deep_temps(1), 65 ^ 54)
+}

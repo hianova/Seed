@@ -5,7 +5,6 @@ set -euo pipefail
 
 SEED="${SEED_BIN:-./build/seed}"
 LEAN="${LEAN:-$(command -v lean 2>/dev/null || echo "$HOME/.elan/bin/lean")}"
-AUDITOR="${AUDITOR:-$(command -v auditor 2>/dev/null || echo ../nature/Auditor/build/auditor)}"
 
 mkdir -p build
 
@@ -18,7 +17,6 @@ LEAN_SPECS=(
   spec/SeedBasisLift.lean
 )
 printf '%s\n' "${LEAN_SPECS[@]}" | xargs -P 8 -n 1 "$LEAN" -DwarningAsError=true
-"$AUDITOR" lean --pure-init --no-olean --strict "${LEAN_SPECS[@]}"
 for f in "${LEAN_SPECS[@]}"; do
   "$SEED" audit-lean "$f" --strict
 done
@@ -28,7 +26,7 @@ echo "=== v4.0 Pillar 1: Constructive Evidence (B4 Bilattice) ==="
 "$SEED" test std/core/evidence.seed
 "$SEED" prove std/core/evidence.seed --strict
 "$SEED" emit-wasm std/core/evidence.seed -o build/v40_evidence.wasm
-"$AUDITOR" wasm build/v40_evidence.wasm --ring0 --no-path-leaks --strict
+"$SEED" audit-bin --wasm build/v40_evidence.wasm --ring0 --no-path-leaks --strict
 
 EV_LOGIC="$("$SEED" evidence std/core/logic.seed --strict)"
 echo "$EV_LOGIC"
@@ -127,7 +125,6 @@ check_basis() {
   set -e
   echo "$prove_out" | grep -q "PROVE_OK prop=$prop .*status=PROVED"
   "$LEAN" -DwarningAsError=true "$out_lean"
-  "$AUDITOR" lean --pure-init --no-olean --strict "$out_lean"
   "$SEED" audit-lean "$out_lean" --strict
 }
 

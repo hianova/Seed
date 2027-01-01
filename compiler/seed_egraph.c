@@ -7,9 +7,8 @@
  * ============================================================================
  * Bounded Equality Saturation directly over 16 B De Bruijn SDAG expression
  * nodes (pure side-effect-free subexpressions only; preserves Secret<T> taint
- * and pod_abi_hash). Extracts the global minimum-cost DAG under a joint
- * pure-integer INFO x Phase cost function and emits a Pure-Init Lean 4
- * equivalence certificate covering every fired rewrite rule.
+ * and pod_abi_hash). Unifies `seed opt` (default cost + Lean 4 certificate)
+ * and `seed project` (multi-profile E-Class SSOT projection: gpr/wasm/gpu/arm64).
  *
  * Strictly zero heap, zero float, unsigned indices/counters (NSW findings=0).
  * ============================================================================ */
@@ -18,6 +17,17 @@
 #define EG_MAX_CLASSES 2048U
 #define EG_MAX_LOCALS  64U
 #define EG_MAX_FUEL    16U
+#define EG_INF_COST    UINT64_C(0x00FFFFFFFFFFFFFF)
+#define EG_INF_LIMIT   UINT64_C(0x000FFFFFFFFFFFFF)
+
+typedef enum {
+    EG_PROF_DEFAULT = 0,
+    EG_PROF_GPR     = 1,
+    EG_PROF_WASM    = 2,
+    EG_PROF_GPU     = 3,
+    EG_PROF_ARM64   = 4,
+    EG_PROF_ALL     = 5
+} eg_profile_t;
 
 /* Rule bit IDs for Lean 4 equivalence certificate */
 #define EG_RULE_MUL_POW2_SHL   0U
@@ -65,6 +75,8 @@ static uint32_t g_eg_class_head[EG_MAX_CLASSES];
 static uint32_t g_eg_class_cnt;
 static uint32_t g_eg_best_node[EG_MAX_CLASSES];
 static uint64_t g_eg_best_cost[EG_MAX_CLASSES];
+static uint32_t g_eg_best_depth[EG_MAX_CLASSES];
+static uint64_t g_eg_best_work[EG_MAX_CLASSES];
 static uint32_t g_eg_local_ec[EG_MAX_LOCALS];
 static uint8_t g_eg_local_has[EG_MAX_LOCALS];
 static uint32_t g_eg_local_ver[EG_MAX_LOCALS];
@@ -81,7 +93,9 @@ static void eg_reset(void) {
         g_eg_parent[i] = i;
         g_eg_class_head[i] = UINT32_C(0xFFFFFFFF);
         g_eg_best_node[i] = UINT32_C(0xFFFFFFFF);
-        g_eg_best_cost[i] = UINT64_C(0x00FFFFFFFFFFFFFF);
+        g_eg_best_cost[i] = EG_INF_COST;
+        g_eg_best_depth[i] = 0U;
+        g_eg_best_work[i] = EG_INF_COST;
     }
     for (uint32_t i = 0U; i < EG_MAX_LOCALS; ++i) {
         g_eg_local_ec[i] = 0U;
@@ -128,6 +142,22 @@ static bool eg_is_pure_un(uint8_t op) {
            op == (uint8_t)SEED_OP_SUPERPOS_UNIFORM;
 }
 
+static bool eg_is_mul_op(uint8_t op) {
+    return op == (uint8_t)SEED_OP_MUL || op == (uint8_t)SEED_OP_MUL_WRAP;
+}
+
+static bool eg_is_add_op(uint8_t op) {
+    return op == (uint8_t)SEED_OP_ADD || op == (uint8_t)SEED_OP_ADD_WRAP;
+}
+
+static uint8_t eg_matching_add(uint8_t mul_op) {
+    return (mul_op == (uint8_t)SEED_OP_MUL) ? (uint8_t)SEED_OP_ADD : (uint8_t)SEED_OP_ADD_WRAP;
+}
+
+static uint8_t eg_matching_mul(uint8_t add_op) {
+    return (add_op == (uint8_t)SEED_OP_ADD) ? (uint8_t)SEED_OP_MUL : (uint8_t)SEED_OP_MUL_WRAP;
+}
+
 static uint32_t eg_add_node(uint8_t op, uint8_t flags, uint16_t slot_idx,
                             uint32_t a, uint32_t b, uint32_t c) {
     if (!eg_is_leaf_raw(op)) {
@@ -137,6 +167,9 @@ static uint32_t eg_add_node(uint8_t op, uint8_t flags, uint16_t slot_idx,
         }
         if (op == (uint8_t)SEED_OP_SELECT) {
             c = eg_find(c);
+        }
+        if (op == (uint8_t)SEED_OP_SUPERPOS_UNIFORM) {
+            b = eg_find(b);
         }
     }
     uint32_t ver = (op == (uint8_t)SEED_OP_BVAR && a < EG_MAX_LOCALS) ? g_eg_local_ver[a] : 0U;
@@ -237,8 +270,98 @@ static bool eg_pow2_log2(uint64_t v, uint32_t *out_k) {
     return true;
 }
 
-/* Joint INFO x Phase cost function (pure u64, zero float) */
-static uint64_t eg_op_cost(uint8_t op) {
+/* Unified hardware cost models (pure u32/u64, zero float) */
+static uint64_t eg_op_cost_prof(eg_profile_t prof, uint8_t op) {
+    if (prof == EG_PROF_GPR) {
+        if (eg_is_leaf_raw(op) && op != EG_OP_OPAQUE) return UINT64_C(1);
+        if (op == EG_OP_OPAQUE) return UINT64_C(8);
+        if (op == (uint8_t)SEED_OP_ADD || op == (uint8_t)SEED_OP_ADD_WRAP ||
+            op == (uint8_t)SEED_OP_SUB || op == (uint8_t)SEED_OP_SUB_WRAP ||
+            op == (uint8_t)SEED_OP_BXOR || op == (uint8_t)SEED_OP_SHL ||
+            op == (uint8_t)SEED_OP_SHR || op == (uint8_t)SEED_OP_ASHR ||
+            op == (uint8_t)SEED_OP_BNOT || op == (uint8_t)SEED_OP_NEG ||
+            op == (uint8_t)SEED_OP_ROTL || op == (uint8_t)SEED_OP_ROTR) {
+            return UINT64_C(2);
+        }
+        if (op == (uint8_t)SEED_OP_BAND || op == (uint8_t)SEED_OP_BOR) return UINT64_C(3);
+        if (op == (uint8_t)SEED_OP_SELECT) return UINT64_C(8);
+        if (eg_is_mul_op(op) || op == (uint8_t)SEED_OP_CONVOLVE) return UINT64_C(20);
+        if (op == (uint8_t)SEED_OP_FWHT_STEP || op == (uint8_t)SEED_OP_LIFT3_FWD ||
+            op == (uint8_t)SEED_OP_LIFT3_INV || op == (uint8_t)SEED_OP_SUPERPOS_UNIFORM ||
+            op == (uint8_t)SEED_OP_SUPERPOS_PROJ) {
+            return UINT64_C(36);
+        }
+        return UINT64_C(10);
+    }
+    if (prof == EG_PROF_WASM) {
+        if (eg_is_leaf_raw(op) && op != EG_OP_OPAQUE) return UINT64_C(2);
+        if (op == EG_OP_OPAQUE) return UINT64_C(8);
+        if (eg_is_mul_op(op)) return UINT64_C(3);
+        if (op == (uint8_t)SEED_OP_ADD || op == (uint8_t)SEED_OP_ADD_WRAP ||
+            op == (uint8_t)SEED_OP_SUB || op == (uint8_t)SEED_OP_SUB_WRAP ||
+            op == (uint8_t)SEED_OP_BXOR || op == (uint8_t)SEED_OP_BNOT ||
+            op == (uint8_t)SEED_OP_NEG) {
+            return UINT64_C(5);
+        }
+        if (op == (uint8_t)SEED_OP_SHL || op == (uint8_t)SEED_OP_SHR ||
+            op == (uint8_t)SEED_OP_ASHR || op == (uint8_t)SEED_OP_BAND ||
+            op == (uint8_t)SEED_OP_BOR || op == (uint8_t)SEED_OP_ROTL ||
+            op == (uint8_t)SEED_OP_ROTR) {
+            return UINT64_C(6);
+        }
+        if (op == (uint8_t)SEED_OP_SELECT) return UINT64_C(8);
+        if (op == (uint8_t)SEED_OP_CONVOLVE) return UINT64_C(24);
+        if (op == (uint8_t)SEED_OP_FWHT_STEP || op == (uint8_t)SEED_OP_LIFT3_FWD ||
+            op == (uint8_t)SEED_OP_LIFT3_INV || op == (uint8_t)SEED_OP_SUPERPOS_UNIFORM ||
+            op == (uint8_t)SEED_OP_SUPERPOS_PROJ) {
+            return UINT64_C(36);
+        }
+        return UINT64_C(10);
+    }
+    if (prof == EG_PROF_GPU) {
+        if (eg_is_leaf_raw(op) && op != EG_OP_OPAQUE) return UINT64_C(1);
+        if (op == EG_OP_OPAQUE) return UINT64_C(8);
+        if (op == (uint8_t)SEED_OP_ADD || op == (uint8_t)SEED_OP_ADD_WRAP ||
+            op == (uint8_t)SEED_OP_SUB || op == (uint8_t)SEED_OP_SUB_WRAP ||
+            op == (uint8_t)SEED_OP_BXOR || op == (uint8_t)SEED_OP_BAND ||
+            op == (uint8_t)SEED_OP_BOR || op == (uint8_t)SEED_OP_BNOT ||
+            op == (uint8_t)SEED_OP_NEG || op == (uint8_t)SEED_OP_SHL ||
+            op == (uint8_t)SEED_OP_SHR || op == (uint8_t)SEED_OP_ASHR ||
+            op == (uint8_t)SEED_OP_ROTL || op == (uint8_t)SEED_OP_ROTR) {
+            return UINT64_C(2);
+        }
+        if (eg_is_mul_op(op)) return UINT64_C(4);
+        if (op == (uint8_t)SEED_OP_SELECT) return UINT64_C(6);
+        if (op == (uint8_t)SEED_OP_CONVOLVE) return UINT64_C(16);
+        if (op == (uint8_t)SEED_OP_FWHT_STEP || op == (uint8_t)SEED_OP_LIFT3_FWD ||
+            op == (uint8_t)SEED_OP_LIFT3_INV || op == (uint8_t)SEED_OP_SUPERPOS_UNIFORM ||
+            op == (uint8_t)SEED_OP_SUPERPOS_PROJ) {
+            return UINT64_C(24);
+        }
+        return UINT64_C(8);
+    }
+    if (prof == EG_PROF_ARM64) {
+        if (eg_is_leaf_raw(op) && op != EG_OP_OPAQUE) return UINT64_C(1);
+        if (op == EG_OP_OPAQUE) return UINT64_C(6);
+        if (op == (uint8_t)SEED_OP_ADD || op == (uint8_t)SEED_OP_ADD_WRAP ||
+            op == (uint8_t)SEED_OP_SUB || op == (uint8_t)SEED_OP_SUB_WRAP ||
+            op == (uint8_t)SEED_OP_BXOR || op == (uint8_t)SEED_OP_BAND ||
+            op == (uint8_t)SEED_OP_BOR || op == (uint8_t)SEED_OP_BNOT ||
+            op == (uint8_t)SEED_OP_NEG || op == (uint8_t)SEED_OP_SHL ||
+            op == (uint8_t)SEED_OP_SHR || op == (uint8_t)SEED_OP_ASHR ||
+            op == (uint8_t)SEED_OP_ROTL || op == (uint8_t)SEED_OP_ROTR) {
+            return UINT64_C(2);
+        }
+        if (op == (uint8_t)SEED_OP_SELECT) return UINT64_C(3);
+        if (eg_is_mul_op(op)) return UINT64_C(4);
+        if (op == (uint8_t)SEED_OP_CONVOLVE || op == (uint8_t)SEED_OP_FWHT_STEP ||
+            op == (uint8_t)SEED_OP_LIFT3_FWD || op == (uint8_t)SEED_OP_LIFT3_INV ||
+            op == (uint8_t)SEED_OP_SUPERPOS_UNIFORM || op == (uint8_t)SEED_OP_SUPERPOS_PROJ) {
+            return UINT64_C(20);
+        }
+        return UINT64_C(6);
+    }
+    /* EG_PROF_DEFAULT: Joint INFO x Phase cost function */
     if (op == (uint8_t)SEED_OP_CONST || op == (uint8_t)SEED_OP_BOOL ||
         op == (uint8_t)SEED_OP_BVAR || op == (uint8_t)SEED_OP_FN_REF) {
         return UINT64_C(2);
@@ -263,6 +386,63 @@ static uint64_t eg_op_cost(uint8_t op) {
         return UINT64_C(36);
     }
     return UINT64_C(12);
+}
+
+static uint32_t eg_op_gpu_depth(uint8_t op) {
+    if (eg_is_leaf_raw(op) && op != EG_OP_OPAQUE) return 0U;
+    if (op == EG_OP_OPAQUE) return 2U;
+    if (op == (uint8_t)SEED_OP_ADD || op == (uint8_t)SEED_OP_ADD_WRAP ||
+        op == (uint8_t)SEED_OP_SUB || op == (uint8_t)SEED_OP_SUB_WRAP ||
+        op == (uint8_t)SEED_OP_BXOR || op == (uint8_t)SEED_OP_BAND ||
+        op == (uint8_t)SEED_OP_BOR || op == (uint8_t)SEED_OP_BNOT ||
+        op == (uint8_t)SEED_OP_NEG) {
+        return 1U;
+    }
+    if (op == (uint8_t)SEED_OP_SHL || op == (uint8_t)SEED_OP_SHR ||
+        op == (uint8_t)SEED_OP_ASHR || op == (uint8_t)SEED_OP_ROTL ||
+        op == (uint8_t)SEED_OP_ROTR || eg_is_mul_op(op) ||
+        op == (uint8_t)SEED_OP_SELECT) {
+        return 2U;
+    }
+    if (op == (uint8_t)SEED_OP_CONVOLVE) return 6U;
+    if (op == (uint8_t)SEED_OP_FWHT_STEP || op == (uint8_t)SEED_OP_LIFT3_FWD ||
+        op == (uint8_t)SEED_OP_LIFT3_INV || op == (uint8_t)SEED_OP_SUPERPOS_UNIFORM ||
+        op == (uint8_t)SEED_OP_SUPERPOS_PROJ) {
+        return 8U;
+    }
+    return 2U;
+}
+
+static uint32_t eg_u32_max(uint32_t a, uint32_t b) {
+    return (a >= b) ? a : b;
+}
+
+static uint64_t eg_pack_gpu_cost(uint32_t depth, uint64_t work) {
+    uint64_t d = (uint64_t)depth;
+    if (d > UINT64_C(100000000)) d = UINT64_C(100000000);
+    uint64_t w = (work > UINT64_C(9999)) ? UINT64_C(9999) : work;
+    return d * UINT64_C(10000) + w;
+}
+
+static bool eg_class_find_shl_const(uint32_t shift_ec, uint64_t want_sh, uint32_t *out_x) {
+    uint32_t root = eg_find(shift_ec);
+    if (root >= g_eg_class_cnt || root >= EG_MAX_CLASSES || !out_x) return false;
+    uint32_t cur = g_eg_class_head[root];
+    uint32_t guard = 0U;
+    while (cur != UINT32_C(0xFFFFFFFF) && cur < g_eg_node_cnt && cur < EG_MAX_NODES &&
+           guard < EG_MAX_NODES) {
+        const eg_node_t *sub = &g_eg_nodes[cur];
+        if (sub->op == (uint8_t)SEED_OP_SHL) {
+            uint64_t kv = UINT64_C(0);
+            if (eg_class_const(sub->b, &kv) && kv == want_sh) {
+                *out_x = eg_find(sub->a);
+                return true;
+            }
+        }
+        cur = sub->next;
+        guard++;
+    }
+    return false;
 }
 
 static uint32_t eg_intern_expr(const seed_unit_t *u, uint32_t node, uint32_t depth) {
@@ -311,7 +491,7 @@ static uint32_t eg_intern_expr(const seed_unit_t *u, uint32_t node, uint32_t dep
     return eg_add_node(EG_OP_OPAQUE, 0U, 0U, node, 0U, 0U);
 }
 
-static uint32_t eg_saturate_once(void) {
+static uint32_t eg_saturate_once(bool bidir_project) {
     uint32_t changed = 0U;
     uint32_t nsnap = g_eg_node_cnt;
     for (uint32_t i = 0U; i < nsnap; ++i) {
@@ -325,7 +505,8 @@ static uint32_t eg_saturate_once(void) {
         bool has_a = eg_class_const(ca, &va);
         bool has_b = eg_is_pure_bin(en.op) && eg_class_const(cb, &vb);
 
-        if (en.op == (uint8_t)SEED_OP_MUL_WRAP || en.op == (uint8_t)SEED_OP_MUL) {
+        if (eg_is_mul_op(en.op)) {
+            uint8_t add_op = eg_matching_add(en.op);
             if (has_b && vb == UINT64_C(0)) {
                 if (eg_union(ec, eg_add_const(UINT64_C(0)), EG_RULE_MUL_ZERO)) changed++;
             } else if (has_a && va == UINT64_C(0)) {
@@ -336,24 +517,112 @@ static uint32_t eg_saturate_once(void) {
                 if (eg_union(ec, cb, EG_RULE_MUL_ONE)) changed++;
             } else if (has_b) {
                 uint32_t sh = 0U;
-                if (eg_pow2_log2(vb, &sh)) {
+                if (bidir_project && vb == UINT64_C(3)) {
+                    uint32_t sn = eg_add_node((uint8_t)SEED_OP_SHL, 0U, 0U, ca, eg_add_const(1U), en.c);
+                    uint32_t an = eg_add_node(add_op, 0U, 0U, sn, ca, en.c);
+                    if (eg_union_raw(ec, an)) changed++;
+                } else if (bidir_project && vb == UINT64_C(5)) {
+                    uint32_t sn = eg_add_node((uint8_t)SEED_OP_SHL, 0U, 0U, ca, eg_add_const(2U), en.c);
+                    uint32_t an = eg_add_node(add_op, 0U, 0U, sn, ca, en.c);
+                    if (eg_union_raw(ec, an)) changed++;
+                } else if (eg_pow2_log2(vb, &sh)) {
                     uint32_t kc = eg_add_const((uint64_t)sh);
                     uint32_t sn = eg_add_node((uint8_t)SEED_OP_SHL, 0U, 0U, ca, kc, en.c);
                     if (eg_union(ec, sn, EG_RULE_MUL_POW2_SHL)) changed++;
                 }
             } else if (has_a) {
                 uint32_t sh = 0U;
-                if (eg_pow2_log2(va, &sh)) {
+                if (bidir_project && va == UINT64_C(3)) {
+                    uint32_t sn = eg_add_node((uint8_t)SEED_OP_SHL, 0U, 0U, cb, eg_add_const(1U), en.c);
+                    uint32_t an = eg_add_node(add_op, 0U, 0U, sn, cb, en.c);
+                    if (eg_union_raw(ec, an)) changed++;
+                } else if (bidir_project && va == UINT64_C(5)) {
+                    uint32_t sn = eg_add_node((uint8_t)SEED_OP_SHL, 0U, 0U, cb, eg_add_const(2U), en.c);
+                    uint32_t an = eg_add_node(add_op, 0U, 0U, sn, cb, en.c);
+                    if (eg_union_raw(ec, an)) changed++;
+                } else if (eg_pow2_log2(va, &sh)) {
                     uint32_t kc = eg_add_const((uint64_t)sh);
                     uint32_t sn = eg_add_node((uint8_t)SEED_OP_SHL, 0U, 0U, cb, kc, en.c);
                     if (eg_union(ec, sn, EG_RULE_MUL_POW2_SHL)) changed++;
                 }
             }
-        } else if (en.op == (uint8_t)SEED_OP_ADD_WRAP || en.op == (uint8_t)SEED_OP_ADD) {
+            if (bidir_project && ca < g_eg_class_cnt && ca < EG_MAX_CLASSES) {
+                uint32_t cur = g_eg_class_head[ca];
+                uint32_t guard = 0U;
+                while (cur != UINT32_C(0xFFFFFFFF) && cur < g_eg_node_cnt &&
+                       cur < EG_MAX_NODES && guard < EG_MAX_NODES) {
+                    eg_node_t sub = g_eg_nodes[cur];
+                    if (sub.op == add_op && g_eg_node_cnt + 4U < EG_MAX_NODES) {
+                        uint32_t m1 = eg_add_node(en.op, 0U, 0U, sub.a, cb, en.c);
+                        uint32_t m2 = eg_add_node(en.op, 0U, 0U, sub.b, cb, en.c);
+                        uint32_t sum = eg_add_node(add_op, 0U, 0U, m1, m2, en.c);
+                        if (eg_union_raw(ec, sum)) changed++;
+                        break;
+                    }
+                    cur = sub.next;
+                    guard++;
+                }
+            }
+        } else if (eg_is_add_op(en.op)) {
+            uint8_t mul_op = eg_matching_mul(en.op);
             if (has_b && vb == UINT64_C(0)) {
                 if (eg_union(ec, ca, EG_RULE_ADD_ZERO)) changed++;
             } else if (has_a && va == UINT64_C(0)) {
                 if (eg_union(ec, cb, EG_RULE_ADD_ZERO)) changed++;
+            } else if (bidir_project) {
+                uint32_t sx = UINT32_C(0);
+                if (eg_class_find_shl_const(ca, UINT64_C(1), &sx) && sx == cb) {
+                    uint32_t mn = eg_add_node(mul_op, 0U, 0U, sx, eg_add_const(3U), en.c);
+                    if (eg_union_raw(ec, mn)) changed++;
+                } else if (eg_class_find_shl_const(cb, UINT64_C(1), &sx) && sx == ca) {
+                    uint32_t mn = eg_add_node(mul_op, 0U, 0U, sx, eg_add_const(3U), en.c);
+                    if (eg_union_raw(ec, mn)) changed++;
+                } else if (eg_class_find_shl_const(ca, UINT64_C(2), &sx) && sx == cb) {
+                    uint32_t mn = eg_add_node(mul_op, 0U, 0U, sx, eg_add_const(5U), en.c);
+                    if (eg_union_raw(ec, mn)) changed++;
+                } else if (eg_class_find_shl_const(cb, UINT64_C(2), &sx) && sx == ca) {
+                    uint32_t mn = eg_add_node(mul_op, 0U, 0U, sx, eg_add_const(5U), en.c);
+                    if (eg_union_raw(ec, mn)) changed++;
+                }
+                if (ca < g_eg_class_cnt && ca < EG_MAX_CLASSES &&
+                    cb < g_eg_class_cnt && cb < EG_MAX_CLASSES &&
+                    g_eg_node_cnt + 4U < EG_MAX_NODES) {
+                    uint32_t la = g_eg_class_head[ca];
+                    uint32_t guard_l = 0U;
+                    bool factored = false;
+                    while (!factored && la != UINT32_C(0xFFFFFFFF) && la < g_eg_node_cnt &&
+                           la < EG_MAX_NODES && guard_l < 32U) {
+                        eg_node_t nl = g_eg_nodes[la];
+                        if (nl.op == mul_op) {
+                            uint32_t l1 = eg_find(nl.a), l2 = eg_find(nl.b);
+                            uint32_t rb = g_eg_class_head[cb];
+                            uint32_t guard_r = 0U;
+                            while (!factored && rb != UINT32_C(0xFFFFFFFF) && rb < g_eg_node_cnt &&
+                                   rb < EG_MAX_NODES && guard_r < 32U) {
+                                eg_node_t nr = g_eg_nodes[rb];
+                                if (nr.op == mul_op) {
+                                    uint32_t r1 = eg_find(nr.a), r2 = eg_find(nr.b);
+                                    uint32_t fa = 0U, fb = 0U, fc = 0U;
+                                    bool hit = false;
+                                    if (l2 == r2)      { fa = l1; fb = r1; fc = l2; hit = true; }
+                                    else if (l2 == r1) { fa = l1; fb = r2; fc = l2; hit = true; }
+                                    else if (l1 == r2) { fa = l2; fb = r1; fc = l1; hit = true; }
+                                    else if (l1 == r1) { fa = l2; fb = r2; fc = l1; hit = true; }
+                                    if (hit) {
+                                        uint32_t sum = eg_add_node(en.op, 0U, 0U, fa, fb, en.c);
+                                        uint32_t prod = eg_add_node(mul_op, 0U, 0U, sum, fc, en.c);
+                                        if (eg_union_raw(ec, prod)) changed++;
+                                        factored = true;
+                                    }
+                                }
+                                rb = nr.next;
+                                guard_r++;
+                            }
+                        }
+                        la = nl.next;
+                        guard_l++;
+                    }
+                }
             }
         } else if (en.op == (uint8_t)SEED_OP_SUB_WRAP || en.op == (uint8_t)SEED_OP_SUB) {
             if (has_b && vb == UINT64_C(0)) {
@@ -411,6 +680,10 @@ static uint32_t eg_saturate_once(void) {
         } else if (en.op == (uint8_t)SEED_OP_SHL) {
             if (has_b && vb == UINT64_C(0)) {
                 if (eg_union(ec, ca, EG_RULE_SHL_ZERO)) changed++;
+            } else if (bidir_project && has_b && vb > UINT64_C(0) && vb < UINT64_C(64)) {
+                uint64_t pow2 = UINT64_C(1) << (uint32_t)vb;
+                uint32_t mn = eg_add_node((uint8_t)SEED_OP_MUL_WRAP, 0U, 0U, ca, eg_add_const(pow2), en.c);
+                if (eg_union_raw(ec, mn)) changed++;
             }
         } else if (en.op == (uint8_t)SEED_OP_SHR || en.op == (uint8_t)SEED_OP_ASHR) {
             if (has_b && vb == UINT64_C(0)) {
@@ -491,34 +764,58 @@ static uint32_t eg_saturate_once(void) {
     return changed;
 }
 
-static void eg_extract_costs(void) {
-    for (uint32_t i = 0U; i < g_eg_class_cnt; ++i) {
-        g_eg_best_cost[i] = UINT64_C(0x00FFFFFFFFFFFFFF);
+static void eg_extract_costs_prof(eg_profile_t prof) {
+    for (uint32_t i = 0U; i < g_eg_class_cnt && i < EG_MAX_CLASSES; ++i) {
+        g_eg_best_cost[i] = EG_INF_COST;
         g_eg_best_node[i] = UINT32_C(0xFFFFFFFF);
+        g_eg_best_depth[i] = 0U;
+        g_eg_best_work[i] = EG_INF_COST;
     }
     for (uint32_t iter = 0U; iter < 16U; ++iter) {
         bool improved = false;
-        for (uint32_t ni = 0U; ni < g_eg_node_cnt; ++ni) {
+        for (uint32_t ni = 0U; ni < g_eg_node_cnt && ni < EG_MAX_NODES; ++ni) {
             const eg_node_t *en = &g_eg_nodes[ni];
             uint32_t ec = eg_find(en->eclass);
-            uint64_t cost = eg_op_cost(en->op);
+            if (ec >= g_eg_class_cnt || ec >= EG_MAX_CLASSES) continue;
+            uint64_t work = eg_op_cost_prof(prof, en->op);
+            uint32_t depth = eg_op_gpu_depth(en->op);
             if (!eg_is_leaf_raw(en->op)) {
-                uint32_t ca = eg_find(en->a);
-                if (g_eg_best_cost[ca] >= UINT64_C(0x000FFFFFFFFFFFFF)) continue;
-                cost += g_eg_best_cost[ca];
+                uint32_t ca = (en->op == (uint8_t)SEED_OP_SUPERPOS_UNIFORM) ? eg_find(en->b)
+                                                                            : eg_find(en->a);
+                if (ca >= g_eg_class_cnt || ca >= EG_MAX_CLASSES ||
+                    g_eg_best_cost[ca] >= EG_INF_LIMIT) {
+                    continue;
+                }
+                work += g_eg_best_work[ca];
+                depth = eg_op_gpu_depth(en->op) + g_eg_best_depth[ca];
                 if (eg_is_pure_bin(en->op) || en->op == (uint8_t)SEED_OP_SELECT) {
                     uint32_t cb = eg_find(en->b);
-                    if (g_eg_best_cost[cb] >= UINT64_C(0x000FFFFFFFFFFFFF)) continue;
-                    cost += g_eg_best_cost[cb];
+                    if (cb >= g_eg_class_cnt || cb >= EG_MAX_CLASSES ||
+                        g_eg_best_cost[cb] >= EG_INF_LIMIT) {
+                        continue;
+                    }
+                    work += g_eg_best_work[cb];
+                    depth = eg_op_gpu_depth(en->op) +
+                            eg_u32_max(g_eg_best_depth[ca], g_eg_best_depth[cb]);
                 }
                 if (en->op == (uint8_t)SEED_OP_SELECT) {
+                    uint32_t cb = eg_find(en->b);
                     uint32_t cc = eg_find(en->c);
-                    if (g_eg_best_cost[cc] >= UINT64_C(0x000FFFFFFFFFFFFF)) continue;
-                    cost += g_eg_best_cost[cc];
+                    if (cc >= g_eg_class_cnt || cc >= EG_MAX_CLASSES ||
+                        g_eg_best_cost[cc] >= EG_INF_LIMIT) {
+                        continue;
+                    }
+                    work += g_eg_best_work[cc];
+                    depth = eg_op_gpu_depth(en->op) +
+                            eg_u32_max(g_eg_best_depth[ca],
+                                       eg_u32_max(g_eg_best_depth[cb], g_eg_best_depth[cc]));
                 }
             }
+            uint64_t cost = (prof == EG_PROF_GPU) ? eg_pack_gpu_cost(depth, work) : work;
             if (cost < g_eg_best_cost[ec]) {
                 g_eg_best_cost[ec] = cost;
+                g_eg_best_depth[ec] = depth;
+                g_eg_best_work[ec] = work;
                 g_eg_best_node[ec] = ni;
                 improved = true;
             }
@@ -559,15 +856,16 @@ static uint32_t eg_materialize(seed_unit_t *u, uint32_t cid, uint32_t depth) {
     return 0U;
 }
 
-static uint32_t eg_opt_expr(seed_unit_t *u, uint32_t node, uint32_t fuel,
-                            uint32_t *out_ec) {
+static uint32_t eg_opt_expr(seed_unit_t *u, uint32_t node, eg_profile_t prof,
+                            uint32_t fuel, uint32_t *out_ec) {
     if (!u || node == 0U || node >= u->skel_count) return node;
     uint32_t root = eg_intern_expr(u, node, 0U);
     if (root == UINT32_C(0xFFFFFFFF)) return node;
+    bool bidir = (prof != EG_PROF_DEFAULT);
     for (uint32_t f = 0U; f < fuel; ++f) {
-        if (eg_saturate_once() == 0U) break;
+        if (eg_saturate_once(bidir) == 0U) break;
     }
-    eg_extract_costs();
+    eg_extract_costs_prof(prof);
     uint32_t mat = eg_materialize(u, root, 0U);
     if (out_ec) *out_ec = eg_find(root);
     return (mat > 0U) ? mat : node;
@@ -699,7 +997,8 @@ static void eg_invalidate_mask(uint64_t mask) {
     }
 }
 
-static uint32_t eg_walk_stmt(seed_unit_t *u, uint32_t node, uint32_t fuel, uint32_t depth) {
+static uint32_t eg_walk_stmt(seed_unit_t *u, uint32_t node, eg_profile_t prof,
+                             uint32_t fuel, uint32_t depth) {
     if (!u || node == 0U || node >= u->skel_count || depth > 200U) return node;
     uint8_t op = u->skel[node].op;
     if (op == (uint8_t)SEED_OP_BLOCK) {
@@ -714,11 +1013,11 @@ static uint32_t eg_walk_stmt(seed_unit_t *u, uint32_t node, uint32_t fuel, uint3
             sc++;
             cur = u->skel[cur].a;
         }
-        uint32_t first = eg_walk_stmt(u, cur, fuel, depth + 1U);
+        uint32_t first = eg_walk_stmt(u, cur, prof, fuel, depth + 1U);
         uint32_t prev = first;
         for (uint32_t si = sc; si > 0U; --si) {
             uint32_t idx = si - 1U;
-            uint32_t ns = eg_walk_stmt(u, stmts[idx], fuel, depth + 1U);
+            uint32_t ns = eg_walk_stmt(u, stmts[idx], prof, fuel, depth + 1U);
             uint32_t bid = ids[idx];
             u->skel[bid].a = prev;
             u->skel[bid].b = ns;
@@ -734,12 +1033,12 @@ static uint32_t eg_walk_stmt(seed_unit_t *u, uint32_t node, uint32_t fuel, uint3
         uint64_t rhs_deps = eg_collect_deps(u, rhs, 0U);
         uint32_t ec = UINT32_C(0xFFFFFFFF);
         if (!is_mut && lidx < EG_MAX_LOCALS && eg_is_pure_expr_root(u, rhs)) {
-            u->skel[node].b = eg_opt_expr(u, rhs, fuel, &ec);
+            u->skel[node].b = eg_opt_expr(u, rhs, prof, fuel, &ec);
             rhs_deps |= eg_collect_deps(u, u->skel[node].b, 0U);
         } else if (eg_is_pure_expr_root(u, rhs)) {
-            u->skel[node].b = eg_opt_expr(u, rhs, fuel, NULL);
+            u->skel[node].b = eg_opt_expr(u, rhs, prof, fuel, NULL);
         } else {
-            u->skel[node].b = eg_walk_stmt(u, rhs, fuel, depth + 1U);
+            u->skel[node].b = eg_walk_stmt(u, rhs, prof, fuel, depth + 1U);
         }
         eg_invalidate_local(lidx);
         bool is_secret = (slot_idx < u->slot_count) &&
@@ -758,9 +1057,9 @@ static uint32_t eg_walk_stmt(seed_unit_t *u, uint32_t node, uint32_t fuel, uint3
     }
     if (op == (uint8_t)SEED_OP_ASSIGN) {
         if (eg_is_pure_expr_root(u, u->skel[node].b)) {
-            u->skel[node].b = eg_opt_expr(u, u->skel[node].b, fuel, NULL);
+            u->skel[node].b = eg_opt_expr(u, u->skel[node].b, prof, fuel, NULL);
         } else {
-            u->skel[node].b = eg_walk_stmt(u, u->skel[node].b, fuel, depth + 1U);
+            u->skel[node].b = eg_walk_stmt(u, u->skel[node].b, prof, fuel, depth + 1U);
         }
         uint32_t lhs = u->skel[node].a;
         if (lhs > 0U && lhs < u->skel_count && u->skel[lhs].op == (uint8_t)SEED_OP_BVAR &&
@@ -771,7 +1070,7 @@ static uint32_t eg_walk_stmt(seed_unit_t *u, uint32_t node, uint32_t fuel, uint3
     }
     if (op == (uint8_t)SEED_OP_IF) {
         if (eg_is_pure_expr_root(u, u->skel[node].a)) {
-            u->skel[node].a = eg_opt_expr(u, u->skel[node].a, fuel, NULL);
+            u->skel[node].a = eg_opt_expr(u, u->skel[node].a, prof, fuel, NULL);
         }
         uint8_t saved_has[EG_MAX_LOCALS];
         uint64_t saved_deps[EG_MAX_LOCALS];
@@ -779,13 +1078,13 @@ static uint32_t eg_walk_stmt(seed_unit_t *u, uint32_t node, uint32_t fuel, uint3
         seed_memcpy_s(saved_has, g_eg_local_has, sizeof(saved_has));
         seed_memcpy_s(saved_deps, g_eg_local_deps, sizeof(saved_deps));
         seed_memcpy_s(saved_ec, g_eg_local_ec, sizeof(saved_ec));
-        u->skel[node].b = eg_walk_stmt(u, u->skel[node].b, fuel, depth + 1U);
+        u->skel[node].b = eg_walk_stmt(u, u->skel[node].b, prof, fuel, depth + 1U);
         seed_memcpy_s(g_eg_local_has, saved_has, sizeof(saved_has));
         seed_memcpy_s(g_eg_local_deps, saved_deps, sizeof(saved_deps));
         seed_memcpy_s(g_eg_local_ec, saved_ec, sizeof(saved_ec));
         uint32_t el = u->skel[node].c & 0xFFFFU;
         if (el > 0U) {
-            uint32_t nel = eg_walk_stmt(u, el, fuel, depth + 1U);
+            uint32_t nel = eg_walk_stmt(u, el, prof, fuel, depth + 1U);
             u->skel[node].c = (u->skel[node].c & UINT32_C(0xFFFF0000)) | (nel & 0xFFFFU);
         }
         seed_memcpy_s(g_eg_local_has, saved_has, sizeof(saved_has));
@@ -814,9 +1113,9 @@ static uint32_t eg_walk_stmt(seed_unit_t *u, uint32_t node, uint32_t fuel, uint3
         seed_memset_s(g_eg_local_has, 0U, sizeof(g_eg_local_has));
         seed_memset_s(g_eg_local_deps, 0U, sizeof(g_eg_local_deps));
         if (has_where) {
-            u->skel[bnode].b = eg_walk_stmt(u, u->skel[bnode].b, fuel, depth + 1U);
+            u->skel[bnode].b = eg_walk_stmt(u, u->skel[bnode].b, prof, fuel, depth + 1U);
         } else {
-            u->skel[node].b = eg_walk_stmt(u, bnode, fuel, depth + 1U);
+            u->skel[node].b = eg_walk_stmt(u, bnode, prof, fuel, depth + 1U);
         }
         seed_memcpy_s(g_eg_local_has, saved_has, sizeof(saved_has));
         seed_memcpy_s(g_eg_local_deps, saved_deps, sizeof(saved_deps));
@@ -825,7 +1124,7 @@ static uint32_t eg_walk_stmt(seed_unit_t *u, uint32_t node, uint32_t fuel, uint3
         return node;
     }
     if (eg_is_pure_expr_root(u, node)) {
-        return eg_opt_expr(u, node, fuel, NULL);
+        return eg_opt_expr(u, node, prof, fuel, NULL);
     }
     return node;
 }
@@ -986,7 +1285,7 @@ bool seed_egraph_optimize(seed_unit_t *u, uint32_t fuel, seed_buf_t *lean_cert_o
         if (u->fns[fi].is_test || u->fns[fi].is_prop) continue;
         eg_reset();
         seed_memset_s(g_eg_local_has, 0U, sizeof(g_eg_local_has));
-        u->fns[fi].body_root = eg_walk_stmt(u, u->fns[fi].body_root, eff_fuel, 0U);
+        u->fns[fi].body_root = eg_walk_stmt(u, u->fns[fi].body_root, EG_PROF_DEFAULT, eff_fuel, 0U);
         g_eg_total_classes += g_eg_class_cnt;
         g_eg_total_nodes += g_eg_node_cnt;
     }
@@ -1156,5 +1455,313 @@ int seed_opt_cli_main(uint32_t argc, char **argv) {
                st.classes, st.nodes, st.rewrites, st.sdgc_before, st.sdgc_after,
                st.nl_before, st.nl_after, (unsigned)st.abi_preserved);
     }
+    return 0;
+}
+
+/* ============================================================================
+ * Unified `seed project` Multi-Profile E-Class SSOT Projection (v4.0/v5.0)
+ * ============================================================================ */
+
+static seed_unit_t g_pr_gpr;
+static seed_unit_t g_pr_wasm;
+static seed_unit_t g_pr_gpu;
+static seed_unit_t g_pr_arm64;
+
+static void pr_measure_node(const seed_unit_t *u, uint32_t node, eg_profile_t prof,
+                            uint32_t depth, uint32_t *out_gpu_depth, uint64_t *out_work) {
+    if (!u || node == 0U || node >= u->skel_count || depth > 128U) {
+        if (out_gpu_depth) *out_gpu_depth = 0U;
+        if (out_work) *out_work = UINT64_C(0);
+        return;
+    }
+    const seed_skel_node_t *n = &u->skel[node];
+    uint8_t op = n->op;
+    if (op == (uint8_t)SEED_OP_BLOCK) {
+        uint32_t d1 = 0U, d2 = 0U;
+        uint64_t w1 = UINT64_C(0), w2 = UINT64_C(0);
+        pr_measure_node(u, n->a, prof, depth + 1U, &d1, &w1);
+        pr_measure_node(u, n->b, prof, depth + 1U, &d2, &w2);
+        if (out_gpu_depth) *out_gpu_depth = eg_u32_max(d1, d2);
+        if (out_work) *out_work = w1 + w2;
+        return;
+    }
+    if (op == (uint8_t)SEED_OP_LET || op == (uint8_t)SEED_OP_ASSIGN) {
+        pr_measure_node(u, n->b, prof, depth + 1U, out_gpu_depth, out_work);
+        return;
+    }
+    if (op == (uint8_t)SEED_OP_IF) {
+        uint32_t da = 0U, db = 0U, dc = 0U;
+        uint64_t wa = UINT64_C(0), wb = UINT64_C(0), wc = UINT64_C(0);
+        pr_measure_node(u, n->a, prof, depth + 1U, &da, &wa);
+        pr_measure_node(u, n->b, prof, depth + 1U, &db, &wb);
+        pr_measure_node(u, n->c & 0xFFFFU, prof, depth + 1U, &dc, &wc);
+        if (out_gpu_depth) *out_gpu_depth = eg_u32_max(da, eg_u32_max(db, dc));
+        if (out_work) *out_work = wa + wb + wc;
+        return;
+    }
+    if (op == (uint8_t)SEED_OP_STEP) {
+        pr_measure_node(u, n->b, prof, depth + 1U, out_gpu_depth, out_work);
+        return;
+    }
+    if (eg_is_leaf_raw(op)) {
+        if (out_gpu_depth) *out_gpu_depth = eg_op_gpu_depth(op);
+        if (out_work) *out_work = eg_op_cost_prof(prof, op);
+        return;
+    }
+    if (eg_is_pure_bin(op)) {
+        uint32_t da = 0U, db = 0U;
+        uint64_t wa = UINT64_C(0), wb = UINT64_C(0);
+        pr_measure_node(u, n->a, prof, depth + 1U, &da, &wa);
+        pr_measure_node(u, n->b, prof, depth + 1U, &db, &wb);
+        if (out_gpu_depth) *out_gpu_depth = eg_op_gpu_depth(op) + eg_u32_max(da, db);
+        if (out_work) *out_work = eg_op_cost_prof(prof, op) + wa + wb;
+        return;
+    }
+    if (eg_is_pure_un(op)) {
+        uint32_t da = 0U;
+        uint64_t wa = UINT64_C(0);
+        uint32_t child = (op == (uint8_t)SEED_OP_SUPERPOS_UNIFORM) ? n->b : n->a;
+        pr_measure_node(u, child, prof, depth + 1U, &da, &wa);
+        if (out_gpu_depth) *out_gpu_depth = eg_op_gpu_depth(op) + da;
+        if (out_work) *out_work = eg_op_cost_prof(prof, op) + wa;
+        return;
+    }
+    if (op == (uint8_t)SEED_OP_SELECT) {
+        uint32_t da = 0U, db = 0U, dc = 0U;
+        uint64_t wa = UINT64_C(0), wb = UINT64_C(0), wc = UINT64_C(0);
+        pr_measure_node(u, n->a, prof, depth + 1U, &da, &wa);
+        pr_measure_node(u, n->b, prof, depth + 1U, &db, &wb);
+        pr_measure_node(u, n->c, prof, depth + 1U, &dc, &wc);
+        if (out_gpu_depth) *out_gpu_depth = eg_op_gpu_depth(op) + eg_u32_max(da, eg_u32_max(db, dc));
+        if (out_work) *out_work = eg_op_cost_prof(prof, op) + wa + wb + wc;
+        return;
+    }
+    if (out_gpu_depth) *out_gpu_depth = 0U;
+    if (out_work) *out_work = UINT64_C(0);
+}
+
+static uint64_t pr_unit_cost(const seed_unit_t *u, eg_profile_t prof) {
+    if (!u) return UINT64_C(0);
+    uint64_t total = UINT64_C(0);
+    for (uint32_t fi = 0U; fi < u->fn_count && fi < SEED_MAX_FNS; ++fi) {
+        if (u->fns[fi].is_test || u->fns[fi].is_prop) continue;
+        uint32_t d = 0U;
+        uint64_t w = UINT64_C(0);
+        pr_measure_node(u, u->fns[fi].body_root, prof, 0U, &d, &w);
+        total += (prof == EG_PROF_GPU) ? eg_pack_gpu_cost(d, w) : w;
+    }
+    return total;
+}
+
+static void pr_project_unit(const seed_unit_t *src, seed_unit_t *dst, eg_profile_t prof,
+                            uint64_t *out_cost) {
+    if (!src || !dst) return;
+    *dst = *src;
+    for (uint32_t fi = 0U; fi < dst->fn_count && fi < SEED_MAX_FNS; ++fi) {
+        if (dst->fns[fi].is_test || dst->fns[fi].is_prop) continue;
+        eg_reset();
+        dst->fns[fi].body_root = eg_walk_stmt(dst, dst->fns[fi].body_root, prof, 6U, 0U);
+    }
+    seed_sdag_compute_hashes(dst);
+    if (out_cost) *out_cost = pr_unit_cost(dst, prof);
+}
+
+static void pr_append_orig_blocks(const char *src, size_t len, seed_buf_t *out) {
+    size_t i = 0U;
+    while (i + 5U < len) {
+        bool at_sol = (i == 0U || src[i - 1U] == '\n');
+        bool is_test = at_sol && (i + 5U < len) &&
+                       src[i] == 't' && src[i + 1U] == 'e' && src[i + 2U] == 's' &&
+                       src[i + 3U] == 't' && src[i + 4U] == ' ';
+        bool is_prop = at_sol && (i + 9U < len) &&
+                       src[i] == 'p' && src[i + 1U] == 'r' && src[i + 2U] == 'o' &&
+                       src[i + 3U] == 'p' && src[i + 4U] == 'e' && src[i + 5U] == 'r' &&
+                       src[i + 6U] == 't' && src[i + 7U] == 'y' && src[i + 8U] == ' ';
+        if (is_test || is_prop) {
+            size_t start = i;
+            uint32_t depth = 0U;
+            bool saw_brace = false;
+            while (i < len) {
+                if (src[i] == '{') { depth++; saw_brace = true; }
+                else if (src[i] == '}') {
+                    if (depth > 0U) depth--;
+                    if (saw_brace && depth == 0U) { i++; break; }
+                }
+                i++;
+            }
+            seed_buf_putc(out, '\n');
+            for (size_t k = start; k < i && k < len; ++k) seed_buf_putc(out, src[k]);
+            seed_buf_putc(out, '\n');
+            continue;
+        }
+        i++;
+    }
+}
+
+static bool pr_emit_unit_seed(const seed_unit_t *u, const char *orig_src, size_t orig_len,
+                              seed_buf_t *ob) {
+    if (!u || !ob) return false;
+    g_opt_unit = *u;
+    uint32_t saved_fn_cnt = g_opt_unit.fn_count;
+    while (g_opt_unit.fn_count > 0U &&
+           (g_opt_unit.fns[g_opt_unit.fn_count - 1U].is_test ||
+            g_opt_unit.fns[g_opt_unit.fn_count - 1U].is_prop)) {
+        g_opt_unit.fn_count--;
+    }
+    bool ok = seed_lens_emit_seed(&g_opt_unit, ob);
+    g_opt_unit.fn_count = saved_fn_cnt;
+    if (orig_src && orig_len > 0U) pr_append_orig_blocks(orig_src, orig_len, ob);
+    return ok && !ob->overflow;
+}
+
+static const char *pr_profile_name(eg_profile_t p) {
+    switch (p) {
+    case EG_PROF_GPR:   return "gpr";
+    case EG_PROF_WASM:  return "wasm";
+    case EG_PROF_GPU:   return "gpu";
+    case EG_PROF_ARM64: return "arm64";
+    default:            return "all";
+    }
+}
+
+static bool pr_parse_profile(const char *s, eg_profile_t *out) {
+    if (!s || !out) return false;
+    if (seed_streq(s, "gpr"))   { *out = EG_PROF_GPR;   return true; }
+    if (seed_streq(s, "wasm"))  { *out = EG_PROF_WASM;  return true; }
+    if (seed_streq(s, "gpu"))   { *out = EG_PROF_GPU;   return true; }
+    if (seed_streq(s, "arm64")) { *out = EG_PROF_ARM64; return true; }
+    if (seed_streq(s, "all"))   { *out = EG_PROF_ALL;   return true; }
+    return false;
+}
+
+int seed_project_cli_main(uint32_t argc, char **argv) {
+    if (argc < 2U || !argv) {
+        fputs("Usage: seed project <in.seed> --profile <gpr|wasm|gpu|arm64|all> [-o <out.seed>] [--verify-smt]\n",
+              stderr);
+        return 1;
+    }
+    const char *in_path = NULL;
+    const char *out_path = NULL;
+    eg_profile_t prof = EG_PROF_ALL;
+    bool has_prof = false;
+    bool verify_smt = false;
+
+    for (uint32_t i = 1U; i < argc; ++i) {
+        if (seed_streq(argv[i], "--profile") && i + 1U < argc) {
+            if (!pr_parse_profile(argv[++i], &prof)) {
+                fprintf(stderr, "E0401 project:0 unknown profile '%s' (expected gpr|wasm|gpu|arm64|all)\n",
+                        argv[i]);
+                return 1;
+            }
+            has_prof = true;
+        } else if (seed_streq(argv[i], "-o") && i + 1U < argc) {
+            out_path = argv[++i];
+        } else if (seed_streq(argv[i], "--verify-smt")) {
+            verify_smt = true;
+        } else if (!in_path && argv[i][0] != '-') {
+            in_path = argv[i];
+        } else {
+            fprintf(stderr, "E0402 project:0 unexpected argument '%s'\n", argv[i]);
+            return 1;
+        }
+    }
+    if (!in_path || !has_prof) {
+        fputs("Usage: seed project <in.seed> --profile <gpr|wasm|gpu|arm64|all> [-o <out.seed>] [--verify-smt]\n",
+              stderr);
+        return 1;
+    }
+    if (!seed_parse_file_with_imports(&g_opt_orig, in_path)) {
+        fprintf(stderr, "E0100 project:0 cannot parse '%s'\n", in_path);
+        return 2;
+    }
+    (void)seed_air_check_and_erase(&g_opt_orig);
+    if (g_opt_orig.diag_count > 0U) {
+        seed_buf_t db;
+        seed_buf_init(&db, g_opt_out, sizeof(g_opt_out));
+        seed_diag_format_agent(&g_opt_orig, &db);
+        fputs(g_opt_out, stderr);
+        return 2;
+    }
+
+    size_t slen = 0U;
+    FILE *fp = fopen(in_path, "rb");
+    if (fp) {
+        slen = fread(g_opt_src, 1U, sizeof(g_opt_src) - 1U, fp);
+        fclose(fp);
+        g_opt_src[slen] = '\0';
+    }
+
+    if (prof == EG_PROF_ALL) {
+        uint64_t c_gpr = UINT64_C(0), c_wasm = UINT64_C(0), c_gpu = UINT64_C(0);
+        uint32_t p_gpr = 0U, p_wasm = 0U, p_gpu = 0U;
+        pr_project_unit(&g_opt_orig, &g_pr_gpr,  EG_PROF_GPR,  &c_gpr);
+        pr_project_unit(&g_opt_orig, &g_pr_wasm, EG_PROF_WASM, &c_wasm);
+        pr_project_unit(&g_opt_orig, &g_pr_gpu,  EG_PROF_GPU,  &c_gpu);
+
+        if (verify_smt) {
+            uint32_t s1 = 0U, r1 = 0U, s2 = 0U, r2 = 0U, s3 = 0U, r3 = 0U;
+            uint32_t p4 = 0U, s4 = 0U, r4 = 0U, p5 = 0U, s5 = 0U, r5 = 0U;
+            (void)seed_smt_verify_egraph_equiv(&g_opt_orig, &g_pr_gpr,  &p_gpr,  &s1, &r1);
+            (void)seed_smt_verify_egraph_equiv(&g_opt_orig, &g_pr_wasm, &p_wasm, &s2, &r2);
+            (void)seed_smt_verify_egraph_equiv(&g_opt_orig, &g_pr_gpu,  &p_gpu,  &s3, &r3);
+            (void)seed_smt_verify_egraph_equiv(&g_pr_gpr,   &g_pr_wasm, &p4,     &s4, &r4);
+            (void)seed_smt_verify_egraph_equiv(&g_pr_wasm,  &g_pr_gpu,  &p5,     &s5, &r5);
+            if (r1 > 0U || r2 > 0U || r3 > 0U || r4 > 0U || r5 > 0U) {
+                fprintf(stderr, "PROJECT_FAIL smt_refuted=%u/%u/%u/%u/%u\n", r1, r2, r3, r4, r5);
+                return 2;
+            }
+        }
+        if (out_path) {
+            seed_buf_t ob;
+            seed_buf_init(&ob, g_opt_out, sizeof(g_opt_out));
+            if (!pr_emit_unit_seed(&g_pr_gpr, g_opt_src, slen, &ob)) return 1;
+            FILE *ofp = fopen(out_path, "wb");
+            if (!ofp) return 1;
+            size_t w = fwrite(g_opt_out, 1U, ob.len, ofp);
+            fclose(ofp);
+            if (w != ob.len) return 1;
+        }
+        printf("PROJECT_OK profile=gpr cost=%llu smt_proved=%u\n",
+               (unsigned long long)c_gpr, p_gpr);
+        printf("PROJECT_OK profile=wasm cost=%llu smt_proved=%u\n",
+               (unsigned long long)c_wasm, p_wasm);
+        printf("PROJECT_OK profile=gpu cost=%llu smt_proved=%u\n",
+               (unsigned long long)c_gpu, p_gpu);
+        printf("PROJECT_OK profile=all cost=%llu/%llu/%llu smt_proved=%u\n",
+               (unsigned long long)c_gpr, (unsigned long long)c_wasm,
+               (unsigned long long)c_gpu, p_gpr + p_wasm + p_gpu);
+        return 0;
+    }
+
+    uint64_t cost = UINT64_C(0);
+    uint32_t proved = 0U, skipped = 0U, refuted = 0U;
+    seed_unit_t *target = (prof == EG_PROF_GPR) ? &g_pr_gpr
+                          : (prof == EG_PROF_WASM) ? &g_pr_wasm
+                          : (prof == EG_PROF_ARM64) ? &g_pr_arm64 : &g_pr_gpu;
+    pr_project_unit(&g_opt_orig, target, prof, &cost);
+
+    if (verify_smt) {
+        (void)seed_smt_verify_egraph_equiv(&g_opt_orig, target, &proved, &skipped, &refuted);
+        if (refuted > 0U) {
+            fprintf(stderr, "PROJECT_FAIL profile=%s smt_refuted=%u\n",
+                    pr_profile_name(prof), refuted);
+            return 2;
+        }
+    }
+
+    seed_buf_t ob;
+    seed_buf_init(&ob, g_opt_out, sizeof(g_opt_out));
+    if (!pr_emit_unit_seed(target, g_opt_src, slen, &ob)) return 1;
+    if (out_path) {
+        FILE *ofp = fopen(out_path, "wb");
+        if (!ofp) return 1;
+        size_t w = fwrite(g_opt_out, 1U, ob.len, ofp);
+        fclose(ofp);
+        if (w != ob.len) return 1;
+    } else {
+        fputs(g_opt_out, stdout);
+    }
+    printf("PROJECT_OK profile=%s cost=%llu smt_proved=%u\n",
+           pr_profile_name(prof), (unsigned long long)cost, proved);
     return 0;
 }

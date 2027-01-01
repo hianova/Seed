@@ -3,14 +3,14 @@
 #include <stdint.h>
 
 #ifndef SEED_RIEMANN_GEN_HDR
-#define SEED_RIEMANN_GEN_HDR "../build/riemann_seed_gen.h"
+#define SEED_RIEMANN_GEN_HDR "../../build/riemann_seed_gen.h"
 #endif
 #include SEED_RIEMANN_GEN_HDR
-#include "../std/seed_ring0_stdlib.h"
+#include "../../std/seed_ring0_stdlib.h"
 #include "riemann_tables.h"
 
 /* ============================================================================
- * poc/riemann_ring0.c — Zero-Float, Zero-Heap, Zero-Div, Pure-GPR Hardy Z(t)
+ * examples/riemann/riemann_ring0.c — Zero-Float, Zero-Heap, Zero-Div, Pure-GPR Hardy Z(t)
  * ============================================================================
  * Strictly certified interval enclosure [Z_lo, Z_hi] at scale 2^36 (Q36):
  *   - t in [10, 200)  : Exact integer-interval Euler-Maclaurin (N=16, M=4)

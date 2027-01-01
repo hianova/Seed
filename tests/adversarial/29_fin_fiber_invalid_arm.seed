@@ -1,0 +1,39 @@
+namespace adv_fin_fiber_invalid_arm
+
+pub fn dup_fiber4(tag: Fin<4>, x: u64) -> u64 {
+    match tag {
+        0 => x,
+        0 => x wrap+ 1,
+        1 => x wrap+ 2,
+        2 => x wrap+ 3,
+        3 => x wrap+ 4,
+    }
+}
+
+pub fn oob_fin65_with_wild(tag: Fin<65>, x: u64) -> u64 {
+    match tag {
+        65 => x,
+        _ => 0,
+    }
+}
+
+pub fn neg_fin4_with_wild(tag: Fin<4>, x: u64) -> u64 {
+    match tag {
+        -1 => x,
+        _ => 0,
+    }
+}
+
+pub fn fin0_arm(tag: Fin<0>, x: u64) -> u64 {
+    match tag {
+        0 => x,
+        _ => 0,
+    }
+}
+
+pub fn fin4_u64_oob(tag: Fin<4>, x: u64) -> u64 {
+    match tag {
+        5000000000 => x,
+        _ => 0,
+    }
+}

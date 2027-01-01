@@ -422,15 +422,78 @@ static void check_node(seed_unit_t *u, uint32_t fn_idx, uint32_t node, bool in_l
         bool has_true = false;
         bool has_false = false;
         bool got_ty = false;
+        uint64_t fin_mask = UINT64_C(0);
+        uint64_t fin_seen_hi[64];
+        uint32_t fin_seen_hi_cnt = 0U;
+        bool is_fin = (g_node_ty[n->a].is_fin != 0U);
+        uint32_t fin_k = is_fin ? g_node_ty[n->a].aux : 0U;
         uint32_t cur = n->b;
         uint32_t guard = 0U;
         while (cur > 0U && cur < u->skel_count && guard < 256U) {
             const seed_skel_node_t *arm = &u->skel[cur];
             if (arm->op != SEED_OP_MATCH_ARM) break;
-            if (arm->flags & 1U) has_wild = true;
-            if (arm->flags & 2U) {
+            if (arm->flags & 1U) {
+                has_wild = true;
+            } else if (arm->flags & 2U) {
                 if (arm->a != 0U) has_true = true;
                 else has_false = true;
+            } else if (is_fin) {
+                if ((arm->flags & 4U) != 0U) {
+                    seed_add_diag(u, 208U, ln, fname, "negative fiber in Fin<K> match",
+                                  "use fiber in 0..K-1");
+                } else if ((arm->flags & 8U) != 0U) {
+                    uint64_t cv = 0U;
+                    if (const_val_u64(u, arm->a, &cv)) {
+                        if (cv >= (uint64_t)fin_k) {
+                            seed_add_diag(u, 208U, ln, fname, "unreachable fiber >= Fin<K>",
+                                          "use fiber in 0..K-1");
+                        } else if (fin_k <= 64U) {
+                            uint64_t bit = UINT64_C(1) << (uint32_t)cv;
+                            if ((fin_mask & bit) != 0U) {
+                                seed_add_diag(u, 208U, ln, fname, "duplicate fiber in Fin<K> match",
+                                              "remove duplicate arm");
+                            } else {
+                                fin_mask |= bit;
+                            }
+                        } else {
+                            bool dup = false;
+                            for (uint32_t si = 0U; si < fin_seen_hi_cnt; ++si) {
+                                if (fin_seen_hi[si] == cv) { dup = true; break; }
+                            }
+                            if (dup) {
+                                seed_add_diag(u, 208U, ln, fname, "duplicate fiber in Fin<K> match",
+                                              "remove duplicate arm");
+                            } else if (fin_seen_hi_cnt < 64U) {
+                                fin_seen_hi[fin_seen_hi_cnt++] = cv;
+                            }
+                        }
+                    }
+                } else {
+                    if (arm->a >= fin_k) {
+                        seed_add_diag(u, 208U, ln, fname, "unreachable fiber >= Fin<K>",
+                                      "use fiber in 0..K-1");
+                    } else if (fin_k <= 64U) {
+                        uint64_t bit = UINT64_C(1) << arm->a;
+                        if ((fin_mask & bit) != 0U) {
+                            seed_add_diag(u, 208U, ln, fname, "duplicate fiber in Fin<K> match",
+                                          "remove duplicate arm");
+                        } else {
+                            fin_mask |= bit;
+                        }
+                    } else {
+                        uint64_t cv = (uint64_t)arm->a;
+                        bool dup = false;
+                        for (uint32_t si = 0U; si < fin_seen_hi_cnt; ++si) {
+                            if (fin_seen_hi[si] == cv) { dup = true; break; }
+                        }
+                        if (dup) {
+                            seed_add_diag(u, 208U, ln, fname, "duplicate fiber in Fin<K> match",
+                                          "remove duplicate arm");
+                        } else if (fin_seen_hi_cnt < 64U) {
+                            fin_seen_hi[fin_seen_hi_cnt++] = cv;
+                        }
+                    }
+                }
             }
             if ((arm->flags & 8U) != 0U) {
                 check_node(u, fn_idx, arm->a, in_lane_branch, depth + 1U, magic_used,
@@ -451,8 +514,15 @@ static void check_node(seed_unit_t *u, uint32_t fn_idx, uint32_t node, bool in_l
         }
         bool is_bool_exhaust = (g_node_ty[n->a].ty == (uint8_t)SEED_TY_BOOL &&
                                 has_true && has_false);
-        if (!has_wild && !is_bool_exhaust) {
-            seed_add_diag(u, 208U, ln, fname, "non-exhaustive match",
+        uint64_t fin_full = (fin_k == 64U) ? ~UINT64_C(0)
+                            : ((fin_k > 0U && fin_k < 64U) ? ((UINT64_C(1) << fin_k) - UINT64_C(1))
+                                                           : UINT64_C(0));
+        bool is_fin_exhaust = (is_fin && fin_k > 0U && fin_k <= 64U &&
+                               fin_mask == fin_full);
+        if (!has_wild && !is_bool_exhaust && !is_fin_exhaust) {
+            seed_add_diag(u, 208U, ln, fname,
+                          is_fin ? "non-exhaustive Fin<K> fiber match"
+                                 : "non-exhaustive match",
                           "add '_' wildcard arm");
         }
         return;
@@ -969,7 +1039,8 @@ static void check_node(seed_unit_t *u, uint32_t fn_idx, uint32_t node, bool in_l
     case SEED_OP_LET: {
         check_node(u, fn_idx, n->b, in_lane_branch, depth + 1U, magic_used, local_stack_bytes);
         if (n->a < 64U) {
-            if (n->slot_idx > 0U && n->slot_idx < u->slot_count) {
+            if (n->slot_idx > 0U && n->slot_idx < u->slot_count &&
+                u->slots[n->slot_idx].type_kind != (uint8_t)SEED_TY_NONE) {
                 inferred_from_slot(u, n->slot_idx, &g_local_ty[n->a]);
                 g_local_ty[n->a].is_mut = (n->flags & 1U) ? 1U : 0U;
                 if (g_node_ty[n->b].is_secret) g_local_ty[n->a].is_secret = 1U;

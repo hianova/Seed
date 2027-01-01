@@ -37,18 +37,6 @@ static uint32_t lean_find_type_idx_by_sym(const seed_unit_t *u, uint32_t sym) {
     return UINT32_C(0xFFFFFFFF);
 }
 
-static uint32_t lean_fn_ret_struct_idx(const seed_unit_t *u, const seed_fn_decl_t *fn) {
-    if (!u || !fn || fn->is_test || fn->is_prop || fn->ret_slot >= u->slot_count) {
-        return UINT32_C(0xFFFFFFFF);
-    }
-    const seed_slot_rec_t *s = &u->slots[fn->ret_slot];
-    if ((s->type_kind == (uint8_t)SEED_TY_STRUCT || s->type_kind == (uint8_t)SEED_TY_CELL64) &&
-        s->aux < u->type_count && !u->types[s->aux].is_alias) {
-        return s->aux;
-    }
-    return UINT32_C(0xFFFFFFFF);
-}
-
 static uint32_t lean_param_struct_idx(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t pi) {
     if (!u || !fn || pi >= fn->param_count) return UINT32_C(0xFFFFFFFF);
     uint32_t ti = fn->params[pi].type_idx;
@@ -121,7 +109,7 @@ static uint32_t lean_expr_struct_idx(const seed_unit_t *u, const seed_fn_decl_t 
             char fn_n[SEED_MAX_IDENT];
             seed_sym_read(u, u->fns[fi].name_sym, fn_n, sizeof(fn_n));
             if (seed_streq(fn_n, cname)) {
-                return lean_fn_ret_struct_idx(u, &u->fns[fi]);
+                return seed_fn_ret_struct_idx(u, &u->fns[fi]);
             }
         }
         return UINT32_C(0xFFFFFFFF);
@@ -1851,7 +1839,7 @@ static void emit_stmt_seq_lean(const seed_unit_t *u, const seed_fn_decl_t *fn, u
     }
 
     emit_lean_indent(out, indent);
-    uint32_t ret_st = ret_unit_zero ? lean_fn_ret_struct_idx(u, fn) : UINT32_C(0xFFFFFFFF);
+    uint32_t ret_st = ret_unit_zero ? seed_fn_ret_struct_idx(u, fn) : UINT32_C(0xFFFFFFFF);
     if (emit_tail_val && ret_cnt > 0U) {
         seed_buf_putc(out, '(');
         if (tail_node > 0U) emit_expr_lean(u, fn, tail_node, out, depth + 1U);
@@ -2597,7 +2585,7 @@ bool seed_emit_lean_spec_ex(const seed_unit_t *u, seed_buf_t *out, bool emit_eva
             seed_buf_putc(out, ')');
         }
         seed_buf_puts(out, " : ");
-        uint32_t ret_st = lean_fn_ret_struct_idx(u, fn);
+        uint32_t ret_st = seed_fn_ret_struct_idx(u, fn);
         if (ret_st < u->type_count) {
             emit_lean_struct_name(u, ret_st, out);
         } else {

@@ -51,6 +51,7 @@ static char g_opt_batch[1048576];
 static char g_lean_batch[1048576];
 static char g_tmp_buf[131072];
 static uint8_t g_wasm_buf[131072];
+static uint8_t g_spot_wasm[262144];
 static char g_batch_src[FUZZ_BATCH][8192];
 static size_t g_batch_len[FUZZ_BATCH];
 
@@ -639,7 +640,7 @@ typedef struct {
 } fuzz_res_t;
 
 static bool run_phase1_range(uint32_t start, uint32_t count,
-                             const char *lean_bin, const char *auditor_bin,
+                             const char *lean_bin,
                              bool do_spot, uint32_t *out_spot) {
     char dir[128];
     snprintf(dir, sizeof(dir), "/tmp/seed_fuzz_%ld", (long)getpid());
@@ -884,20 +885,20 @@ static bool run_phase1_range(uint32_t start, uint32_t count,
     }
 
     if (do_spot && spot_count > 0U) {
-        char acmd[4096];
-        seed_buf_t ab;
-        seed_buf_init(&ab, acmd, sizeof(acmd));
-        seed_buf_puts(&ab, auditor_bin);
-        seed_buf_puts(&ab, " wasm");
         for (uint32_t i = 0U; i < spot_count; ++i) {
-            seed_buf_putc(&ab, ' ');
-            seed_buf_puts(&ab, spot_paths[i]);
-        }
-        seed_buf_puts(&ab, " --ring0 --no-path-leaks --strict >/dev/null");
-        int arc = system(acmd);
-        if (arc == -1 || !WIFEXITED(arc) || WEXITSTATUS(arc) != 0) {
-            fprintf(stderr, "FAIL: auditor wasm --ring0 spot-check failed\n");
-            return false;
+            FILE *fp = fopen(spot_paths[i], "rb");
+            if (!fp) {
+                fprintf(stderr, "FAIL: cannot open spot-check wasm %s\n", spot_paths[i]);
+                return false;
+            }
+            size_t wn = fread(g_spot_wasm, 1U, sizeof(g_spot_wasm), fp);
+            fclose(fp);
+            uint32_t imp = 0U, bad = 0U, leaks = 0U;
+            if (wn == 0U || !seed_audit_wasm_buf(g_spot_wasm, wn, true, true, &imp, &bad, &leaks)) {
+                fprintf(stderr, "FAIL: native seed_audit_wasm_buf failed on %s (imp=%u bad=%u leaks=%u)\n",
+                        spot_paths[i], imp, bad, leaks);
+                return false;
+            }
         }
     }
 
@@ -978,11 +979,6 @@ int main(int argc, char **argv) {
             }
         }
     }
-    const char *auditor_bin = getenv("AUDITOR");
-    if (!auditor_bin || auditor_bin[0] == '\0') {
-        auditor_bin = "../nature/Auditor/build/auditor";
-    }
-
     uint32_t wasm_spot_checked = 0U;
     uint32_t tot_ep = 0U, tot_wp = 0U;
 
@@ -1009,7 +1005,7 @@ int main(int argc, char **argv) {
             if (pid == 0) {
                 close(fds[w][0]);
                 uint32_t sp = 0U;
-                bool ok = run_phase1_range(w_start, w_count, lean_bin, auditor_bin,
+                bool ok = run_phase1_range(w_start, w_count, lean_bin,
                                            (w == 0U), &sp);
                 if (ok) {
                     fuzz_res_t r = {sp, 0U};
@@ -1037,7 +1033,7 @@ int main(int argc, char **argv) {
         }
         if (!p1_ok) return 1;
     } else {
-        if (!run_phase1_range(0U, total, lean_bin, auditor_bin, true, &wasm_spot_checked)) {
+        if (!run_phase1_range(0U, total, lean_bin, true, &wasm_spot_checked)) {
             return 1;
         }
     }

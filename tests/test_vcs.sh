@@ -3,10 +3,6 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SEED="${SEED_BIN:-$ROOT/build/seed}"
-AUD="$(command -v auditor 2>/dev/null || true)"
-if [ -z "$AUD" ] && [ -x "$ROOT/../nature/Auditor/build/auditor" ]; then
-  AUD="$ROOT/../nature/Auditor/build/auditor"
-fi
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 REPO="$WORK/.seed"
@@ -274,17 +270,13 @@ echo "=== Scenario 7: export-git roundtrip ==="
 "$SEED" check --agent "$WORK/exported.seed"
 "$SEED" build "$WORK/exported.seed" -o "$WORK/exported.h" --with-pod
 "$SEED" emit-wasm "$WORK/exported.seed" -o "$WORK/exported.wasm"
-if [ -n "$AUD" ] && [ -x "$AUD" ]; then
-  "$AUD" wasm "$WORK/exported.wasm" --ring0 --no-path-leaks --strict
-else
-  echo "SKIP: auditor not found (skipping wasm strict gate in test_vcs.sh)"
-fi
+"$SEED" audit-bin --wasm "$WORK/exported.wasm" --ring0 --no-path-leaks --strict
 
 # --- Scenario 8: Bidirectional SDGC <-> .seed roundtrip & zero-text .sdat ---
 echo "=== Scenario 8: SDGC <-> .seed roundtrip & zero-text .sdat ==="
-"$SEED" lens to-sdag "$ROOT/std/jet2.seed" -o "$WORK/jet2.sdag" --col --with-decls
+"$SEED" lens to-sdag "$ROOT/tests/legacy/jet2.seed" -o "$WORK/jet2.sdag" --col --with-decls
 "$SEED" lens to-seed "$WORK/jet2.sdag" -o "$WORK/jet2_rt.seed"
-ABI_ORIG=$("$SEED" check --agent "$ROOT/std/jet2.seed" | grep -oE 'abi=0x[0-9A-Fa-f]+')
+ABI_ORIG=$("$SEED" check --agent "$ROOT/tests/legacy/jet2.seed" | grep -oE 'abi=0x[0-9A-Fa-f]+')
 ABI_RT=$("$SEED" check --agent "$WORK/jet2_rt.seed" | grep -oE 'abi=0x[0-9A-Fa-f]+')
 echo "jet2 orig=$ABI_ORIG rt=$ABI_RT"
 test -n "$ABI_ORIG" && test "$ABI_ORIG" = "$ABI_RT"

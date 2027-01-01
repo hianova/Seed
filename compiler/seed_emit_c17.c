@@ -84,18 +84,6 @@ static uint32_t expr_arena_cap(const seed_unit_t *u, const seed_fn_decl_t *fn, u
     return 0U;
 }
 
-static uint32_t fn_ret_struct_idx(const seed_unit_t *u, const seed_fn_decl_t *fn) {
-    if (!u || !fn || fn->is_test || fn->is_prop || fn->ret_slot >= u->slot_count) {
-        return UINT32_C(0xFFFFFFFF);
-    }
-    const seed_slot_rec_t *s = &u->slots[fn->ret_slot];
-    if ((s->type_kind == (uint8_t)SEED_TY_STRUCT || s->type_kind == (uint8_t)SEED_TY_CELL64) &&
-        s->aux < u->type_count && !u->types[s->aux].is_alias) {
-        return s->aux;
-    }
-    return UINT32_C(0xFFFFFFFF);
-}
-
 static uint32_t find_type_idx_by_sym(const seed_unit_t *u, uint32_t sym) {
     char target[SEED_MAX_IDENT];
     seed_sym_read(u, sym, target, sizeof(target));
@@ -145,7 +133,7 @@ static uint32_t expr_struct_idx(const seed_unit_t *u, const seed_fn_decl_t *fn,
     if (n->op == SEED_OP_CALL) {
         int32_t ci = c_find_fn_idx(u, n->a);
         if (ci >= 0) {
-            return fn_ret_struct_idx(u, &u->fns[ci]);
+            return seed_fn_ret_struct_idx(u, &u->fns[ci]);
         }
         return UINT32_C(0xFFFFFFFF);
     }
@@ -825,7 +813,7 @@ static void emit_expr_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
 }
 
 static void emit_ret_zero_c(const seed_unit_t *u, const seed_fn_decl_t *fn, seed_buf_t *out) {
-    uint32_t ret_st = fn_ret_struct_idx(u, fn);
+    uint32_t ret_st = seed_fn_ret_struct_idx(u, fn);
     if (ret_st < u->type_count) {
         char tn[SEED_MAX_IDENT];
         seed_sym_read(u, u->types[ret_st].name_sym, tn, sizeof(tn));
@@ -1590,7 +1578,7 @@ bool seed_emit_c17_ex(const seed_unit_t *u, seed_buf_t *out, bool include_pod_ab
         if (is_host_io) {
             seed_buf_puts(out, "#ifdef SEED_ENABLE_HOST_IO\n");
         }
-        uint32_t ret_st = fn_ret_struct_idx(u, fn);
+        uint32_t ret_st = seed_fn_ret_struct_idx(u, fn);
         if (ret_st < u->type_count) {
             char rtn[SEED_MAX_IDENT];
             seed_sym_read(u, u->types[ret_st].name_sym, rtn, sizeof(rtn));

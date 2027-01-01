@@ -1,4 +1,4 @@
-# Seed v4.0.0 Agent Card
+# Seed v5.0.0 Agent Card
 
 > Fixed low-entropy prefix for AI agents (`< 1,500 tokens`, 22 keywords, one canonical form).
 > Source of truth is 3-fiber binary `SDAG` + `SDAG-V` (`seed vcs`); `.seed` text is a reversible lens.
@@ -17,6 +17,7 @@
 - NO raw `>>` on signed `i64`/`Scaled` (`E0303`); use `ashr(x, k)` or `sym_shr(x, k)`.
 - NO undefined overflow; use `sat+`/`sat-`/`wrap+`/`wrap-`/`wrap*` or `Scaled`.
 - `Secret<T>` cannot enter `if`/`match`/`where`/slice idx/off; use `mux`/`select`.
+- `Fin<K>` `match` is fiber-exhaustive (`0..K-1` omits `_`, else `E0208`).
 - GPU `barrier()` only in `Uniform<bool>`, never `Lane<bool>`.
 - `cell64` must be exactly 64 bytes with explicit `pad: Vector<u8, N>`.
 
@@ -42,8 +43,8 @@
 
 ## 5. Agent, Package & Semantic VCS Workflow (No Worktrees)
 1. APIs/Fmt: `seed catalog --compact <f>` | `seed fmt <f> [-o out | --check]` | `seed fix --safe <f> -o <out>`.
-2. Check/Test/Run/Prove (`<5ms`, `<=25 tok/err`): `seed check --agent <f>` | `seed test <f>` | `seed run <f> [--fn n] [args]` | `seed prove <f> [--strict]` (universal `QF_BV` `∀`).
-3. Build/Synth/Opt/TV/CEGAR: `seed build <f> [-o out.h] [--with-pod] [--ring0-strict] [--egraph] [--lib out.a]` | `synth <spec.smath> -o <out.seed> [--lean-cert c.lean]` | `opt <f> -o <out.seed> --egraph [--verify-smt] [--lean-cert c.lean] [--stats]` | `verify-tv <f> [--asm] [--strict]` | `cegar <guard|synth|lean>` | `evidence|causal|rev|project|basis` | `emit-lean [--eval-main]` | `emit-wasm|emit-ts [--wasm-pages 1..16]` | `emit-wgsl` | `mdl` | `phase` | `audit-lean --strict`.
+2. Check/Test/Run/Prove (`<5ms`, `<=25 tok/err`): `seed check --agent <f>` | `seed test [--arm64] <f>` | `seed run [--arm64] <f> [--fn n] [args]` | `seed prove <f> [--strict]` (`QF_BV` `∀`).
+3. Build/ARM64/TV/Opt: `seed build <f> [-o out.h] [--with-pod] [--ring0-strict] [--native-arm64] [--egraph] [--lib out.a]` | `emit-arm64 <f> [--exec] -o <out>` | `audit-bin --arm64|--wasm|--gpu [--pure-gpr|--branchless|--fn n|--strict]` | `verify-tv <f> [--arm64] [--strict]` | `synth` | `opt --egraph [--verify-smt]` | `cegar <guard|synth|lean>` | `evidence|causal|rev|project|basis` | `emit-lean|wasm|ts|wgsl` | `mdl [--scan dir --strict]` | `phase` | `audit-lean --strict`.
 4. Std/Packages/MCP/LSP: `std/core/{math,crypto,transform,logic,spatial,adelic_crt,galois,evidence}.seed` | `pkg` | `mcp` | `lsp`.
 5. Semantic VCS (zero-text `.sdat`): `seed vcs put|rm|snap|merge|manifest|diff|pin|refute|undo|export-git`.
 

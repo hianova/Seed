@@ -1062,4 +1062,34 @@ int seed_rev_cli_main(uint32_t argc, char **argv);
 int seed_project_cli_main(uint32_t argc, char **argv);
 int seed_basis_cli_main(uint32_t argc, char **argv);
 
+/* v5.0 Native AArch64 Backend, Signed Standalone Exec & Self-Verifier */
+size_t seed_emit_arm64_obj(const seed_unit_t *u, uint8_t *out, size_t cap);
+size_t seed_emit_arm64_exec(const seed_unit_t *u, const char *entry_name,
+                            uint8_t *out, size_t cap);
+bool seed_arm64_jit_test_unit(const seed_unit_t *u, int *out_exit);
+bool seed_arm64_jit_run_fn(const seed_unit_t *u, uint32_t fn_idx, const uint64_t *args,
+                           uint32_t argc, int *out_exit);
+int seed_emit_arm64_cli_main(uint32_t argc, char **argv);
+bool seed_audit_wasm_buf(const uint8_t *buf, size_t len, bool ring0, bool no_path_leaks,
+                         uint32_t *out_imports, uint32_t *out_bad_ops, uint32_t *out_leaks);
+int seed_audit_bin_cli_main(uint32_t argc, char **argv);
+bool seed_smt_verify_arm64_equiv(const seed_unit_t *u, uint32_t *out_proved,
+                                 uint32_t *out_skipped, uint32_t *out_refuted);
+
+/* v5.0 Shared MDL & Emitter Helpers (eliminates cross-file clones) */
+uint64_t seed_mdl_kt_bits(const seed_unit_t *u);
+uint64_t seed_mdl_motif_hash(const seed_unit_t *u, uint32_t i);
+
+static inline uint32_t seed_fn_ret_struct_idx(const seed_unit_t *u, const seed_fn_decl_t *fn) {
+    if (!u || !fn || fn->is_test || fn->is_prop || fn->ret_slot >= u->slot_count) {
+        return UINT32_C(0xFFFFFFFF);
+    }
+    const seed_slot_rec_t *s = &u->slots[fn->ret_slot];
+    if ((s->type_kind == (uint8_t)SEED_TY_STRUCT || s->type_kind == (uint8_t)SEED_TY_CELL64) &&
+        s->aux < u->type_count && !u->types[s->aux].is_alias) {
+        return s->aux;
+    }
+    return UINT32_C(0xFFFFFFFF);
+}
+
 #endif /* SEED_COMMON_H */

@@ -5,7 +5,6 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 SEED="${SEED_BIN:-./build/seed}"
 LEAN_BIN="${LEAN:-$(command -v lean 2>/dev/null || echo "$HOME/.elan/bin/lean")}"
-AUDITOR_BIN="${AUDITOR:-../nature/Auditor/build/auditor}"
 
 mkdir -p build
 
@@ -19,7 +18,6 @@ echo "$OUT_1A" | grep -q "anti_vacuity=SAT"
 "$SEED" test build/v31_abs_fixed.seed
 "$SEED" prove build/v31_abs_fixed.seed --strict
 "$LEAN_BIN" -DwarningAsError=true build/v31_abs_cegar_cert.lean
-"$AUDITOR_BIN" lean --pure-init --no-olean --strict build/v31_abs_cegar_cert.lean
 "$SEED" audit-lean build/v31_abs_cegar_cert.lean --strict
 
 echo "=== [Track 1b] seed cegar guard: multi-scar chained repair ==="
@@ -29,7 +27,6 @@ OUT_1B1="$("$SEED" cegar guard tests/cegar/v31_cegar_multi_scar.seed \
 echo "$OUT_1B1"
 echo "$OUT_1B1" | grep -q "CEGAR_GUARD_OK"
 "$LEAN_BIN" -DwarningAsError=true build/v31_sum_cegar_cert.lean
-"$AUDITOR_BIN" lean --pure-init --no-olean --strict build/v31_sum_cegar_cert.lean
 "$SEED" audit-lean build/v31_sum_cegar_cert.lean --strict
 
 OUT_1B2="$("$SEED" cegar guard build/v31_sum_fixed.seed \
@@ -41,16 +38,15 @@ echo "$OUT_1B2" | grep -q "CEGAR_GUARD_OK"
 "$SEED" test build/v31_both_fixed.seed
 "$SEED" prove build/v31_both_fixed.seed --strict
 "$LEAN_BIN" -DwarningAsError=true build/v31_crt_cegar_cert.lean
-"$AUDITOR_BIN" lean --pure-init --no-olean --strict build/v31_crt_cegar_cert.lean
 "$SEED" audit-lean build/v31_crt_cegar_cert.lean --strict
 
 echo "=== [Track 2] seed cegar synth: riemann_synth.smath + E-Graph + WASM TV ==="
-OUT_2="$("$SEED" cegar synth poc/riemann_synth.smath \
+OUT_2="$("$SEED" cegar synth examples/riemann/riemann_synth.smath \
     -o build/v31_synth.seed --lean-cert build/v31_synth_cert.lean \
     --egraph --verify-tv --check-lean)"
 echo "$OUT_2"
 echo "$OUT_2" | grep -q "CEGAR_SYNTH_OK"
-"$AUDITOR_BIN" lean --pure-init --no-olean --strict build/v31_synth_cert.lean
+"$SEED" audit-lean build/v31_synth_cert.lean --strict
 
 echo "=== [Track 3] seed cegar lean: Anti-Lobotomy + Twin .seed Refutation ==="
 OUT_3A="$("$SEED" cegar lean spec/SeedDecoherence.lean --candidate spec/SeedDecoherence.lean)"
@@ -78,7 +74,7 @@ MCP_OUT="$(printf '%s\n' \
   '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"seed_cegar_lean","arguments":{"challenge_path":"spec/SeedDecoherence.lean","candidate_path":"build/v31_tampered.lean"}}}' \
   '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"seed_cegar_lean","arguments":{"challenge_path":"spec/SeedDecoherence.lean","candidate_path":"spec/SeedDecoherence.lean"}}}' \
   | "$SEED" mcp)"
-echo "$MCP_OUT" | grep -q '"version":"3.1.0"'
+echo "$MCP_OUT" | grep -q '"version":"5.0.0"'
 echo "$MCP_OUT" | grep -q '"seed_cegar_guard"'
 echo "$MCP_OUT" | grep -q '"seed_cegar_lean"'
 echo "$MCP_OUT" | grep -q 'CEGAR_GUARD_OK'

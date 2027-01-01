@@ -1,0 +1,48 @@
+namespace v50_hott_fiber_projection
+
+// HoTT Zero-Runtime-Cost Fiber Projection over Fin<4> & Omega Sieve
+// No enum / Result / Object runtime types: just fixed-width integer carrier,
+// base coordinate Fin<4>, and exhaustive static fiber projection (E0208).
+
+pub cell64 FiberState64 {
+    lane0: u64,
+    lane1: u64,
+    lane2: u64,
+    lane3: u64,
+    sieve: u64,
+    epoch: u64,
+    pad: Vector<u8, 16>,
+}
+
+pub fn project_fiber4(tag: Fin<4>, payload: u64) -> u64 {
+    match tag {
+        0 => payload wrap+ 10,
+        1 => payload wrap* 3,
+        2 => payload ^ 0x55,
+        3 => (payload << 1) wrap+ 1,
+    }
+}
+
+pub fn omega_select(sieve_ok: u64, committed: u64, fallback: u64) -> u64 {
+    select(sieve_ok != 0, committed, fallback)
+}
+
+pub fn step_fiber(tag: Fin<4>, payload: u64, sieve_ok: u64) -> u64 {
+    let val = project_fiber4(tag, payload)
+    omega_select(sieve_ok, val, 0xDEAD)
+}
+
+test "hott_fin4_fiber_projection" {
+    assert_eq(project_fiber4(0, 5), 15)
+    assert_eq(project_fiber4(1, 5), 15)
+    assert_eq(project_fiber4(2, 0xFF), 0xAA)
+    assert_eq(project_fiber4(3, 7), 15)
+    assert_eq(step_fiber(2, 0x55, 1), 0)
+    assert_eq(step_fiber(2, 0x55, 0), 0xDEAD)
+}
+
+property "omega_select_sound" (c: u64, a: u64, b: u64) {
+    assert_eq(omega_select(0, a, b), b)
+    assert_eq(omega_select(1, a, b), a)
+    assert_eq(step_fiber(2, c, 0), 0xDEAD)
+}

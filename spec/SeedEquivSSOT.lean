@@ -17,7 +17,7 @@
        extracting optimal trees from the same sound `EClass` yields identical denotations:
          `eval env (extract c1 ec) = eval env (extract c2 ec)`.
     6. Exact soundness proofs for all E-Graph algebraic/strength-reduction/factoring rules
-       implemented in `compiler/seed_project.c`.
+       implemented in `compiler/seed_egraph.c`.
     7. Concrete hardware profile instances (`gprCost`, `wasmCost`, `gpuCost`) with a
        machine-checked divergence witness proving they select genuinely distinct ASTs
        with identical semantics.

@@ -22,7 +22,7 @@ static const char *cg_resolve_lean(char *buf, size_t cap) {
 /* ============================================================================
  * SEED_CEGAR — Native Zero-Heap Inductive-Deductive CEGAR Engine (v3.1)
  * ============================================================================
- * Converges nature/MATH's three CEGAR pillars directly inside `build/seed`:
+ * Unified Inductive-Deductive CEGAR & Basis-Discovery Engine (v3.1/v4.0/v5.0):
  *   1. `seed cegar guard`: Concrete `seed_interp` pool + Z3 QF_BV exact
  *      `(get-value ...)` scar extraction + Pure-GPR 64-bit bitmask stump
  *      scorer (`viol_blocked` -> `train_kept` -> `mdl_cost`) -> Anti-Vacuity
@@ -32,6 +32,9 @@ static const char *cg_resolve_lean(char *buf, size_t cap) {
  *   3. `seed cegar lean`:  Anti-Lobotomy Lean 4 gate (`E0801..E0804` challenge
  *      signature lock) + optional `--seed` early QF_BV counterexample stop +
  *      real `lean -DwarningAsError=true` check.
+ *   4. `seed basis`:       Shares the exact sample/scar/bitmask core above to
+ *      detect 1D geometric obstruction (`BASIS_OBSTRUCTION`) and synthesize
+ *      2-variable lifted features (`parity`, `diff-eq`, `diag-sum`, `norm-le`).
  *
  * Strictly zero heap, zero float/double, zero network, NSW-0 clean.
  * ============================================================================ */
@@ -56,7 +59,7 @@ static uint64_t g_cg_cand_masks[CEGAR_MAX_CANDS][CEGAR_SAMPLE_WORDS];
 static seed_cegar_atom_t g_cg_cands[CEGAR_MAX_CANDS];
 static seed_cegar_atom_t g_cg_chosen[CEGAR_MAX_ROUNDS];
 
-/* --- Pure-GPR Bitmask Scoring Core (from nature/MATH math_cegar_ring0.c) --- */
+/* --- Shared Pure-GPR Bitmask Scoring Core --- */
 
 static uint32_t cg_popcnt64(uint64_t x) {
     x = x - ((x >> 1U) & UINT64_C(0x5555555555555555));
@@ -1123,4 +1126,693 @@ int seed_cegar_cli_main(uint32_t argc, char **argv) {
     }
     fprintf(stderr, "ERROR: unknown seed cegar subcommand `%s`\n", sub);
     return 1;
+}
+
+/* ============================================================================
+ * Unified `seed basis` Obstruction-Driven Automatic Basis Discovery (v4.0/v5.0)
+ * Reuses g_cg_unit, g_cg_samples, g_cg_scars, cg_popcnt64, cg_rng, cg_mask_set,
+ * cg_param_is_signed, cg_eval_atom, cg_atom_eq, cg_rewrite_prop_source, etc.
+ * ============================================================================ */
+
+#define BASIS_MAX_BASE_ROUNDS 6U
+#define BASIS_MAX_LIFT_CANDS  256U
+#define BASIS_MDL_SCAR_W      64U
+#define BASIS_NORM_SAFE_S     UINT64_C(0xB504F333)
+
+typedef enum {
+    BS_LIFT_PARITY = 0,
+    BS_LIFT_DIFF_EQ,
+    BS_LIFT_DIAG_SUM,
+    BS_LIFT_NORM_LE
+} bs_lift_kind_t;
+
+typedef struct {
+    uint8_t kind;
+    uint8_t p0;
+    uint8_t p1;
+    uint8_t is_signed;
+    uint32_t mdl_cost;
+    uint64_t bound;
+    uint64_t scale;
+} bs_lift_t;
+
+static char g_bs_probe[4096];
+static bs_lift_t g_bs_lift_cands[BASIS_MAX_LIFT_CANDS];
+static uint64_t g_bs_lift_masks[BASIS_MAX_LIFT_CANDS][CEGAR_SAMPLE_WORDS];
+static uint32_t g_bs_lift_order[BASIS_MAX_LIFT_CANDS];
+static uint32_t g_bs_lift_unblk[BASIS_MAX_LIFT_CANDS];
+static uint32_t g_bs_lift_kept[BASIS_MAX_LIFT_CANDS];
+
+static uint64_t bs_isqrt64(uint64_t n) {
+    uint64_t res = UINT64_C(0);
+    uint64_t bit = UINT64_C(1) << 62U;
+    while (bit > n) bit >>= 2U;
+    while (bit != UINT64_C(0)) {
+        if (n >= res + bit) {
+            n = n - (res + bit);
+            res = (res >> 1U) + bit;
+        } else {
+            res >>= 1U;
+        }
+        bit >>= 2U;
+    }
+    return res;
+}
+
+static uint32_t bs_mask_count(const uint64_t *words, uint32_t nwords) {
+    uint32_t tot = 0U;
+    for (uint32_t i = 0U; i < nwords && i < CEGAR_SAMPLE_WORDS; ++i) {
+        tot += cg_popcnt64(words[i]);
+    }
+    return tot;
+}
+
+static bool bs_sample_exists(uint32_t sample_cnt, const uint64_t *vals, uint32_t np) {
+    for (uint32_t i = 0U; i < sample_cnt && i < CEGAR_MAX_SAMPLES; ++i) {
+        bool eq = true;
+        for (uint32_t p = 0U; p < np && p < SEED_MAX_PARAMS; ++p) {
+            if (g_cg_samples[i][p] != vals[p]) { eq = false; break; }
+        }
+        if (eq) return true;
+    }
+    return false;
+}
+
+static bool bs_add_sample(const seed_unit_t *u, uint32_t prop_fi, uint32_t np,
+                          const uint64_t *vals, uint32_t *sample_cnt,
+                          uint64_t *train_mask, uint64_t *viol_mask, bool force_viol) {
+    if (*sample_cnt >= CEGAR_MAX_SAMPLES || bs_sample_exists(*sample_cnt, vals, np)) return false;
+    bool passed = false;
+    bool ok = seed_interp_eval_prop(u, prop_fi, vals, np, &passed);
+    if (!ok) {
+        if (!force_viol) return false;
+        passed = false;
+    }
+    if (force_viol) passed = false;
+    uint32_t idx = *sample_cnt;
+    for (uint32_t p = 0U; p < np && p < SEED_MAX_PARAMS; ++p) g_cg_samples[idx][p] = vals[p];
+    g_cg_sample_pass[idx] = passed ? 1U : 0U;
+    if (passed) cg_mask_set(train_mask, idx);
+    else cg_mask_set(viol_mask, idx);
+    (*sample_cnt)++;
+    return true;
+}
+
+static uint32_t bs_build_base_cands(const seed_unit_t *u, const seed_fn_decl_t *fn,
+                                    uint32_t sample_cnt, uint32_t scar_cnt) {
+    uint32_t cnt = 0U;
+    uint32_t np = (fn->param_count > SEED_MAX_PARAMS) ? SEED_MAX_PARAMS : fn->param_count;
+    static const uint64_t kUBounds[10] = {
+        UINT64_C(0), UINT64_C(1), UINT64_C(2), UINT64_C(4), UINT64_C(8),
+        UINT64_C(16), UINT64_C(32), UINT64_C(255), UINT64_C(65535), UINT64_C(0xFFFFFFFF)
+    };
+    for (uint32_t p = 0U; p < np; ++p) {
+        bool sgn = cg_param_is_signed(u, fn, p);
+        uint8_t ps = sgn ? 1U : 0U;
+        if (sgn) {
+            cg_push_cand(&cnt, (uint8_t)SEED_CG_GE_CONST, (uint8_t)p, (uint8_t)p, ps, 16U, UINT64_C(0));
+            cg_push_cand(&cnt, (uint8_t)SEED_CG_GT_CONST, (uint8_t)p, (uint8_t)p, ps, 16U, UINT64_C(0));
+        }
+        for (uint32_t k = 0U; k < 10U; ++k) {
+            cg_push_cand(&cnt, (uint8_t)SEED_CG_LE_CONST, (uint8_t)p, (uint8_t)p, ps, 16U, kUBounds[k]);
+            if (kUBounds[k] > UINT64_C(0)) {
+                cg_push_cand(&cnt, (uint8_t)SEED_CG_LT_CONST, (uint8_t)p, (uint8_t)p, ps, 16U, kUBounds[k]);
+            }
+        }
+        uint64_t max_b = UINT64_C(0);
+        bool have_b = false;
+        for (uint32_t si = 0U; si < sample_cnt && si < CEGAR_MAX_SAMPLES; ++si) {
+            if (!g_cg_sample_pass[si]) continue;
+            uint64_t v = g_cg_samples[si][p];
+            if (!have_b || (!sgn && v > max_b) || (sgn && ((int64_t)v) > ((int64_t)max_b))) {
+                max_b = v;
+                have_b = true;
+            }
+        }
+        if (have_b) cg_push_cand(&cnt, (uint8_t)SEED_CG_LE_CONST, (uint8_t)p, (uint8_t)p, ps, 16U, max_b);
+        for (uint32_t si = 0U; si < scar_cnt && si < CEGAR_MAX_SCARS; ++si) {
+            uint64_t sv = g_cg_scars[si][p];
+            cg_push_cand(&cnt, (uint8_t)SEED_CG_NEQ_CONST, (uint8_t)p, (uint8_t)p, ps, 18U, sv);
+            if (!sgn && sv > UINT64_C(0)) {
+                cg_push_cand(&cnt, (uint8_t)SEED_CG_LT_CONST, (uint8_t)p, (uint8_t)p, ps, 16U, sv);
+                cg_push_cand(&cnt, (uint8_t)SEED_CG_LE_CONST, (uint8_t)p, (uint8_t)p, ps, 16U, sv - UINT64_C(1));
+            }
+            cg_push_cand(&cnt, (uint8_t)SEED_CG_GT_CONST, (uint8_t)p, (uint8_t)p, ps, 16U, sv);
+            cg_push_cand(&cnt, (uint8_t)SEED_CG_GE_CONST, (uint8_t)p, (uint8_t)p, ps, 16U, sv);
+            if (sgn && ((int64_t)sv) > 0) {
+                cg_push_cand(&cnt, (uint8_t)SEED_CG_LT_CONST, (uint8_t)p, (uint8_t)p, ps, 16U, sv);
+            }
+        }
+    }
+    return cnt;
+}
+
+static bool bs_select_base_atom(uint32_t cand_cnt, uint32_t sample_cnt,
+                                const uint64_t *viol_active, const uint64_t *train_all,
+                                uint32_t chosen_cnt, uint32_t *out_idx) {
+    uint32_t nwords = (sample_cnt + 63U) >> 6U;
+    if (nwords > CEGAR_SAMPLE_WORDS) nwords = CEGAR_SAMPLE_WORDS;
+    uint32_t total_train = bs_mask_count(train_all, nwords);
+    bool found = false;
+    uint32_t best_idx = 0U, best_vb = 0U, best_mdl = UINT32_C(0xFFFFFFFF);
+    for (uint32_t ci = 0U; ci < cand_cnt && ci < CEGAR_MAX_CANDS; ++ci) {
+        bool dup = false;
+        for (uint32_t gi = 0U; gi < chosen_cnt && gi < BASIS_MAX_BASE_ROUNDS; ++gi) {
+            if (cg_atom_eq(&g_cg_cands[ci], &g_cg_chosen[gi])) { dup = true; break; }
+        }
+        if (dup) continue;
+        for (uint32_t w = 0U; w < CEGAR_SAMPLE_WORDS; ++w) g_cg_cand_masks[ci][w] = UINT64_C(0);
+        for (uint32_t si = 0U; si < sample_cnt && si < CEGAR_MAX_SAMPLES; ++si) {
+            if (cg_eval_atom(&g_cg_cands[ci], g_cg_samples[si])) cg_mask_set(g_cg_cand_masks[ci], si);
+        }
+        uint32_t vb = 0U, tk = 0U;
+        cg_score_mask(g_cg_cand_masks[ci], viol_active, train_all, nwords, &vb, &tk);
+        if (vb == 0U || tk != total_train) continue;
+        uint32_t mdl = g_cg_cands[ci].mdl_cost;
+        if (!found || vb > best_vb || (vb == best_vb && mdl < best_mdl)) {
+            found = true; best_idx = ci; best_vb = vb; best_mdl = mdl;
+        }
+    }
+    if (!found) return false;
+    *out_idx = best_idx;
+    return true;
+}
+
+static bool bs_lift_eq(const bs_lift_t *a, const bs_lift_t *b) {
+    return a->kind == b->kind && a->p0 == b->p0 && a->p1 == b->p1 &&
+           a->is_signed == b->is_signed && a->bound == b->bound && a->scale == b->scale;
+}
+
+static bool bs_eval_lift(const bs_lift_t *f, const uint64_t *vals) {
+    uint64_t v0 = vals[f->p0];
+    uint64_t v1 = vals[f->p1];
+    switch ((bs_lift_kind_t)f->kind) {
+    case BS_LIFT_PARITY:
+        return ((v0 ^ v1) & UINT64_C(1)) == UINT64_C(0);
+    case BS_LIFT_DIFF_EQ:
+        return v0 == v1;
+    case BS_LIFT_DIAG_SUM: {
+        if (f->is_signed && (((int64_t)v0) < 0 || ((int64_t)v1) < 0)) return false;
+        uint64_t s = v0 + v1;
+        return (s <= f->bound) && (s >= v0);
+    }
+    case BS_LIFT_NORM_LE: {
+        if (f->is_signed && (((int64_t)v0) < 0 || ((int64_t)v1) < 0)) return false;
+        if (v0 > f->scale || v1 > f->scale) return false;
+        return ((v0 * v0) + (v1 * v1)) <= f->bound;
+    }
+    default:
+        return false;
+    }
+}
+
+static void bs_push_lift_cand(uint32_t *cnt, uint8_t kind, uint8_t p0, uint8_t p1,
+                              uint8_t is_signed, uint32_t mdl, uint64_t bound, uint64_t scale) {
+    if (*cnt >= BASIS_MAX_LIFT_CANDS) return;
+    bs_lift_t f = { kind, p0, p1, is_signed, mdl, bound, scale };
+    for (uint32_t i = 0U; i < *cnt; ++i) {
+        if (bs_lift_eq(&g_bs_lift_cands[i], &f)) return;
+    }
+    g_bs_lift_cands[(*cnt)++] = f;
+}
+
+static uint64_t bs_norm_safe_scale(uint64_t r) {
+    uint64_t s = bs_isqrt64(r);
+    return (s > BASIS_NORM_SAFE_S) ? BASIS_NORM_SAFE_S : s;
+}
+
+static uint32_t bs_build_lift_cands(const seed_unit_t *u, const seed_fn_decl_t *fn,
+                                    uint32_t sample_cnt, uint32_t scar_cnt) {
+    uint32_t cnt = 0U;
+    uint32_t np = (fn->param_count > SEED_MAX_PARAMS) ? SEED_MAX_PARAMS : fn->param_count;
+    static const uint64_t kDiagBounds[12] = {
+        UINT64_C(2), UINT64_C(4), UINT64_C(8), UINT64_C(10), UINT64_C(16), UINT64_C(32),
+        UINT64_C(64), UINT64_C(128), UINT64_C(255), UINT64_C(256), UINT64_C(1024), UINT64_C(65535)
+    };
+    static const uint64_t kNormBounds[13] = {
+        UINT64_C(1), UINT64_C(2), UINT64_C(4), UINT64_C(8), UINT64_C(9), UINT64_C(16),
+        UINT64_C(25), UINT64_C(32), UINT64_C(64), UINT64_C(100), UINT64_C(128), UINT64_C(256), UINT64_C(1024)
+    };
+    for (uint32_t p0 = 0U; p0 < np; ++p0) {
+        for (uint32_t p1 = p0 + 1U; p1 < np; ++p1) {
+            bool sgn = cg_param_is_signed(u, fn, p0) || cg_param_is_signed(u, fn, p1);
+            uint8_t ps = sgn ? 1U : 0U;
+            uint32_t extra = sgn ? 8U : 0U;
+            bs_push_lift_cand(&cnt, (uint8_t)BS_LIFT_PARITY, (uint8_t)p0, (uint8_t)p1, ps, 10U, 0U, 0U);
+            bs_push_lift_cand(&cnt, (uint8_t)BS_LIFT_DIFF_EQ, (uint8_t)p0, (uint8_t)p1, ps, 10U, 0U, 0U);
+            uint64_t max_b_sum = 0U, min_v_sum = 0U, max_b_r2 = 0U, min_v_r2 = 0U;
+            bool hb_s = false, hv_s = false, hb_r = false, hv_r = false;
+            for (uint32_t si = 0U; si < sample_cnt && si < CEGAR_MAX_SAMPLES; ++si) {
+                uint64_t v0 = g_cg_samples[si][p0], v1 = g_cg_samples[si][p1];
+                if (sgn && (((int64_t)v0) < 0 || ((int64_t)v1) < 0)) continue;
+                uint64_t sum = v0 + v1;
+                if (sum >= v0) {
+                    if (g_cg_sample_pass[si]) { if (!hb_s || sum > max_b_sum) { max_b_sum = sum; hb_s = true; } }
+                    else { if (!hv_s || sum < min_v_sum) { min_v_sum = sum; hv_s = true; } }
+                }
+                if (v0 <= BASIS_NORM_SAFE_S && v1 <= BASIS_NORM_SAFE_S) {
+                    uint64_t r2 = (v0 * v0) + (v1 * v1);
+                    if (g_cg_sample_pass[si]) { if (!hb_r || r2 > max_b_r2) { max_b_r2 = r2; hb_r = true; } }
+                    else { if (!hv_r || r2 < min_v_r2) { min_v_r2 = r2; hv_r = true; } }
+                }
+            }
+            if (hb_s) bs_push_lift_cand(&cnt, (uint8_t)BS_LIFT_DIAG_SUM, (uint8_t)p0, (uint8_t)p1, ps, 14U + extra, max_b_sum, 0U);
+            if (hv_s && min_v_sum > 0U) bs_push_lift_cand(&cnt, (uint8_t)BS_LIFT_DIAG_SUM, (uint8_t)p0, (uint8_t)p1, ps, 14U + extra, min_v_sum - 1U, 0U);
+            for (uint32_t k = 0U; k < 12U; ++k) bs_push_lift_cand(&cnt, (uint8_t)BS_LIFT_DIAG_SUM, (uint8_t)p0, (uint8_t)p1, ps, 14U + extra, kDiagBounds[k], 0U);
+            for (uint32_t si = 0U; si < scar_cnt && si < CEGAR_MAX_SCARS; ++si) {
+                uint64_t v0 = g_cg_scars[si][p0], v1 = g_cg_scars[si][p1];
+                if (sgn && (((int64_t)v0) < 0 || ((int64_t)v1) < 0)) continue;
+                uint64_t sum = v0 + v1;
+                if (sum >= v0 && sum > 0U) bs_push_lift_cand(&cnt, (uint8_t)BS_LIFT_DIAG_SUM, (uint8_t)p0, (uint8_t)p1, ps, 14U + extra, sum - 1U, 0U);
+            }
+            if (hb_r) bs_push_lift_cand(&cnt, (uint8_t)BS_LIFT_NORM_LE, (uint8_t)p0, (uint8_t)p1, ps, 18U + extra, max_b_r2, bs_norm_safe_scale(max_b_r2));
+            if (hv_r && min_v_r2 > 0U) bs_push_lift_cand(&cnt, (uint8_t)BS_LIFT_NORM_LE, (uint8_t)p0, (uint8_t)p1, ps, 18U + extra, min_v_r2 - 1U, bs_norm_safe_scale(min_v_r2 - 1U));
+            for (uint32_t k = 0U; k < 13U; ++k) bs_push_lift_cand(&cnt, (uint8_t)BS_LIFT_NORM_LE, (uint8_t)p0, (uint8_t)p1, ps, 18U + extra, kNormBounds[k], bs_norm_safe_scale(kNormBounds[k]));
+        }
+    }
+    return cnt;
+}
+
+static void bs_fmt_lift_expr(const bs_lift_t *f, const seed_unit_t *u,
+                             const seed_fn_decl_t *fn, bool for_lean, seed_buf_t *out) {
+    char p0[SEED_MAX_IDENT], p1[SEED_MAX_IDENT];
+    seed_sym_read(u, fn->params[f->p0].name_sym, p0, sizeof(p0));
+    seed_sym_read(u, fn->params[f->p1].name_sym, p1, sizeof(p1));
+    switch ((bs_lift_kind_t)f->kind) {
+    case BS_LIFT_PARITY:
+        seed_buf_puts(out, for_lean ? "(((" : "(("); seed_buf_puts(out, p0);
+        seed_buf_puts(out, for_lean ? " ^^^ " : " ^ "); seed_buf_puts(out, p1);
+        seed_buf_puts(out, for_lean ? ") &&& 1) == 0)" : ") & 1) == 0");
+        break;
+    case BS_LIFT_DIFF_EQ:
+        seed_buf_putc(out, '('); seed_buf_puts(out, p0);
+        seed_buf_puts(out, " == "); seed_buf_puts(out, p1); seed_buf_putc(out, ')');
+        break;
+    case BS_LIFT_DIAG_SUM:
+        if (f->is_signed) {
+            seed_buf_putc(out, '('); seed_buf_puts(out, p0); seed_buf_puts(out, " >= 0) && (");
+            seed_buf_puts(out, p1); seed_buf_puts(out, " >= 0) && ");
+        }
+        if (for_lean) {
+            seed_buf_puts(out, "(((("); seed_buf_puts(out, p0); seed_buf_puts(out, " + "); seed_buf_puts(out, p1);
+            seed_buf_puts(out, ") % 18446744073709551616) <= "); seed_buf_put_u64(out, f->bound);
+            seed_buf_puts(out, ") && ((("); seed_buf_puts(out, p0); seed_buf_puts(out, " + "); seed_buf_puts(out, p1);
+            seed_buf_puts(out, ") % 18446744073709551616) >= "); seed_buf_puts(out, p0); seed_buf_puts(out, "))");
+        } else {
+            seed_buf_puts(out, "(("); seed_buf_puts(out, p0); seed_buf_puts(out, " wrap+ "); seed_buf_puts(out, p1);
+            seed_buf_puts(out, ") <= "); seed_buf_put_u64(out, f->bound);
+            seed_buf_puts(out, ") && (("); seed_buf_puts(out, p0); seed_buf_puts(out, " wrap+ "); seed_buf_puts(out, p1);
+            seed_buf_puts(out, ") >= "); seed_buf_puts(out, p0); seed_buf_putc(out, ')');
+        }
+        break;
+    case BS_LIFT_NORM_LE:
+        if (f->is_signed) {
+            seed_buf_putc(out, '('); seed_buf_puts(out, p0); seed_buf_puts(out, " >= 0) && (");
+            seed_buf_puts(out, p1); seed_buf_puts(out, " >= 0) && ");
+        }
+        seed_buf_putc(out, '('); seed_buf_puts(out, p0); seed_buf_puts(out, " <= "); seed_buf_put_u64(out, f->scale);
+        seed_buf_puts(out, ") && ("); seed_buf_puts(out, p1); seed_buf_puts(out, " <= "); seed_buf_put_u64(out, f->scale);
+        if (for_lean) {
+            seed_buf_puts(out, ") && ((((("); seed_buf_puts(out, p0); seed_buf_puts(out, " * "); seed_buf_puts(out, p0);
+            seed_buf_puts(out, ") % 18446744073709551616) + (("); seed_buf_puts(out, p1); seed_buf_puts(out, " * ");
+            seed_buf_puts(out, p1); seed_buf_puts(out, ") % 18446744073709551616)) % 18446744073709551616) <= ");
+        } else {
+            seed_buf_puts(out, ") && ((("); seed_buf_puts(out, p0); seed_buf_puts(out, " wrap* "); seed_buf_puts(out, p0);
+            seed_buf_puts(out, ") wrap+ ("); seed_buf_puts(out, p1); seed_buf_puts(out, " wrap* "); seed_buf_puts(out, p1);
+            seed_buf_puts(out, ")) <= ");
+        }
+        seed_buf_put_u64(out, f->bound); seed_buf_putc(out, ')');
+        break;
+    default:
+        seed_buf_puts(out, "false");
+        break;
+    }
+}
+
+static bool bs_lift_better(uint32_t a, uint32_t b) {
+    if (g_bs_lift_unblk[a] != g_bs_lift_unblk[b]) return g_bs_lift_unblk[a] < g_bs_lift_unblk[b];
+    if (g_bs_lift_kept[a] != g_bs_lift_kept[b]) return g_bs_lift_kept[a] > g_bs_lift_kept[b];
+    return g_bs_lift_cands[a].mdl_cost < g_bs_lift_cands[b].mdl_cost;
+}
+
+static uint32_t bs_rank_lift_cands(uint32_t cand_cnt, uint32_t sample_cnt,
+                                   const uint64_t *viol_all, const uint64_t *train_all) {
+    uint32_t nwords = (sample_cnt + 63U) >> 6U;
+    if (nwords > CEGAR_SAMPLE_WORDS) nwords = CEGAR_SAMPLE_WORDS;
+    uint32_t total_viol = bs_mask_count(viol_all, nwords);
+    uint32_t ranked = 0U;
+    for (uint32_t ci = 0U; ci < cand_cnt && ci < BASIS_MAX_LIFT_CANDS; ++ci) {
+        for (uint32_t w = 0U; w < CEGAR_SAMPLE_WORDS; ++w) g_bs_lift_masks[ci][w] = UINT64_C(0);
+        for (uint32_t si = 0U; si < sample_cnt && si < CEGAR_MAX_SAMPLES; ++si) {
+            if (bs_eval_lift(&g_bs_lift_cands[ci], g_cg_samples[si])) cg_mask_set(g_bs_lift_masks[ci], si);
+        }
+        uint32_t vb = 0U, tk = 0U;
+        cg_score_mask(g_bs_lift_masks[ci], viol_all, train_all, nwords, &vb, &tk);
+        if (tk == 0U) continue;
+        g_bs_lift_unblk[ci] = (total_viol >= vb) ? (total_viol - vb) : 0U;
+        g_bs_lift_kept[ci] = tk;
+        g_bs_lift_order[ranked++] = ci;
+    }
+    for (uint32_t i = 1U; i < ranked; ++i) {
+        uint32_t key = g_bs_lift_order[i];
+        uint32_t j = i;
+        while (j > 0U && bs_lift_better(key, g_bs_lift_order[j - 1U])) {
+            g_bs_lift_order[j] = g_bs_lift_order[j - 1U];
+            j--;
+        }
+        g_bs_lift_order[j] = key;
+    }
+    return ranked;
+}
+
+static bool bs_slot_type_name(const seed_unit_t *u, uint16_t sl, char *dst, size_t cap) {
+    if (!u || sl >= u->slot_count) return false;
+    switch ((seed_ty_kind_t)u->slots[sl].type_kind) {
+    case SEED_TY_U8:  seed_strcpy_s(dst, cap, "u8");  return true;
+    case SEED_TY_I8:  seed_strcpy_s(dst, cap, "i8");  return true;
+    case SEED_TY_U16: seed_strcpy_s(dst, cap, "u16"); return true;
+    case SEED_TY_I16: seed_strcpy_s(dst, cap, "i16"); return true;
+    case SEED_TY_U32: seed_strcpy_s(dst, cap, "u32"); return true;
+    case SEED_TY_I32: seed_strcpy_s(dst, cap, "i32"); return true;
+    case SEED_TY_U64: seed_strcpy_s(dst, cap, "u64"); return true;
+    case SEED_TY_I64: seed_strcpy_s(dst, cap, "i64"); return true;
+    default: return false;
+    }
+}
+
+static bool bs_verify_guard_sat_smt(const seed_unit_t *u, const seed_fn_decl_t *fn, const char *guard_expr) {
+    seed_buf_t pb;
+    seed_buf_init(&pb, g_bs_probe, sizeof(g_bs_probe));
+    seed_buf_puts(&pb, "namespace bs_sat_probe\nproperty \"probe\" (");
+    for (uint32_t pi = 0U; pi < fn->param_count && pi < SEED_MAX_PARAMS; ++pi) {
+        if (pi > 0U) seed_buf_puts(&pb, ", ");
+        char pn[SEED_MAX_IDENT], tn[16];
+        seed_sym_read(u, fn->params[pi].name_sym, pn, sizeof(pn));
+        if (!bs_slot_type_name(u, (uint16_t)fn->params[pi].slot_idx, tn, sizeof(tn))) return false;
+        seed_buf_puts(&pb, pn); seed_buf_puts(&pb, ": "); seed_buf_puts(&pb, tn);
+    }
+    seed_buf_puts(&pb, ") {\n    if "); seed_buf_puts(&pb, guard_expr);
+    seed_buf_puts(&pb, " {\n        assert_eq(0, 1)\n    }\n}\n");
+    if (pb.overflow) return false;
+    seed_memset_s(&g_cg_unit2, 0U, sizeof(g_cg_unit2));
+    if (!seed_parse_source(&g_cg_unit2, g_bs_probe, pb.len) || g_cg_unit2.diag_count > 0U ||
+        !seed_air_check_and_erase(&g_cg_unit2) || g_cg_unit2.diag_count > 0U) return false;
+    for (uint32_t fi = 0U; fi < g_cg_unit2.fn_count; ++fi) {
+        if (!g_cg_unit2.fns[fi].is_prop) continue;
+        seed_smt_prop_res_t res;
+        return seed_smt_prove_prop_guarded(&g_cg_unit2, fi, NULL, 0U, &res) == 1;
+    }
+    return false;
+}
+
+static bool bs_verify_rewritten_unsat(const char *src, size_t slen, const char *prop_name,
+                                      const char *guard_expr, bool has_imports) {
+    seed_buf_t ob;
+    seed_buf_init(&ob, g_cg_out, sizeof(g_cg_out));
+    if (!cg_rewrite_prop_source(src, slen, prop_name, guard_expr, &ob)) return false;
+    seed_memset_s(&g_cg_unit2, 0U, sizeof(g_cg_unit2));
+    if (has_imports) {
+        const char *tmp = "/tmp/seed_basis_verify.seed";
+        if (!cg_write_file(tmp, g_cg_out, ob.len)) return false;
+        if (!seed_parse_file_with_imports(&g_cg_unit2, tmp) || g_cg_unit2.diag_count > 0U ||
+            !seed_air_check_and_erase(&g_cg_unit2) || g_cg_unit2.diag_count > 0U) return false;
+    } else {
+        if (!seed_parse_source(&g_cg_unit2, g_cg_out, ob.len) || g_cg_unit2.diag_count > 0U ||
+            !seed_air_check_and_erase(&g_cg_unit2) || g_cg_unit2.diag_count > 0U) return false;
+    }
+    for (uint32_t fi = 0U; fi < g_cg_unit2.fn_count; ++fi) {
+        if (!g_cg_unit2.fns[fi].is_prop) continue;
+        char pn[SEED_MAX_IDENT];
+        seed_sym_read(&g_cg_unit2, g_cg_unit2.fns[fi].recv_sym, pn, sizeof(pn));
+        if (!seed_streq(pn, prop_name)) continue;
+        seed_smt_prop_res_t res;
+        return seed_smt_prove_prop_guarded(&g_cg_unit2, fi, NULL, 0U, &res) == 0;
+    }
+    return false;
+}
+
+static void bs_emit_lean_cert(const seed_unit_t *u, const seed_fn_decl_t *fn,
+                              const char *prop_name, const bs_lift_t *lift,
+                              bool use_base, uint32_t base_cnt, uint32_t scar_cnt,
+                              const uint64_t *benign_vals, uint32_t mdl_before,
+                              uint32_t mdl_after, seed_buf_t *out) {
+    seed_buf_puts(out, "/- SPDX-License-Identifier: MIT -/\n");
+    seed_buf_puts(out, "/- Auto-generated Pure-Init Lean 4 Basis-Lift Certificate (Seed v5.0) -/\n");
+    seed_buf_puts(out, "namespace SeedBasisLiftCert_"); seed_buf_puts(out, prop_name);
+    seed_buf_puts(out, "\n\ndef liftedGuard");
+    for (uint32_t pi = 0U; pi < fn->param_count && pi < SEED_MAX_PARAMS; ++pi) {
+        char pn[SEED_MAX_IDENT];
+        seed_sym_read(u, fn->params[pi].name_sym, pn, sizeof(pn));
+        seed_buf_puts(out, " ("); seed_buf_puts(out, pn);
+        seed_buf_puts(out, cg_param_is_signed(u, fn, pi) ? " : Int)" : " : Nat)");
+    }
+    seed_buf_puts(out, " : Bool :=\n  ");
+    if (!use_base && lift) bs_fmt_lift_expr(lift, u, fn, true, out);
+    else if (base_cnt == 0U) seed_buf_puts(out, "true");
+    else {
+        for (uint32_t i = 0U; i < base_cnt && i < BASIS_MAX_BASE_ROUNDS; ++i) {
+            if (i > 0U) seed_buf_puts(out, " && ");
+            cg_fmt_atom_lean(&g_cg_chosen[i], u, fn, out);
+        }
+    }
+    seed_buf_puts(out, "\n\n");
+    uint32_t max_emit = (scar_cnt > 8U) ? 8U : scar_cnt;
+    for (uint32_t si = 0U; si < max_emit; ++si) {
+        seed_buf_puts(out, "theorem scar_"); seed_buf_put_u64(out, (uint64_t)si);
+        seed_buf_puts(out, "_blocked : liftedGuard");
+        for (uint32_t pi = 0U; pi < fn->param_count && pi < SEED_MAX_PARAMS; ++pi) {
+            seed_buf_putc(out, ' ');
+            if (cg_param_is_signed(u, fn, pi)) cg_put_i64_lean(g_cg_scars[si][pi], out);
+            else seed_buf_put_u64(out, g_cg_scars[si][pi]);
+        }
+        seed_buf_puts(out, " = false := by decide\n");
+    }
+    if (benign_vals) {
+        seed_buf_puts(out, "theorem benign_witness_kept : liftedGuard");
+        for (uint32_t pi = 0U; pi < fn->param_count && pi < SEED_MAX_PARAMS; ++pi) {
+            seed_buf_putc(out, ' ');
+            if (cg_param_is_signed(u, fn, pi)) cg_put_i64_lean(benign_vals[pi], out);
+            else seed_buf_put_u64(out, benign_vals[pi]);
+        }
+        seed_buf_puts(out, " = true := by decide\n");
+    }
+    seed_buf_puts(out, (mdl_after < mdl_before) ? "theorem mdl_strict_drop : " : "theorem mdl_non_increase : ");
+    seed_buf_put_u64(out, (uint64_t)mdl_after);
+    seed_buf_puts(out, (mdl_after < mdl_before) ? " < " : " <= ");
+    seed_buf_put_u64(out, (uint64_t)mdl_before);
+    seed_buf_puts(out, " := by decide\n\nend SeedBasisLiftCert_");
+    seed_buf_puts(out, prop_name); seed_buf_putc(out, '\n');
+}
+
+static int bs_run(const char *in_path, const char *prop_name, const char *out_path,
+                  const char *cert_path, seed_buf_t *log_out) {
+    if (!in_path || !log_out) return 1;
+    size_t slen = cg_read_file(in_path, g_cg_src, sizeof(g_cg_src));
+    if (slen == 0U) { seed_buf_puts(log_out, "BASIS_LIFT_FAIL reason=cannot_read_input\n"); return 1; }
+    seed_memset_s(&g_cg_unit, 0U, sizeof(g_cg_unit));
+    if (!seed_parse_file_with_imports(&g_cg_unit, in_path) || g_cg_unit.diag_count > 0U ||
+        !seed_air_check_and_erase(&g_cg_unit) || g_cg_unit.diag_count > 0U) {
+        seed_diag_format_agent(&g_cg_unit, log_out);
+        return 2;
+    }
+    int32_t prop_fi = -1;
+    char target_name[SEED_MAX_IDENT]; target_name[0] = '\0';
+    for (uint32_t fi = 0U; fi < g_cg_unit.fn_count; ++fi) {
+        if (!g_cg_unit.fns[fi].is_prop) continue;
+        char pn[SEED_MAX_IDENT];
+        seed_sym_read(&g_cg_unit, g_cg_unit.fns[fi].recv_sym, pn, sizeof(pn));
+        if (!prop_name || seed_streq(pn, prop_name)) {
+            prop_fi = (int32_t)fi;
+            seed_strcpy_s(target_name, sizeof(target_name), pn);
+            break;
+        }
+    }
+    if (prop_fi < 0) { seed_buf_puts(log_out, "BASIS_LIFT_FAIL reason=property_not_found\n"); return 2; }
+    const seed_fn_decl_t *fn = &g_cg_unit.fns[(uint32_t)prop_fi];
+    uint32_t np = (fn->param_count > SEED_MAX_PARAMS) ? SEED_MAX_PARAMS : fn->param_count;
+    uint32_t sample_cnt = 0U, scar_cnt = 0U;
+    uint64_t train_all[CEGAR_SAMPLE_WORDS] = {0}, viol_all[CEGAR_SAMPLE_WORDS] = {0};
+    uint64_t tmp_vals[SEED_MAX_PARAMS] = {0};
+    if (np >= 2U) {
+        static const uint64_t kGrid[9] = { 0U, 1U, 2U, 3U, 4U, 8U, 16U, 17U, 255U };
+        for (uint32_t i = 0U; i < 9U && sample_cnt < CEGAR_MAX_SAMPLES - CEGAR_MAX_SCARS; ++i) {
+            for (uint32_t j = 0U; j < 9U && sample_cnt < CEGAR_MAX_SAMPLES - CEGAR_MAX_SCARS; ++j) {
+                for (uint32_t p = 0U; p < np; ++p) tmp_vals[p] = 0U;
+                tmp_vals[0] = kGrid[i]; tmp_vals[1] = kGrid[j];
+                (void)bs_add_sample(&g_cg_unit, (uint32_t)prop_fi, np, tmp_vals, &sample_cnt, train_all, viol_all, false);
+            }
+        }
+    }
+    uint64_t rng = UINT64_C(0xBA51500400000001);
+    for (uint32_t k = 0U; k < 48U && sample_cnt < CEGAR_MAX_SAMPLES - CEGAR_MAX_SCARS; ++k) {
+        for (uint32_t p = 0U; p < np; ++p) {
+            uint64_t r = cg_rng(&rng);
+            tmp_vals[p] = (k < 24U) ? (r & UINT64_C(0x1F)) : (r & UINT64_C(0xFFFF));
+        }
+        (void)bs_add_sample(&g_cg_unit, (uint32_t)prop_fi, np, tmp_vals, &sample_cnt, train_all, viol_all, false);
+    }
+
+    uint64_t viol_active[CEGAR_SAMPLE_WORDS];
+    for (uint32_t w = 0U; w < CEGAR_SAMPLE_WORDS; ++w) viol_active[w] = viol_all[w];
+    uint32_t base_cnt = 0U, base_atom_bits = 0U, base_unblocked_scars = 0U;
+    bool base_proved = false, obstruction = false;
+    for (uint32_t r = 0U; r <= BASIS_MAX_BASE_ROUNDS; ++r) {
+        seed_smt_prop_res_t res;
+        int32_t st = seed_smt_prove_prop_guarded(&g_cg_unit, (uint32_t)prop_fi, g_cg_chosen, base_cnt, &res);
+        if (st == 0) {
+            if (seed_smt_guard_is_sat(&g_cg_unit, (uint32_t)prop_fi, g_cg_chosen, base_cnt)) { base_proved = true; break; }
+            obstruction = true; base_unblocked_scars = 1U; break;
+        }
+        if (st != 1) {
+            obstruction = true; base_unblocked_scars = bs_mask_count(viol_active, CEGAR_SAMPLE_WORDS);
+            if (base_unblocked_scars == 0U) base_unblocked_scars = 1U;
+            break;
+        }
+        if (scar_cnt < CEGAR_MAX_SCARS) {
+            bool dup_s = false;
+            for (uint32_t si = 0U; si < scar_cnt; ++si) {
+                bool eq = true;
+                for (uint32_t p = 0U; p < np; ++p) if (g_cg_scars[si][p] != res.cx_vals[p]) { eq = false; break; }
+                if (eq) { dup_s = true; break; }
+            }
+            if (!dup_s) {
+                for (uint32_t p = 0U; p < np; ++p) g_cg_scars[scar_cnt][p] = res.cx_vals[p];
+                scar_cnt++;
+            }
+        }
+        (void)bs_add_sample(&g_cg_unit, (uint32_t)prop_fi, np, res.cx_vals, &sample_cnt, train_all, viol_all, true);
+        for (uint32_t si = 0U; si < sample_cnt && si < CEGAR_MAX_SAMPLES; ++si) {
+            if (g_cg_sample_pass[si]) continue;
+            bool kept = true;
+            for (uint32_t gi = 0U; gi < base_cnt && gi < BASIS_MAX_BASE_ROUNDS; ++gi) {
+                if (!cg_eval_atom(&g_cg_chosen[gi], g_cg_samples[si])) { kept = false; break; }
+            }
+            if (kept) cg_mask_set(viol_active, si);
+            else viol_active[si >> 6U] &= ~(UINT64_C(1) << (si & 63U));
+        }
+        if (r == BASIS_MAX_BASE_ROUNDS || base_cnt >= BASIS_MAX_BASE_ROUNDS) {
+            obstruction = true; base_unblocked_scars = bs_mask_count(viol_active, CEGAR_SAMPLE_WORDS);
+            if (base_unblocked_scars == 0U) base_unblocked_scars = 1U;
+            break;
+        }
+        uint32_t bcand_cnt = bs_build_base_cands(&g_cg_unit, fn, sample_cnt, scar_cnt);
+        uint32_t bidx = 0U;
+        if (!bs_select_base_atom(bcand_cnt, sample_cnt, viol_active, train_all, base_cnt, &bidx)) {
+            obstruction = true; base_unblocked_scars = bs_mask_count(viol_active, CEGAR_SAMPLE_WORDS);
+            if (base_unblocked_scars == 0U) base_unblocked_scars = 1U;
+            break;
+        }
+        g_cg_chosen[base_cnt++] = g_cg_cands[bidx];
+        base_atom_bits += g_cg_cands[bidx].mdl_cost;
+        for (uint32_t w = 0U; w < CEGAR_SAMPLE_WORDS; ++w) viol_active[w] &= g_cg_cand_masks[bidx][w];
+    }
+
+    uint32_t mdl_before = base_atom_bits + (base_unblocked_scars * BASIS_MDL_SCAR_W);
+    if (obstruction) {
+        seed_buf_puts(log_out, "BASIS_OBSTRUCTION prop="); seed_buf_puts(log_out, target_name);
+        seed_buf_puts(log_out, " base_atoms="); seed_buf_put_u64(log_out, (uint64_t)base_cnt);
+        seed_buf_puts(log_out, " base_unblocked_scars="); seed_buf_put_u64(log_out, (uint64_t)base_unblocked_scars);
+        seed_buf_puts(log_out, " base_mdl_bits="); seed_buf_put_u64(log_out, (uint64_t)mdl_before);
+        seed_buf_putc(log_out, '\n');
+    }
+
+    uint32_t lcand_cnt = bs_build_lift_cands(&g_cg_unit, fn, sample_cnt, scar_cnt);
+    uint32_t ranked = bs_rank_lift_cands(lcand_cnt, sample_cnt, viol_all, train_all);
+    bool have_lift = false;
+    uint32_t chosen_lift_idx = 0U, mdl_after = mdl_before;
+    char gexpr[2048]; gexpr[0] = '\0';
+    bool has_imports = (g_cg_unit.import_count > 0U);
+    for (uint32_t ri = 0U; ri < ranked && ri < 24U; ++ri) {
+        uint32_t ci = g_bs_lift_order[ri];
+        if (g_bs_lift_unblk[ci] > 0U) break;
+        if (base_proved && g_bs_lift_cands[ci].mdl_cost >= mdl_before) continue;
+        seed_buf_t gb; seed_buf_init(&gb, gexpr, sizeof(gexpr));
+        bs_fmt_lift_expr(&g_bs_lift_cands[ci], &g_cg_unit, fn, false, &gb);
+        if (gb.overflow) continue;
+        if (!bs_verify_rewritten_unsat(g_cg_src, slen, target_name, gexpr, has_imports)) continue;
+        if (!bs_verify_guard_sat_smt(&g_cg_unit, fn, gexpr)) continue;
+        have_lift = true; chosen_lift_idx = ci; mdl_after = g_bs_lift_cands[ci].mdl_cost; break;
+    }
+
+    bool use_base = false;
+    if (!have_lift) {
+        if (!base_proved) {
+            seed_buf_puts(log_out, "BASIS_LIFT_FAIL prop="); seed_buf_puts(log_out, target_name);
+            seed_buf_puts(log_out, " reason=no_sound_lifted_basis\n"); return 2;
+        }
+        use_base = true;
+        seed_buf_t gb; seed_buf_init(&gb, gexpr, sizeof(gexpr));
+        cg_fmt_conj_seed(g_cg_chosen, base_cnt, &g_cg_unit, fn, &gb);
+        mdl_after = mdl_before;
+    }
+
+    uint64_t benign_witness[SEED_MAX_PARAMS] = {0};
+    bool has_benign = false;
+    for (uint32_t si = 0U; si < sample_cnt && si < CEGAR_MAX_SAMPLES; ++si) {
+        if (!g_cg_sample_pass[si]) continue;
+        bool ok = true;
+        if (!use_base) ok = bs_eval_lift(&g_bs_lift_cands[chosen_lift_idx], g_cg_samples[si]);
+        else {
+            for (uint32_t gi = 0U; gi < base_cnt && gi < BASIS_MAX_BASE_ROUNDS; ++gi) {
+                if (!cg_eval_atom(&g_cg_chosen[gi], g_cg_samples[si])) { ok = false; break; }
+            }
+        }
+        if (ok) {
+            for (uint32_t p = 0U; p < np; ++p) benign_witness[p] = g_cg_samples[si][p];
+            has_benign = true; break;
+        }
+    }
+    if (!has_benign) {
+        seed_buf_puts(log_out, "BASIS_LIFT_FAIL prop="); seed_buf_puts(log_out, target_name);
+        seed_buf_puts(log_out, " reason=no_benign_witness\n"); return 2;
+    }
+    if (out_path) {
+        seed_buf_t ob; seed_buf_init(&ob, g_cg_out, sizeof(g_cg_out));
+        if (!cg_rewrite_prop_source(g_cg_src, slen, target_name, gexpr, &ob) ||
+            !cg_write_file(out_path, g_cg_out, ob.len)) {
+            seed_buf_puts(log_out, "BASIS_LIFT_FAIL reason=rewrite_write_failed\n"); return 2;
+        }
+    }
+    if (cert_path) {
+        seed_buf_t cb; seed_buf_init(&cb, g_cg_cert, sizeof(g_cg_cert));
+        bs_emit_lean_cert(&g_cg_unit, fn, target_name, have_lift ? &g_bs_lift_cands[chosen_lift_idx] : NULL,
+                          use_base, base_cnt, scar_cnt, benign_witness, mdl_before, mdl_after, &cb);
+        if (cb.overflow || !cg_write_file(cert_path, g_cg_cert, cb.len)) {
+            seed_buf_puts(log_out, "BASIS_LIFT_FAIL reason=cert_write_failed\n"); return 2;
+        }
+    }
+    if (scar_cnt > 0U && !obstruction) {
+        seed_buf_puts(log_out, "BASIS_SCAR prop="); seed_buf_puts(log_out, target_name);
+        seed_buf_puts(log_out, " cx=(");
+        for (uint32_t p = 0U; p < np; ++p) {
+            if (p > 0U) seed_buf_putc(log_out, ',');
+            cg_put_u64_hex(g_cg_scars[0][p], log_out);
+        }
+        seed_buf_puts(log_out, ")\n");
+    }
+    seed_buf_puts(log_out, "BASIS_LIFT_OK prop="); seed_buf_puts(log_out, target_name);
+    seed_buf_puts(log_out, " obstruction="); seed_buf_puts(log_out, obstruction ? "1" : "0");
+    seed_buf_puts(log_out, " lifted=\""); seed_buf_puts(log_out, gexpr);
+    seed_buf_puts(log_out, "\" mdl_before="); seed_buf_put_u64(log_out, (uint64_t)mdl_before);
+    seed_buf_puts(log_out, " mdl_after="); seed_buf_put_u64(log_out, (uint64_t)mdl_after);
+    seed_buf_puts(log_out, " anti_vacuity=SAT\n");
+    return 0;
+}
+
+int seed_basis_cli_main(uint32_t argc, char **argv) {
+    if (argc < 2U) {
+        puts("Usage: seed basis <in.seed> [--prop <name>] [-o <out.seed>] [--lean-cert <c.lean>]");
+        return 1;
+    }
+    const char *in_path = argv[1];
+    const char *prop_name = NULL, *out_path = NULL, *cert_path = NULL;
+    for (uint32_t i = 2U; i < argc; ++i) {
+        if (seed_streq(argv[i], "--prop") && i + 1U < argc) prop_name = argv[++i];
+        else if (seed_streq(argv[i], "-o") && i + 1U < argc) out_path = argv[++i];
+        else if (seed_streq(argv[i], "--lean-cert") && i + 1U < argc) cert_path = argv[++i];
+    }
+    seed_buf_t lb; seed_buf_init(&lb, g_cg_log, sizeof(g_cg_log));
+    int rc = bs_run(in_path, prop_name, out_path, cert_path, &lb);
+    fputs(g_cg_log, stdout);
+    return rc;
 }

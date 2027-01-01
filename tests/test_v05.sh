@@ -62,16 +62,16 @@ echo "=== v0.5 Test 3: 12/12 Bidirectional SDGC <-> .seed Roundtrip ==="
 COUNT=0
 for f in \
   "$ROOT/tests/valid/core_kernel.seed" \
-  "$ROOT/std/math_ring0.seed" \
-  "$ROOT/std/superpos.seed" \
-  "$ROOT/std/jet2.seed" \
-  "$ROOT/std/searu.seed" \
-  "$ROOT/std/lifting_fwht.seed" \
-  "$ROOT/std/info_unitary.seed" \
-  "$ROOT/std/sound_epistemic.seed" \
-  "$ROOT/std/bloom_spatial.seed" \
-  "$ROOT/poc/luna1849_ledger.seed" \
-  "$ROOT/poc/riemann_siegel.seed" \
+  "$ROOT/tests/legacy/math_ring0.seed" \
+  "$ROOT/tests/legacy/superpos.seed" \
+  "$ROOT/tests/legacy/jet2.seed" \
+  "$ROOT/tests/legacy/searu.seed" \
+  "$ROOT/tests/legacy/lifting_fwht.seed" \
+  "$ROOT/tests/legacy/info_unitary.seed" \
+  "$ROOT/tests/legacy/sound_epistemic.seed" \
+  "$ROOT/tests/legacy/bloom_spatial.seed" \
+  "$ROOT/tests/legacy/luna1849_ledger.seed" \
+  "$ROOT/examples/riemann/riemann_siegel.seed" \
   "$ROOT/selfhost/seed_mini.seed"
 do
   base="$(basename "$f" .seed)"
@@ -88,7 +88,7 @@ done
 echo "ROUNDTRIP_OK count=$COUNT/12"
 
 echo "=== v0.5 Test 4: seed mdl Single & Pair ==="
-"$SEED" mdl "$ROOT/std/info_unitary.seed" | grep -q "MDL file="
-"$SEED" mdl "$ROOT/std/info_unitary.seed" "$ROOT/std/lifting_fwht.seed" | grep -q "MDL_PAIR"
+"$SEED" mdl "$ROOT/tests/legacy/info_unitary.seed" | grep -q "MDL file="
+"$SEED" mdl "$ROOT/tests/legacy/info_unitary.seed" "$ROOT/tests/legacy/lifting_fwht.seed" | grep -q "MDL_PAIR"
 
 echo "V05_ALL_CHECKS_PASS"

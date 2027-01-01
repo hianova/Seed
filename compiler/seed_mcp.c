@@ -8,15 +8,15 @@
 #include "seed_common.h"
 
 /* ============================================================================
- * SEED_MCP — Zero-Heap Stdio JSON-RPC 2.0 MCP Server (v2.0.0)
+ * SEED_MCP — Zero-Heap Stdio JSON-RPC 2.0 MCP Server (v5.0.0)
  * ============================================================================
  * Protocol: newline-delimited JSON-RPC 2.0 over stdin/stdout (flushed cleanly).
  * Methods:
  *   initialize, notifications/initialized, ping, tools/list, tools/call
- * Native zero-heap tools (13 total):
+ * Native zero-heap tools (15 total):
  *   seed_check, seed_catalog, seed_mdl, seed_audit_lean, seed_fmt,
  *   seed_pkg_check, seed_phase, seed_test, seed_fix, seed_vcs_put,
- *   seed_vcs_merge, seed_synth, seed_opt
+ *   seed_vcs_merge, seed_synth, seed_opt, seed_cegar_guard, seed_cegar_lean
  * ============================================================================ */
 
 extern int seed_pkg_check_to_buf(const char *dir, seed_buf_t *out);
@@ -28,7 +28,6 @@ static seed_unit_t g_mcp_u1;
 static seed_unit_t g_mcp_u2;
 static char g_mcp_line[SEED_MCP_LINE_CAP];
 static char g_mcp_src[SEED_MAX_SRC];
-static char g_mcp_clean[SEED_MAX_SRC];
 static char g_mcp_text[SEED_MAX_SRC];
 static char g_mcp_resp[SEED_MCP_RESP_CAP];
 static uint8_t g_mcp_bin[SEED_MAX_SRC];
@@ -292,7 +291,11 @@ static bool mcp_json_get_u64(const char *obj, size_t len, const char *key, uint6
         if (c < '0' || c > '9') {
             return false;
         }
-        val = val * UINT64_C(10) + (uint64_t)(c - (uint8_t)'0');
+        uint64_t d = (uint64_t)(c - (uint8_t)'0');
+        if (val > (UINT64_MAX - d) / UINT64_C(10)) {
+            return false;
+        }
+        val = val * UINT64_C(10) + d;
     }
     *out = val;
     return true;
@@ -423,66 +426,6 @@ static bool mcp_run_captured(mcp_cli_fn_t fn, uint32_t argc, char **argv,
     return true;
 }
 
-/* ---- In-process MDL helpers (zero stdout contamination) ---- */
-
-static uint64_t mcp_mdl_log2_q8(uint64_t x) {
-    if (x <= UINT64_C(1)) return UINT64_C(0);
-    uint64_t bit = UINT64_C(63);
-    while (bit > UINT64_C(0) && ((x >> bit) & UINT64_C(1)) == UINT64_C(0)) {
-        bit--;
-    }
-    uint64_t rem = x - (UINT64_C(1) << bit);
-    uint64_t frac = (bit >= UINT64_C(8)) ? (rem >> (bit - UINT64_C(8)))
-                                         : (rem << (UINT64_C(8) - bit));
-    return (bit << UINT64_C(8)) + frac;
-}
-
-static uint64_t mcp_mdl_kt_bits(const seed_unit_t *u) {
-    uint64_t hist[128];
-    seed_memset_s(hist, 0U, sizeof(hist));
-    uint64_t total = UINT64_C(0);
-    for (uint32_t i = 1U; i < u->skel_count; ++i) {
-        uint32_t op = (uint32_t)u->skel[i].op;
-        if (op < 128U) {
-            hist[op]++;
-            total++;
-        }
-    }
-    if (total == UINT64_C(0)) return UINT64_C(0);
-    uint64_t log_tot = mcp_mdl_log2_q8(total);
-    uint64_t bits_q8 = UINT64_C(0);
-    uint64_t active = UINT64_C(0);
-    for (uint32_t op = 0U; op < 128U; ++op) {
-        if (hist[op] == UINT64_C(0)) continue;
-        active++;
-        uint64_t log_c = mcp_mdl_log2_q8(hist[op]);
-        uint64_t delta = (log_tot >= log_c) ? (log_tot - log_c) : UINT64_C(0);
-        bits_q8 += hist[op] * delta;
-    }
-    if (active > UINT64_C(1)) {
-        bits_q8 += ((active - UINT64_C(1)) * log_tot) >> UINT64_C(1);
-    }
-    return (bits_q8 + UINT64_C(255)) >> UINT64_C(8);
-}
-
-static uint64_t mcp_mdl_motif_hash(const seed_unit_t *u, uint32_t i) {
-    uint64_t h = UINT64_C(0xCBF29CE484222325);
-    const seed_skel_node_t *n = &u->skel[i];
-    h = (h ^ (uint64_t)n->op) * UINT64_C(0x100000001B3);
-    if (n->op == SEED_OP_CONST) {
-        h = (h ^ (uint64_t)n->a) * UINT64_C(0x100000001B3);
-        h = (h ^ (uint64_t)n->b) * UINT64_C(0x100000001B3);
-    } else if (n->op == SEED_OP_BVAR) {
-        h = (h ^ (uint64_t)(n->a & 31U)) * UINT64_C(0x100000001B3);
-    } else {
-        uint8_t opa = (n->a > 0U && n->a < u->skel_count) ? u->skel[n->a].op : 0U;
-        uint8_t opb = (n->b > 0U && n->b < u->skel_count) ? u->skel[n->b].op : 0U;
-        h = (h ^ (uint64_t)opa) * UINT64_C(0x100000001B3);
-        h = (h ^ (uint64_t)opb) * UINT64_C(0x100000001B3);
-    }
-    return h;
-}
-
 static uint64_t mcp_u64_div_approx(uint64_t num, uint64_t den) {
     if (den == UINT64_C(0)) return UINT64_C(0);
     uint64_t q = UINT64_C(0);
@@ -496,93 +439,6 @@ static uint64_t mcp_u64_div_approx(uint64_t num, uint64_t den) {
         }
     }
     return q;
-}
-
-/* ---- In-process Lean-Ring0 Audit helpers (zero stdout contamination) ---- */
-
-static bool mcp_al_is_ident(uint8_t c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           (c >= '0' && c <= '9') || c == '_' || c == '\'' || c == '.' || c == '!' || c == '?';
-}
-
-static bool mcp_al_tok_eq(const char *s, size_t len, const char *lit) {
-    size_t i = 0U;
-    while (i < len && lit[i] != '\0') {
-        if (s[i] != lit[i]) return false;
-        i++;
-    }
-    return i == len && lit[i] == '\0';
-}
-
-static bool mcp_al_tok_starts(const char *s, size_t len, const char *prefix) {
-    size_t i = 0U;
-    while (prefix[i] != '\0') {
-        if (i >= len || s[i] != prefix[i]) return false;
-        i++;
-    }
-    return true;
-}
-
-static bool mcp_al_in_list(const char *s, size_t len, const char *const *list) {
-    for (uint32_t i = 0U; list[i] != NULL; ++i) {
-        if (mcp_al_tok_eq(s, len, list[i])) return true;
-    }
-    return false;
-}
-
-static bool mcp_al_strip_comments(const char *src, size_t n, char *dst, size_t cap) {
-    uint32_t depth = 0U;
-    bool in_str = false;
-    size_t o = 0U;
-    size_t i = 0U;
-    while (i < n && o + 1U < cap) {
-        uint8_t c = (uint8_t)src[i];
-        uint8_t nx = (i + 1U < n) ? (uint8_t)src[i + 1U] : 0U;
-        if (in_str) {
-            if (c == '\\' && i + 1U < n) {
-                i += 2U;
-                continue;
-            }
-            if (c == '"') in_str = false;
-            if (c == '\n') dst[o++] = '\n';
-            i++;
-            continue;
-        }
-        if (depth > 0U) {
-            if (c == '/' && nx == '-') {
-                depth++;
-                i += 2U;
-                continue;
-            }
-            if (c == '-' && nx == '/') {
-                depth--;
-                i += 2U;
-                continue;
-            }
-            if (c == '\n') dst[o++] = '\n';
-            i++;
-            continue;
-        }
-        if (c == '-' && nx == '-') {
-            while (i < n && src[i] != '\n') i++;
-            continue;
-        }
-        if (c == '/' && nx == '-') {
-            depth = 1U;
-            i += 2U;
-            continue;
-        }
-        if (c == '"') {
-            in_str = true;
-            dst[o++] = ' ';
-            i++;
-            continue;
-        }
-        dst[o++] = (char)c;
-        i++;
-    }
-    dst[o] = '\0';
-    return depth == 0U;
 }
 
 static bool mcp_load_seed_arg(const char *args, size_t alen, seed_unit_t *u, seed_buf_t *err_out) {
@@ -681,7 +537,7 @@ static bool mcp_tool_seed_mdl(const char *args, size_t alen, seed_buf_t *out, bo
         return true;
     }
     size_t sdgc_a = seed_sdag_encode_col_full(&g_mcp_u1, g_mcp_bin, sizeof(g_mcp_bin), true, true);
-    uint64_t kt_a = mcp_mdl_kt_bits(&g_mcp_u1);
+    uint64_t kt_a = seed_mdl_kt_bits(&g_mcp_u1);
     uint32_t mag_a = 0U;
     for (uint32_t i = 0U; i < g_mcp_u1.fn_count; ++i) {
         mag_a += (uint32_t)g_mcp_u1.fns[i].magic_used;
@@ -727,7 +583,7 @@ static bool mcp_tool_seed_mdl(const char *args, size_t alen, seed_buf_t *out, bo
         return true;
     }
     size_t sdgc_b = seed_sdag_encode_col_full(&g_mcp_u2, g_mcp_bin, sizeof(g_mcp_bin), true, true);
-    uint64_t kt_b = mcp_mdl_kt_bits(&g_mcp_u2);
+    uint64_t kt_b = seed_mdl_kt_bits(&g_mcp_u2);
 
     static uint64_t set_a[1024];
     static uint8_t used_a[1024];
@@ -737,7 +593,7 @@ static bool mcp_tool_seed_mdl(const char *args, size_t alen, seed_buf_t *out, bo
     seed_memset_s(seen_b, 0U, sizeof(seen_b));
     uint64_t uniq_a = UINT64_C(0);
     for (uint32_t i = 1U; i < g_mcp_u1.skel_count; ++i) {
-        uint64_t mh = mcp_mdl_motif_hash(&g_mcp_u1, i);
+        uint64_t mh = seed_mdl_motif_hash(&g_mcp_u1, i);
         uint32_t slot = (uint32_t)(mh & UINT64_C(1023));
         for (uint32_t p = 0U; p < 1024U; ++p) {
             uint32_t idx = (slot + p) & 1023U;
@@ -753,7 +609,7 @@ static bool mcp_tool_seed_mdl(const char *args, size_t alen, seed_buf_t *out, bo
     uint64_t shared = UINT64_C(0);
     uint64_t uniq_b = UINT64_C(0);
     for (uint32_t i = 1U; i < g_mcp_u2.skel_count; ++i) {
-        uint64_t mh = mcp_mdl_motif_hash(&g_mcp_u2, i);
+        uint64_t mh = seed_mdl_motif_hash(&g_mcp_u2, i);
         uint32_t slot = (uint32_t)(mh & UINT64_C(1023));
         bool dup = false;
         for (uint32_t p = 0U; p < 1024U; ++p) {
@@ -820,121 +676,10 @@ static bool mcp_tool_seed_audit_lean(const char *args, size_t alen, seed_buf_t *
         max_bloat = UINT64_C(64);
     }
 
-    size_t n = mcp_read_file(g_mcp_arg_path, g_mcp_src, sizeof(g_mcp_src));
-    if (n == 0U) {
-        seed_buf_puts(out, "E0100 audit-lean:0 cannot read ");
-        seed_buf_puts(out, g_mcp_arg_path);
-        seed_buf_putc(out, '\n');
-        *is_err = true;
-        return true;
-    }
-
     uint32_t violations = 0U;
-    if (!mcp_al_strip_comments(g_mcp_src, n, g_mcp_clean, sizeof(g_mcp_clean))) {
-        seed_buf_puts(out, "E0801 ");
-        seed_buf_puts(out, g_mcp_arg_path);
-        seed_buf_puts(out, ":0 unclosed /- block comment | fix: close comment\n");
-        violations++;
-    }
-
-    static const char *const kEscapeTokens[] = {
-        "sorry", "axiom", "native_decide", "set_option", "import",
-        "elab", "macro", "syntax", "declare_syntax_cat", "run_cmd", "run_meta",
-        "unsafe", "partial", "implemented_by", "extern", "csimp", "opaque",
-        "addDecl", "ofReduceBool", "ofReduceNat", "Lean.ofReduceBool",
-        "Lean.reduceBool", "Lean.reduceNat", "debug.skipKernelTC", NULL
-    };
-    static const char *const kShadowTokens[] = {
-        "notation", "infix", "infixl", "infixr", "prefix", "postfix",
-        "local", "scoped", "instance", "macro_rules", NULL
-    };
-
     uint64_t theorems = UINT64_C(0);
-    uint64_t defs = UINT64_C(0);
-    uint32_t line_no = 1U;
-    uint32_t line_len = 0U;
-    uint32_t max_line_len = 0U;
-    char prev_tok[64];
-    prev_tok[0] = '\0';
-    uint32_t same_run = 0U;
-    uint32_t max_run = 0U;
-
-    size_t i = 0U;
-    while (g_mcp_clean[i] != '\0') {
-        uint8_t c = (uint8_t)g_mcp_clean[i];
-        if (c == '\n') {
-            if (line_len > max_line_len) max_line_len = line_len;
-            line_len = 0U;
-            line_no++;
-            i++;
-            continue;
-        }
-        line_len++;
-        if (!mcp_al_is_ident(c)) {
-            i++;
-            continue;
-        }
-        size_t start = i;
-        while (g_mcp_clean[i] != '\0' && mcp_al_is_ident((uint8_t)g_mcp_clean[i])) {
-            i++;
-            line_len++;
-        }
-        if (line_len > 0U) line_len--;
-        size_t tlen = i - start;
-        const char *tok = g_mcp_clean + start;
-
-        size_t cpy = (tlen < 63U) ? tlen : 63U;
-        if (prev_tok[0] != '\0' && mcp_al_tok_eq(tok, tlen, prev_tok)) {
-            same_run++;
-            if (same_run > max_run) max_run = same_run;
-        } else {
-            seed_memcpy_s(prev_tok, tok, cpy);
-            prev_tok[cpy] = '\0';
-            same_run = 1U;
-        }
-
-        if (mcp_al_tok_eq(tok, tlen, "theorem") || mcp_al_tok_eq(tok, tlen, "lemma")) {
-            theorems++;
-            continue;
-        }
-        if (mcp_al_tok_eq(tok, tlen, "def") || mcp_al_tok_eq(tok, tlen, "abbrev")) {
-            defs++;
-        }
-        if (mcp_al_in_list(tok, tlen, kEscapeTokens) || mcp_al_tok_starts(tok, tlen, "Lean.")) {
-            seed_buf_puts(out, "E0801 ");
-            seed_buf_puts(out, g_mcp_arg_path);
-            seed_buf_putc(out, ':');
-            seed_buf_put_u64(out, (uint64_t)line_no);
-            seed_buf_puts(out, " forbidden Lean-Ring0 escape\n");
-            violations++;
-        } else if (mcp_al_in_list(tok, tlen, kShadowTokens)) {
-            seed_buf_puts(out, "E0802 ");
-            seed_buf_puts(out, g_mcp_arg_path);
-            seed_buf_putc(out, ':');
-            seed_buf_put_u64(out, (uint64_t)line_no);
-            seed_buf_puts(out, " forbidden shadowing/instance\n");
-            violations++;
-        }
-    }
-    if (line_len > max_line_len) max_line_len = line_len;
-
-    uint64_t denom = (theorems > UINT64_C(0)) ? theorems
-                                              : ((defs > UINT64_C(0)) ? defs : UINT64_C(1));
-    uint64_t bpt = mcp_u64_div_approx((uint64_t)n, denom);
-    if (max_run >= 24U) {
-        seed_buf_puts(out, "E0803 token padding anomaly\n");
-        violations++;
-    }
-    if (max_line_len >= 512U) {
-        seed_buf_puts(out, "E0803 abnormal line length\n");
-        violations++;
-    }
-    if (bpt > max_bloat) {
-        seed_buf_puts(out, "E0803 proof bloat bytes_per_thm exceeded\n");
-        violations++;
-    }
-
-    if (violations > 0U) {
+    bool ok = seed_audit_lean_check(g_mcp_arg_path, NULL, max_bloat, out, &violations, &theorems);
+    if (!ok || violations > 0U) {
         *is_err = true;
         return true;
     }
@@ -942,10 +687,6 @@ static bool mcp_tool_seed_audit_lean(const char *args, size_t alen, seed_buf_t *
     seed_buf_puts(out, g_mcp_arg_path);
     seed_buf_puts(out, " theorems=");
     seed_buf_put_u64(out, theorems);
-    seed_buf_puts(out, " bytes=");
-    seed_buf_put_u64(out, (uint64_t)n);
-    seed_buf_puts(out, " bytes_per_thm=");
-    seed_buf_put_u64(out, bpt);
     seed_buf_puts(out, " violations=0\n");
     *is_err = false;
     return true;
@@ -966,14 +707,14 @@ static bool mcp_tool_seed_phase(const char *args, size_t alen, seed_buf_t *out, 
     size_t plen = 0U;
     if (!mcp_json_get_str(args, alen, "path", g_mcp_arg_path, sizeof(g_mcp_arg_path), &plen) ||
         plen == 0U) {
-        seed_buf_puts(out, "E0100 seed_phase:0 missing path");
+        seed_buf_puts(out, "E0100 seed_phase:0 missing path\n");
         *is_err = true;
         return true;
     }
     uint64_t mb = UINT64_C(0);
     (void)mcp_json_get_u64(args, alen, "max_betti1", &mb);
     if (!seed_parse_file_with_imports(&g_mcp_u1, g_mcp_arg_path)) {
-        seed_buf_puts(out, "E0100 seed_phase:0 cannot read file");
+        seed_buf_puts(out, "E0100 seed_phase:0 cannot read file\n");
         *is_err = true;
         return true;
     }
@@ -1228,7 +969,7 @@ static bool mcp_tool_seed_cegar_guard(const char *args, size_t alen, seed_buf_t 
         plen == 0U) {
         seed_buf_puts(out, "E0105 mcp:0 missing required argument `path`\n");
         *is_err = true;
-        return false;
+        return true;
     }
     const char *prop = NULL;
     size_t prlen = 0U;
@@ -1259,7 +1000,7 @@ static bool mcp_tool_seed_cegar_lean(const char *args, size_t alen, seed_buf_t *
         seed_buf_puts(out,
                       "E0105 mcp:0 missing required `challenge_path` or `candidate_path`\n");
         *is_err = true;
-        return false;
+        return true;
     }
     const char *seed_path = NULL;
     size_t slen = 0U;
@@ -1420,7 +1161,7 @@ static void mcp_handle_line(const char *line, size_t len) {
         seed_buf_puts(&resp,
             ",\"result\":{\"protocolVersion\":\"2024-11-05\","
             "\"capabilities\":{\"tools\":{}},"
-            "\"serverInfo\":{\"name\":\"seed-mcp\",\"version\":\"3.1.0\"}}}\n");
+            "\"serverInfo\":{\"name\":\"seed-mcp\",\"version\":\"5.0.0\"}}}\n");
         fputs(g_mcp_resp, stdout);
         fflush(stdout);
         return;

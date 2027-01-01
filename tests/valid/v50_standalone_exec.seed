@@ -1,0 +1,21 @@
+namespace v50_standalone_exec
+
+pub fn transform_byte(b: u64) -> u64 {
+    let is_lo: bool = (b >= 97) && (b <= 122)
+    select(is_lo, b wrap- 32, b)
+}
+
+pub fn main() needs [HostIO] -> u64 {
+    let mut buf: Arena<64>
+    let mut s: Slice<u8> = slice_of(buf, 64)
+    let n: u64 = host_stdin_read(s)
+    let mut i: u64 = 0
+    step(64) k {
+        if i < n {
+            let b: u64 = s[i]
+            s[i] = transform_byte(b)
+            i = i wrap+ 1
+        }
+    }
+    if n > 0 { host_stdout_write(subslice(s, 0, n)) } else { 0 }
+}

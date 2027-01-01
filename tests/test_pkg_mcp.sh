@@ -132,13 +132,13 @@ cat <<EOF | "$SEED" mcp > "$MCP_OUT"
 {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"seed_audit_lean","arguments":{"path":"spec/SeedCalculus.lean"}}}
 {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"seed_pkg_check","arguments":{"dir":"$TMP_DIR"}}}
 {"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"seed_fmt","arguments":{"source":"namespace t\npub fn f(x: i64) -> i64 { x wrap+ 1 }\n"}}}
-{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"seed_phase","arguments":{"path":"std/sound_epistemic.seed"}}}
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"seed_phase","arguments":{"path":"tests/legacy/sound_epistemic.seed"}}}
 {"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"seed_test","arguments":{"path":"std/core/math.seed"}}}
 {"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"seed_fix","arguments":{"path":"$TMP_DIR/fix_me.seed"}}}
 {"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"seed_vcs_put","arguments":{"path":"$TMP_DIR/vcs_a.seed","agent":"agentA","change":"c_a","repo":"$VCS_REPO"}}}
 {"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"seed_vcs_put","arguments":{"path":"$TMP_DIR/vcs_b.seed","agent":"agentB","change":"c_b","repo":"$VCS_REPO"}}}
 {"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"seed_vcs_merge","arguments":{"a":"c_a","b":"c_b","strict":true,"repo":"$VCS_REPO"}}}
-{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"seed_synth","arguments":{"path":"poc/riemann_synth.smath","out":"$TMP_DIR/mcp_synth.seed","lean_cert":"$TMP_DIR/mcp_synth_cert.lean"}}}
+{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"seed_synth","arguments":{"path":"examples/riemann/riemann_synth.smath","out":"$TMP_DIR/mcp_synth.seed","lean_cert":"$TMP_DIR/mcp_synth_cert.lean"}}}
 {"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"seed_opt","arguments":{"path":"tests/valid/v20_egraph_opt.seed","out":"$TMP_DIR/mcp_opt.seed","lean_cert":"$TMP_DIR/mcp_opt_cert.lean"}}}
 EOF
 
@@ -163,7 +163,7 @@ with open(sys.argv[1], "r", encoding="utf-8") as f:
     resps = {json.loads(line)["id"]: json.loads(line) for line in f}
 
 assert resps[1]["result"]["serverInfo"]["name"] == "seed-mcp", resps[1]
-assert resps[1]["result"]["serverInfo"]["version"] == "3.1.0", resps[1]
+assert resps[1]["result"]["serverInfo"]["version"] == "5.0.0", resps[1]
 tools = {t["name"] for t in resps[2]["result"]["tools"]}
 expected = {
     "seed_check", "seed_catalog", "seed_mdl", "seed_audit_lean",

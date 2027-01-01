@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /* ============================================================================
- * poc/riemann_host.c — Layer 2 Thin Driver for Certified Riemann Zero Verifier
+ * examples/riemann/riemann_host.c — Layer 2 Thin Driver for Certified Riemann Zero Verifier
  * ============================================================================
- * Drives the zero-float, zero-heap, zero-div Ring-0 kernel `poc/riemann_ring0.c`
+ * Drives the zero-float, zero-heap, zero-div Ring-0 kernel `examples/riemann/riemann_ring0.c`
  * to certify the first N nontrivial zeros (1,000 & 10,000) lie strictly on
  * Re(s) = 1/2 using Turing's method + adaptive binary bracket refinement (>> 1).
  * ============================================================================ */
@@ -11,8 +11,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "../build/riemann_seed_gen.h"
-#include "../std/seed_ring0_stdlib.h"
+#include "../../build/riemann_seed_gen.h"
+#include "../../std/seed_ring0_stdlib.h"
 
 extern seed_iv64_t rs_eval_hardy_z_ring0(uint64_t t_q24);
 extern int64_t rs_theta_over_pi_q24(uint64_t t_q24);

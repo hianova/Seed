@@ -1,8 +1,8 @@
 namespace poc_riemann_synth_bridge
 
 // PoC-3: Auto-synthesized Riemann-Siegel bridge (0 hardcoded Q48 polynomial tables).
-// All analytical series (C0, atanh, cos, sin) come from `seed synth poc/riemann_synth.smath`.
-provide "../build/riemann_synth.seed"
+// All analytical series (C0, atanh, cos, sin) come from `seed synth examples/riemann/riemann_synth.smath`.
+provide "../../build/riemann_synth.seed"
 
 pub fn rs_mid_q24(lo: i64, hi: i64) -> i64 {
     lo wrap+ ashr(hi wrap- lo, 1)

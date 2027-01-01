@@ -4,7 +4,7 @@
  * ============================================================================
  * Computes strictly enclosed Q48/Q56 tables using 256-bit fixed-point integer
  * arithmetic ONLY (zero float, zero double, zero libm, zero Python dep).
- * Emits poc/riemann_tables.h for Seed's Ring-0 Riemann-Siegel zero verifier.
+ * Emits examples/riemann/riemann_tables.h for Seed's Ring-0 Riemann-Siegel zero verifier.
  * ============================================================================ */
 
 #include <stdint.h>
@@ -438,7 +438,7 @@ int main(void) {
     u256_t inv_2pi = u256_div_u256_q(u256_shl(u256_from_u64(1), FRAC), two_pi);
     u256_t ln2 = calc_ln_int(2);
 
-    FILE *fp = fopen("poc/riemann_tables.h", "wb");
+    FILE *fp = fopen("examples/riemann/riemann_tables.h", "wb");
     if (!fp) {
         perror("fopen");
         return 1;
@@ -502,7 +502,7 @@ int main(void) {
     /* Precomputed 3-Shear Lifting params (p, u) at Q30 for unit-circle step */
     fprintf(fp, "\n#endif /* SEED_RIEMANN_TABLES_H */\n");
     fclose(fp);
-    printf("Generated poc/riemann_tables.h (0 floats, 0 doubles)\n");
+    printf("Generated examples/riemann/riemann_tables.h (0 floats, 0 doubles)\n");
     printf("  PI_Q48      = %lld\n", (long long)u_to_q_round(pi, 48));
     printf("  LN_2PI_Q48  = %lld\n", (long long)u_to_q_round(ln_2pi, 48));
     printf("  C0(0.5)_Q48 = %lld\n", (long long)c0_q48[0]);

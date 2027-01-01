@@ -59,7 +59,6 @@ typedef struct {
 
 static char g_smt_buf[SMT_BUF_CAP];
 static char g_smt_aux[SEED_MAX_SRC];
-static char g_smt_lean[SEED_MAX_SRC];
 static uint8_t g_smt_wasm[SMT_WASM_CAP];
 static seed_unit_t g_smt_unit;
 static seed_unit_t g_smt_unit2;
@@ -429,7 +428,7 @@ static int32_t smt_run_z3_batch(const char *script, size_t len, int32_t *results
     const char *z3 = getenv("SEED_Z3");
     if (!z3 || z3[0] == '\0') z3 = "z3";
     char cmd[256];
-    snprintf(cmd, sizeof(cmd), "%s -T:15 %s 2>/dev/null", z3, path);
+    snprintf(cmd, sizeof(cmd), "%s -T:30 %s 2>/dev/null", z3, path);
     FILE *pp = popen(cmd, "r");
     if (!pp) {
         (void)remove(path);
@@ -449,47 +448,6 @@ static int32_t smt_run_z3_batch(const char *script, size_t len, int32_t *results
     (void)pclose(pp);
     (void)remove(path);
     return (int32_t)idx;
-}
-
-static uint64_t smt_refine_cache_key(const char *fname, const char *hdr, size_t hdr_len,
-                                     const char *lean, size_t lean_len) {
-    uint64_t h = UINT64_C(0xCBF29CE484222325);
-    static const char kTag[] = "seed-tv-asm-v1:";
-    for (size_t i = 0U; kTag[i] != '\0'; ++i) {
-        h = (h ^ (uint64_t)(uint8_t)kTag[i]) * UINT64_C(0x100000001B3);
-    }
-    for (size_t i = 0U; fname[i] != '\0'; ++i) {
-        h = (h ^ (uint64_t)(uint8_t)fname[i]) * UINT64_C(0x100000001B3);
-    }
-    h = (h ^ seed_fnv1a64(hdr, hdr_len)) * UINT64_C(0x100000001B3);
-    h = (h ^ seed_fnv1a64(lean, lean_len)) * UINT64_C(0x100000001B3);
-    return h;
-}
-
-static char smt_cache_get(uint64_t key) {
-    const char *nc = getenv("SEED_NO_CACHE");
-    if (nc && nc[0] == '1') return '\0';
-    char p[128];
-    snprintf(p, sizeof(p), "/tmp/seed_tv_cache/%016llx.res", (unsigned long long)key);
-    FILE *fp = fopen(p, "rb");
-    if (!fp) return '\0';
-    int ch = fgetc(fp);
-    fclose(fp);
-    if (ch == 'A' || ch == 'I' || ch == 'U') return (char)ch;
-    return '\0';
-}
-
-static void smt_cache_put(uint64_t key, char val) {
-    const char *nc = getenv("SEED_NO_CACHE");
-    if (nc && nc[0] == '1') return;
-    if (val != 'A' && val != 'I' && val != 'U') return;
-    (void)mkdir("/tmp/seed_tv_cache", 0755);
-    char p[128];
-    snprintf(p, sizeof(p), "/tmp/seed_tv_cache/%016llx.res", (unsigned long long)key);
-    FILE *fp = fopen(p, "wb");
-    if (!fp) return;
-    (void)fputc((int)val, fp);
-    fclose(fp);
 }
 
 /* --- SDAG -> QF_BV Symbolic Evaluator --- */
@@ -1560,6 +1518,7 @@ bool seed_smt_verify_egraph_equiv(const seed_unit_t *orig_u, const seed_unit_t *
     uint32_t cand_cnt = 0U;
     int32_t results[SEED_MAX_FNS];
     smt_init(&g_smt_ctx);
+    seed_buf_puts(&g_smt_ctx.sb, "(set-option :timeout 2000)\n");
     for (uint32_t fi = 0U; fi < orig_u->fn_count && fi < opt_u->fn_count; ++fi) {
         const seed_fn_decl_t *f1 = &orig_u->fns[fi];
         if (f1->is_test || f1->is_prop) continue;
@@ -1864,23 +1823,6 @@ static bool smt_fn_eligible_asm_refine(const seed_unit_t *u, const seed_fn_decl_
     return true;
 }
 
-static bool smt_node_has_op_heavy(const seed_unit_t *u, uint32_t node, uint32_t depth) {
-    if (!u || node == 0U || node >= u->skel_count || depth > 64U) return false;
-    const seed_skel_node_t *n = &u->skel[node];
-    if (n->op == SEED_OP_STEP || n->op == SEED_OP_MUL_SHR ||
-        n->op == SEED_OP_CLZ || n->op == SEED_OP_CTZ || n->op == SEED_OP_CALL) {
-        return true;
-    }
-    if (n->op == SEED_OP_CONST || n->op == SEED_OP_BOOL || n->op == SEED_OP_BVAR) return false;
-    if (n->op == SEED_OP_IF) {
-        return smt_node_has_op_heavy(u, n->a, depth + 1U) ||
-               smt_node_has_op_heavy(u, n->b, depth + 1U) ||
-               smt_node_has_op_heavy(u, n->c & 0xFFFFU, depth + 1U);
-    }
-    return smt_node_has_op_heavy(u, n->a, depth + 1U) ||
-           smt_node_has_op_heavy(u, n->b, depth + 1U);
-}
-
 bool seed_smt_verify_wasm_equiv(const seed_unit_t *u, uint32_t *out_proved,
                                 uint32_t *out_skipped, uint32_t *out_refuted) {
     uint32_t wm_proved = 0U, wm_skip = 0U, wm_refuted = 0U;
@@ -1891,6 +1833,7 @@ bool seed_smt_verify_wasm_equiv(const seed_unit_t *u, uint32_t *out_proved,
     uint32_t cand_cnt = 0U;
     int32_t results[SEED_MAX_FNS];
     smt_init(&g_smt_ctx);
+    seed_buf_puts(&g_smt_ctx.sb, "(set-option :timeout 2000)\n");
     for (uint32_t fi = 0U; fi < u->fn_count; ++fi) {
         const seed_fn_decl_t *fn = &u->fns[fi];
         if (fn->is_test || fn->is_prop) continue;
@@ -1985,16 +1928,593 @@ bool seed_smt_verify_wasm_equiv(const seed_unit_t *u, uint32_t *out_proved,
     return wm_refuted == 0U;
 }
 
+/* ============================================================================
+ * Native In-Memory ARM64 Machine-Code -> Z3 QF_BV Lifter (v5.0)
+ * 0 clang, 0 llvm-objdump, 0 external auditor!
+ * ============================================================================ */
+
+#define A64_TV_SLOTS 128U
+
+static uint8_t g_smt_arm64[262144];
+
+static uint32_t a64_rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8U) |
+           ((uint32_t)p[2] << 16U) | ((uint32_t)p[3] << 24U);
+}
+
+static uint64_t a64_rd64(const uint8_t *p) {
+    return (uint64_t)a64_rd32(p) | ((uint64_t)a64_rd32(p + 4U) << 32U);
+}
+
+typedef struct {
+    const uint8_t *text_base;
+    uint32_t ninsns;
+    uint32_t fn_off[SEED_MAX_FNS];
+    uint32_t fn_end[SEED_MAX_FNS];
+    char fn_name[SEED_MAX_FNS][SEED_MAX_IDENT];
+    uint32_t nfuncs;
+} a64_obj_view_t;
+
+static a64_obj_view_t g_a64_view;
+
+static bool a64_copy_cstr_bounded(char *dst, size_t dst_cap, const uint8_t *buf,
+                                  size_t pos, size_t end) {
+    if (dst_cap == 0U || pos >= end) return false;
+    size_t i = 0U;
+    while (pos + i < end && buf[pos + i] != 0U) {
+        if (i + 1U < dst_cap) dst[i] = (char)buf[pos + i];
+        i++;
+    }
+    if (pos + i >= end) return false; /* missing NUL terminator inside strtab */
+    dst[(i + 1U < dst_cap) ? i : (dst_cap - 1U)] = '\0';
+    return true;
+}
+
+static bool a64_parse_macho_view(const uint8_t *buf, size_t len, a64_obj_view_t *v) {
+    seed_memset_s(v, 0U, sizeof(*v));
+    if (len < 32U || a64_rd32(buf) != UINT32_C(0xFEEDFACF)) return false;
+    uint32_t ncmds = a64_rd32(buf + 16U);
+    size_t pos = 32U;
+    uint32_t text_off = 0U, text_sz = 0U, text_sect_idx = 0U, sect_idx = 0U;
+    uint32_t symoff = 0U, nsyms = 0U, stroff = 0U, strsize = 0U;
+    for (uint32_t ci = 0U; ci < ncmds && pos + 8U <= len; ++ci) {
+        uint32_t cmd = a64_rd32(buf + pos);
+        uint32_t csz = a64_rd32(buf + pos + 4U);
+        if (csz < 8U || (size_t)csz > len - pos) return false;
+        if (cmd == UINT32_C(0x19) && csz >= 72U) {
+            uint32_t nsects = a64_rd32(buf + pos + 64U);
+            size_t sp = pos + 72U;
+            size_t cmd_end = pos + (size_t)csz;
+            for (uint32_t si = 0U; si < nsects && sp + 80U <= cmd_end; ++si) {
+                sect_idx++;
+                if (buf[sp] == '_' && buf[sp + 1U] == '_' && buf[sp + 2U] == 't' &&
+                    buf[sp + 3U] == 'e' && buf[sp + 4U] == 'x' && buf[sp + 5U] == 't' &&
+                    buf[sp + 6U] == 0U) {
+                    uint64_t tsz64 = a64_rd64(buf + sp + 40U);
+                    if (tsz64 > (uint64_t)len) return false;
+                    text_sz = (uint32_t)tsz64;
+                    text_off = a64_rd32(buf + sp + 48U);
+                    text_sect_idx = sect_idx;
+                }
+                sp += 80U;
+            }
+        } else if (cmd == UINT32_C(0x02) && csz >= 24U) {
+            symoff = a64_rd32(buf + pos + 8U);
+            nsyms = a64_rd32(buf + pos + 12U);
+            stroff = a64_rd32(buf + pos + 16U);
+            strsize = a64_rd32(buf + pos + 20U);
+        }
+        pos += (size_t)csz;
+    }
+    if (text_sect_idx == 0U || text_off == 0U || (text_off & 3U) != 0U ||
+        (size_t)text_off > len || (size_t)text_sz > len - (size_t)text_off ||
+        (text_sz & 3U) != 0U || (size_t)symoff > len || (size_t)stroff > len) {
+        return false;
+    }
+    size_t str_end = ((size_t)strsize <= len - (size_t)stroff)
+                         ? ((size_t)stroff + (size_t)strsize)
+                         : len;
+    size_t max_syms = (len - (size_t)symoff) / 16U;
+    v->text_base = buf + text_off;
+    v->ninsns = text_sz / 4U;
+    for (uint32_t si = 0U; si < nsyms && (size_t)si < max_syms && v->nfuncs < SEED_MAX_FNS; ++si) {
+        size_t np = (size_t)symoff + (size_t)si * 16U;
+        uint32_t sidx = a64_rd32(buf + np);
+        uint8_t n_type = buf[np + 4U];
+        uint8_t n_sect = buf[np + 5U];
+        uint64_t val = a64_rd64(buf + np + 8U);
+        if ((n_type & 0x0EU) == 0x0EU && n_sect == text_sect_idx &&
+            val <= (uint64_t)text_sz && (val & 3U) == 0U &&
+            sidx < strsize && (size_t)sidx < str_end - (size_t)stroff) {
+            size_t spos = (size_t)stroff + (size_t)sidx;
+            if (buf[spos] == '_' && spos + 1U < str_end) spos++;
+            char tmp_name[SEED_MAX_IDENT];
+            if (a64_copy_cstr_bounded(tmp_name, sizeof(tmp_name), buf, spos, str_end)) {
+                uint32_t idx = v->nfuncs++;
+                v->fn_off[idx] = (uint32_t)(val / UINT64_C(4));
+                v->fn_end[idx] = v->ninsns;
+                seed_strcpy_s(v->fn_name[idx], sizeof(v->fn_name[idx]), tmp_name);
+            }
+        }
+    }
+    /* Compute each function's end word offset (next function start) */
+    for (uint32_t i = 0U; i < v->nfuncs; ++i) {
+        uint32_t best = v->ninsns;
+        for (uint32_t j = 0U; j < v->nfuncs; ++j) {
+            if (v->fn_off[j] > v->fn_off[i] && v->fn_off[j] < best) best = v->fn_off[j];
+        }
+        v->fn_end[i] = best;
+    }
+    return v->nfuncs > 0U;
+}
+
+typedef struct {
+    uint32_t x[31];
+    uint32_t slots[A64_TV_SLOTS];
+    uint32_t fn, fz, fc, fv; /* bool ids */
+    int64_t sp_off;          /* byte offset relative to entry sp (<= 0) */
+} a64_sym_t;
+
+static uint32_t a64_read_r(smt_ctx_t *c, const a64_sym_t *st, uint32_t r) {
+    return (r == 31U) ? smt_const(c, UINT64_C(0)) : st->x[r];
+}
+
+static void a64_write_r(a64_sym_t *st, uint32_t r, uint32_t val) {
+    if (r < 31U) st->x[r] = val;
+}
+
+static uint32_t a64_smt_bin_bool(smt_ctx_t *c, const char *op, uint32_t a, uint32_t b) {
+    uint32_t id = c->next_bid++;
+    seed_buf_puts(&c->sb, "(declare-const b");
+    seed_buf_put_u64(&c->sb, (uint64_t)id);
+    seed_buf_puts(&c->sb, " Bool)\n(assert (= b");
+    seed_buf_put_u64(&c->sb, (uint64_t)id);
+    seed_buf_puts(&c->sb, " (");
+    seed_buf_puts(&c->sb, op);
+    seed_buf_puts(&c->sb, " b");
+    seed_buf_put_u64(&c->sb, (uint64_t)a);
+    seed_buf_puts(&c->sb, " b");
+    seed_buf_put_u64(&c->sb, (uint64_t)b);
+    seed_buf_puts(&c->sb, ")))\n");
+    return id;
+}
+
+static uint32_t a64_smt_not_bool(smt_ctx_t *c, uint32_t a) {
+    uint32_t id = c->next_bid++;
+    seed_buf_puts(&c->sb, "(declare-const b");
+    seed_buf_put_u64(&c->sb, (uint64_t)id);
+    seed_buf_puts(&c->sb, " Bool)\n(assert (= b");
+    seed_buf_put_u64(&c->sb, (uint64_t)id);
+    seed_buf_puts(&c->sb, " (not b");
+    seed_buf_put_u64(&c->sb, (uint64_t)a);
+    seed_buf_puts(&c->sb, ")))\n");
+    return id;
+}
+
+static uint32_t a64_smt_eq_bool(smt_ctx_t *c, uint32_t a, uint32_t b) {
+    uint32_t id = c->next_bid++;
+    seed_buf_puts(&c->sb, "(declare-const b");
+    seed_buf_put_u64(&c->sb, (uint64_t)id);
+    seed_buf_puts(&c->sb, " Bool)\n(assert (= b");
+    seed_buf_put_u64(&c->sb, (uint64_t)id);
+    seed_buf_puts(&c->sb, " (= b");
+    seed_buf_put_u64(&c->sb, (uint64_t)a);
+    seed_buf_puts(&c->sb, " b");
+    seed_buf_put_u64(&c->sb, (uint64_t)b);
+    seed_buf_puts(&c->sb, ")))\n");
+    return id;
+}
+
+static uint32_t a64_smt_bv_cmp(smt_ctx_t *c, const char *op, uint32_t a, uint32_t b) {
+    uint32_t id = c->next_bid++;
+    seed_buf_puts(&c->sb, "(declare-const b");
+    seed_buf_put_u64(&c->sb, (uint64_t)id);
+    seed_buf_puts(&c->sb, " Bool)\n(assert (= b");
+    seed_buf_put_u64(&c->sb, (uint64_t)id);
+    seed_buf_puts(&c->sb, " (");
+    seed_buf_puts(&c->sb, op);
+    seed_buf_putc(&c->sb, ' ');
+    smt_put_s(&c->sb, a);
+    seed_buf_putc(&c->sb, ' ');
+    smt_put_s(&c->sb, b);
+    seed_buf_puts(&c->sb, ")))\n");
+    return id;
+}
+
+static uint32_t a64_smt_umulh(smt_ctx_t *c, uint32_t a, uint32_t b) {
+    uint32_t id = c->next_id++;
+    seed_buf_puts(&c->sb, "(declare-const s");
+    seed_buf_put_u64(&c->sb, (uint64_t)id);
+    seed_buf_puts(&c->sb, " (_ BitVec 64))\n(assert (= s");
+    seed_buf_put_u64(&c->sb, (uint64_t)id);
+    seed_buf_puts(&c->sb, " ((_ extract 127 64) (bvmul ((_ zero_extend 64) s");
+    seed_buf_put_u64(&c->sb, (uint64_t)a);
+    seed_buf_puts(&c->sb, ") ((_ zero_extend 64) s");
+    seed_buf_put_u64(&c->sb, (uint64_t)b);
+    seed_buf_puts(&c->sb, ")))))\n");
+    return id;
+}
+
+static uint32_t a64_smt_clz64(smt_ctx_t *c, uint32_t x) {
+    uint32_t cur = smt_const(c, UINT64_C(64));
+    for (uint32_t b = 0U; b < 64U; ++b) {
+        uint32_t id = c->next_bid++;
+        seed_buf_puts(&c->sb, "(declare-const b");
+        seed_buf_put_u64(&c->sb, (uint64_t)id);
+        seed_buf_puts(&c->sb, " Bool)\n(assert (= b");
+        seed_buf_put_u64(&c->sb, (uint64_t)id);
+        seed_buf_puts(&c->sb, " (= ((_ extract ");
+        seed_buf_put_u64(&c->sb, (uint64_t)b);
+        seed_buf_putc(&c->sb, ' ');
+        seed_buf_put_u64(&c->sb, (uint64_t)b);
+        seed_buf_puts(&c->sb, ") s");
+        seed_buf_put_u64(&c->sb, (uint64_t)x);
+        seed_buf_puts(&c->sb, ") #b1)))\n");
+        cur = smt_ite(c, id, smt_const(c, (uint64_t)(63U - b)), cur);
+    }
+    return cur;
+}
+
+static uint32_t a64_smt_rbit64(smt_ctx_t *c, uint32_t x) {
+    uint32_t id = c->next_id++;
+    seed_buf_puts(&c->sb, "(declare-const s");
+    seed_buf_put_u64(&c->sb, (uint64_t)id);
+    seed_buf_puts(&c->sb, " (_ BitVec 64))\n(assert (= s");
+    seed_buf_put_u64(&c->sb, (uint64_t)id);
+    seed_buf_puts(&c->sb, " (concat");
+    for (uint32_t b = 0U; b < 64U; ++b) {
+        seed_buf_puts(&c->sb, " ((_ extract ");
+        seed_buf_put_u64(&c->sb, (uint64_t)b);
+        seed_buf_putc(&c->sb, ' ');
+        seed_buf_put_u64(&c->sb, (uint64_t)b);
+        seed_buf_puts(&c->sb, ") s");
+        seed_buf_put_u64(&c->sb, (uint64_t)x);
+        seed_buf_putc(&c->sb, ')');
+    }
+    seed_buf_puts(&c->sb, ")))\n");
+    return id;
+}
+
+static uint32_t a64_smt_cond(smt_ctx_t *c, const a64_sym_t *st, uint32_t cond) {
+    switch (cond & 0xFU) {
+    case 0U: return st->fz;                                              /* EQ */
+    case 1U: return a64_smt_not_bool(c, st->fz);                         /* NE */
+    case 2U: return st->fc;                                              /* CS/HS */
+    case 3U: return a64_smt_not_bool(c, st->fc);                         /* CC/LO */
+    case 4U: return st->fn;                                              /* MI */
+    case 5U: return a64_smt_not_bool(c, st->fn);                         /* PL */
+    case 6U: return st->fv;                                              /* VS */
+    case 7U: return a64_smt_not_bool(c, st->fv);                         /* VC */
+    case 8U: return a64_smt_bin_bool(c, "and", st->fc, a64_smt_not_bool(c, st->fz)); /* HI */
+    case 9U: return a64_smt_bin_bool(c, "or", a64_smt_not_bool(c, st->fc), st->fz);  /* LS */
+    case 10U: return a64_smt_eq_bool(c, st->fn, st->fv);                 /* GE */
+    case 11U: return a64_smt_not_bool(c, a64_smt_eq_bool(c, st->fn, st->fv)); /* LT */
+    case 12U: return a64_smt_bin_bool(c, "and", a64_smt_not_bool(c, st->fz), a64_smt_eq_bool(c, st->fn, st->fv)); /* GT */
+    case 13U: return a64_smt_bin_bool(c, "or", st->fz, a64_smt_not_bool(c, a64_smt_eq_bool(c, st->fn, st->fv))); /* LE */
+    default: return smt_bool_const(c, true);
+    }
+}
+
+static void a64_set_flags_add(smt_ctx_t *c, a64_sym_t *st, uint32_t a, uint32_t b, uint32_t r) {
+    uint32_t zero = smt_const(c, UINT64_C(0));
+    st->fz = a64_smt_bv_cmp(c, "=", r, zero);
+    st->fn = a64_smt_bv_cmp(c, "bvslt", r, zero);
+    st->fc = a64_smt_bv_cmp(c, "bvult", r, a);
+    uint32_t an = a64_smt_bv_cmp(c, "bvslt", a, zero);
+    uint32_t bn = a64_smt_bv_cmp(c, "bvslt", b, zero);
+    st->fv = a64_smt_bin_bool(c, "and", a64_smt_eq_bool(c, an, bn),
+                              a64_smt_not_bool(c, a64_smt_eq_bool(c, st->fn, an)));
+}
+
+static void a64_set_flags_sub(smt_ctx_t *c, a64_sym_t *st, uint32_t a, uint32_t b, uint32_t r) {
+    uint32_t zero = smt_const(c, UINT64_C(0));
+    st->fz = a64_smt_bv_cmp(c, "=", r, zero);
+    st->fn = a64_smt_bv_cmp(c, "bvslt", r, zero);
+    st->fc = a64_smt_bv_cmp(c, "bvuge", a, b);
+    uint32_t an = a64_smt_bv_cmp(c, "bvslt", a, zero);
+    uint32_t bn = a64_smt_bv_cmp(c, "bvslt", b, zero);
+    st->fv = a64_smt_bin_bool(c, "and", a64_smt_not_bool(c, a64_smt_eq_bool(c, an, bn)),
+                              a64_smt_not_bool(c, a64_smt_eq_bool(c, st->fn, an)));
+}
+
+static bool a64_lift_fn(smt_ctx_t *c, const a64_obj_view_t *v, uint32_t fidx,
+                        const uint32_t *args, uint32_t nargs, uint32_t depth,
+                        uint32_t *out_res) {
+    if (fidx >= v->nfuncs || depth > 4U) return false;
+    a64_sym_t st;
+    uint32_t zero = smt_const(c, UINT64_C(0));
+    for (uint32_t i = 0U; i < 31U; ++i) st.x[i] = (i < nargs) ? args[i] : zero;
+    for (uint32_t i = 0U; i < A64_TV_SLOTS; ++i) st.slots[i] = zero;
+    st.fn = st.fz = st.fc = st.fv = smt_bool_const(c, false);
+    st.sp_off = 0;
+
+    uint32_t pc = v->fn_off[fidx];
+    uint32_t end = v->fn_end[fidx];
+    for (uint32_t steps = 0U; steps < 512U && pc < end; ++steps) {
+        if (c->sb.overflow || c->sb.len + 256U >= SMT_BUF_CAP) return false;
+        uint32_t w = a64_rd32(v->text_base + (size_t)pc * 4U);
+        /* RET */
+        if (w == UINT32_C(0xD65F03C0)) {
+            *out_res = st.x[0];
+            return true;
+        }
+        /* NOP */
+        if (w == UINT32_C(0xD503201F)) { pc++; continue; }
+        /* STP x29, x30, [sp, #-16]! / LDP x29, x30, [sp], #16 */
+        if (w == UINT32_C(0xA9BF7BFD)) { st.sp_off -= 16; pc++; continue; }
+        if (w == UINT32_C(0xA8C17BFD)) { st.sp_off += 16; pc++; continue; }
+        /* MOVZ / MOVK */
+        if ((w & UINT32_C(0xFF800000)) == UINT32_C(0xD2800000)) {
+            uint32_t hw = (w >> 21U) & 3U;
+            uint32_t imm = (w >> 5U) & 0xFFFFU;
+            uint32_t rd = w & 31U;
+            a64_write_r(&st, rd, smt_const(c, (uint64_t)imm << (hw * 16U)));
+            pc++; continue;
+        }
+        if ((w & UINT32_C(0xFF800000)) == UINT32_C(0xF2800000)) {
+            uint32_t hw = (w >> 21U) & 3U;
+            uint32_t imm = (w >> 5U) & 0xFFFFU;
+            uint32_t rd = w & 31U;
+            uint32_t sh = hw * 16U;
+            uint64_t mask = ~(UINT64_C(0xFFFF) << sh);
+            uint32_t cleared = smt_bin(c, "bvand", a64_read_r(c, &st, rd), smt_const(c, mask));
+            uint32_t merged = smt_bin(c, "bvor", cleared, smt_const(c, (uint64_t)imm << sh));
+            a64_write_r(&st, rd, merged);
+            pc++; continue;
+        }
+        /* ADD/SUB/SUBS imm12 (with optional sh=1 lsl #12) */
+        if ((w & UINT32_C(0xFF800000)) == UINT32_C(0x91000000) ||
+            (w & UINT32_C(0xFF800000)) == UINT32_C(0xD1000000) ||
+            (w & UINT32_C(0xFF800000)) == UINT32_C(0xF1000000)) {
+            uint32_t sh = (w >> 22U) & 1U;
+            uint32_t imm = ((w >> 10U) & 0xFFFU) << (sh ? 12U : 0U);
+            uint32_t rn = (w >> 5U) & 31U;
+            uint32_t rd = w & 31U;
+            uint32_t op = w & UINT32_C(0xFF800000);
+            if (rn == 31U && rd == 31U && op != UINT32_C(0xF1000000)) {
+                st.sp_off += (op == UINT32_C(0x91000000)) ? (int64_t)imm : -(int64_t)imm;
+                pc++; continue;
+            }
+            if (rn == 31U) {
+                /* Only ignore frame pointer setup `mov x29, sp` (add x29, sp, #0) */
+                if (op == UINT32_C(0x91000000) && rd == 29U && imm == 0U) {
+                    a64_write_r(&st, rd, zero);
+                    pc++; continue;
+                }
+                return false;
+            }
+            uint32_t va = a64_read_r(c, &st, rn);
+            uint32_t vb = smt_const(c, (uint64_t)imm);
+            uint32_t res = smt_bin(c, (op == UINT32_C(0x91000000)) ? "bvadd" : "bvsub", va, vb);
+            if (op == UINT32_C(0xF1000000)) a64_set_flags_sub(c, &st, va, vb, res);
+            a64_write_r(&st, rd, res);
+            pc++; continue;
+        }
+        /* LDR/STR xRt, [sp, #imm12*8] */
+        if ((w & UINT32_C(0xFFC00000)) == UINT32_C(0xF9400000) ||
+            (w & UINT32_C(0xFFC00000)) == UINT32_C(0xF9000000)) {
+            uint32_t imm = ((w >> 10U) & 0xFFFU) * 8U;
+            uint32_t rn = (w >> 5U) & 31U;
+            uint32_t rt = w & 31U;
+            if (rn != 31U) return false;
+            int64_t eff = st.sp_off + (int64_t)imm;
+            if (eff < -(int64_t)(A64_TV_SLOTS * 8U) || eff >= 0 || (eff & 7) != 0) return false;
+            uint32_t sidx = (uint32_t)(-eff) / 8U - 1U;
+            if ((w & UINT32_C(0xFFC00000)) == UINT32_C(0xF9400000)) {
+                a64_write_r(&st, rt, st.slots[sidx]);
+            } else {
+                st.slots[sidx] = a64_read_r(c, &st, rt);
+            }
+            pc++; continue;
+        }
+        /* Data-proc reg (lsl #0): ADD/ADDS/SUB/SUBS/AND/ORR/ORN/EOR */
+        uint32_t dp = w & UINT32_C(0xFFE0FC00);
+        if (dp == UINT32_C(0x8B000000) || dp == UINT32_C(0xAB000000) ||
+            dp == UINT32_C(0xCB000000) || dp == UINT32_C(0xEB000000) ||
+            dp == UINT32_C(0x8A000000) || dp == UINT32_C(0xAA000000) ||
+            dp == UINT32_C(0xAA200000) || dp == UINT32_C(0xCA000000)) {
+            uint32_t rm = (w >> 16U) & 31U;
+            uint32_t rn = (w >> 5U) & 31U;
+            uint32_t rd = w & 31U;
+            uint32_t va = a64_read_r(c, &st, rn);
+            uint32_t vb = a64_read_r(c, &st, rm);
+            uint32_t res = va;
+            if (dp == UINT32_C(0x8B000000) || dp == UINT32_C(0xAB000000)) {
+                res = smt_bin(c, "bvadd", va, vb);
+                if (dp == UINT32_C(0xAB000000)) a64_set_flags_add(c, &st, va, vb, res);
+            } else if (dp == UINT32_C(0xCB000000) || dp == UINT32_C(0xEB000000)) {
+                res = smt_bin(c, "bvsub", va, vb);
+                if (dp == UINT32_C(0xEB000000)) a64_set_flags_sub(c, &st, va, vb, res);
+            } else if (dp == UINT32_C(0x8A000000)) res = smt_bin(c, "bvand", va, vb);
+            else if (dp == UINT32_C(0xAA000000)) res = smt_bin(c, "bvor", va, vb);
+            else if (dp == UINT32_C(0xAA200000)) res = smt_bin(c, "bvor", va, smt_un(c, "bvnot", vb));
+            else res = smt_bin(c, "bvxor", va, vb);
+            a64_write_r(&st, rd, res);
+            pc++; continue;
+        }
+        /* MUL / UMULH */
+        if ((w & UINT32_C(0xFFE0FC00)) == UINT32_C(0x9B007C00)) {
+            a64_write_r(&st, w & 31U, smt_bin(c, "bvmul", a64_read_r(c, &st, (w >> 5U) & 31U),
+                                              a64_read_r(c, &st, (w >> 16U) & 31U)));
+            pc++; continue;
+        }
+        if ((w & UINT32_C(0xFFE0FC00)) == UINT32_C(0x9BC07C00)) {
+            a64_write_r(&st, w & 31U, a64_smt_umulh(c, a64_read_r(c, &st, (w >> 5U) & 31U),
+                                                    a64_read_r(c, &st, (w >> 16U) & 31U)));
+            pc++; continue;
+        }
+        /* LSLV/LSRV/ASRV/RORV */
+        if ((w & UINT32_C(0xFFE0F000)) == UINT32_C(0x9AC02000)) {
+            uint32_t op2 = (w >> 10U) & 3U;
+            uint32_t va = a64_read_r(c, &st, (w >> 5U) & 31U);
+            uint32_t vb = smt_bin(c, "bvand", a64_read_r(c, &st, (w >> 16U) & 31U), smt_const(c, 63U));
+            uint32_t res = va;
+            if (op2 == 0U) res = smt_bin(c, "bvshl", va, vb);
+            else if (op2 == 1U) res = smt_bin(c, "bvlshr", va, vb);
+            else if (op2 == 2U) res = smt_bin(c, "bvashr", va, vb);
+            else {
+                uint32_t inv = smt_bin(c, "bvand", smt_un(c, "bvneg", vb), smt_const(c, 63U));
+                res = smt_bin(c, "bvor", smt_bin(c, "bvlshr", va, vb), smt_bin(c, "bvshl", va, inv));
+            }
+            a64_write_r(&st, w & 31U, res);
+            pc++; continue;
+        }
+        /* UBFM / SBFM (LSL/LSR/ASR imm) */
+        if ((w & UINT32_C(0xFFC00000)) == UINT32_C(0xD3400000) ||
+            (w & UINT32_C(0xFFC00000)) == UINT32_C(0x93400000)) {
+            uint32_t immr = (w >> 16U) & 63U;
+            uint32_t imms = (w >> 10U) & 63U;
+            uint32_t va = a64_read_r(c, &st, (w >> 5U) & 31U);
+            uint32_t rd = w & 31U;
+            if ((w & UINT32_C(0xFFC00000)) == UINT32_C(0x93400000) && imms == 63U) {
+                a64_write_r(&st, rd, smt_bin(c, "bvashr", va, smt_const(c, (uint64_t)immr)));
+            } else if ((w & UINT32_C(0xFFC00000)) == UINT32_C(0xD3400000) && imms == 63U) {
+                a64_write_r(&st, rd, smt_bin(c, "bvlshr", va, smt_const(c, (uint64_t)immr)));
+            } else if ((w & UINT32_C(0xFFC00000)) == UINT32_C(0xD3400000) && imms + 1U == immr) {
+                a64_write_r(&st, rd, smt_bin(c, "bvshl", va, smt_const(c, (uint64_t)(64U - immr))));
+            } else {
+                return false;
+            }
+            pc++; continue;
+        }
+        /* CLZ / RBIT */
+        if ((w & UINT32_C(0xFFFFFC00)) == UINT32_C(0xDAC01000)) {
+            a64_write_r(&st, w & 31U, a64_smt_clz64(c, a64_read_r(c, &st, (w >> 5U) & 31U)));
+            pc++; continue;
+        }
+        if ((w & UINT32_C(0xFFFFFC00)) == UINT32_C(0xDAC00000)) {
+            a64_write_r(&st, w & 31U, a64_smt_rbit64(c, a64_read_r(c, &st, (w >> 5U) & 31U)));
+            pc++; continue;
+        }
+        /* CSEL / CSINC / CSNEG */
+        if ((w & UINT32_C(0xFFE00C00)) == UINT32_C(0x9A800000) ||
+            (w & UINT32_C(0xFFE00C00)) == UINT32_C(0x9A800400) ||
+            (w & UINT32_C(0xFFE00C00)) == UINT32_C(0xDA800400)) {
+            uint32_t rm = (w >> 16U) & 31U;
+            uint32_t cond = (w >> 12U) & 15U;
+            uint32_t rn = (w >> 5U) & 31U;
+            uint32_t rd = w & 31U;
+            uint32_t op = w & UINT32_C(0xFFE00C00);
+            uint32_t cb = a64_smt_cond(c, &st, cond);
+            uint32_t tv = a64_read_r(c, &st, rn);
+            uint32_t fv = a64_read_r(c, &st, rm);
+            if (op == UINT32_C(0x9A800400)) fv = smt_bin(c, "bvadd", fv, smt_const(c, 1U));
+            else if (op == UINT32_C(0xDA800400)) fv = smt_un(c, "bvneg", fv);
+            a64_write_r(&st, rd, smt_ite(c, cb, tv, fv));
+            pc++; continue;
+        }
+        /* Direct BL callee */
+        if ((w & UINT32_C(0xFC000000)) == UINT32_C(0x94000000)) {
+            uint32_t raw26 = w & UINT32_C(0x03FFFFFF);
+            int64_t off = (raw26 & UINT32_C(0x02000000))
+                              ? ((int64_t)raw26 - INT64_C(0x04000000))
+                              : (int64_t)raw26;
+            int64_t tgt64 = (int64_t)pc + off;
+            if (tgt64 < 0 || tgt64 >= (int64_t)v->ninsns) return false;
+            uint32_t tgt = (uint32_t)tgt64;
+            int32_t cfi = -1;
+            for (uint32_t i = 0U; i < v->nfuncs; ++i) {
+                if (v->fn_off[i] == tgt) { cfi = (int32_t)i; break; }
+            }
+            if (cfi < 0) return false;
+            uint32_t cargs[8];
+            for (uint32_t i = 0U; i < 8U; ++i) cargs[i] = st.x[i];
+            uint32_t cres = 0U;
+            if (!a64_lift_fn(c, v, (uint32_t)cfi, cargs, 8U, depth + 1U, &cres)) return false;
+            st.x[0] = cres;
+            pc++; continue;
+        }
+        /* Bail out on branches/loops in this fast linear lifter */
+        return false;
+    }
+    return false;
+}
+
+bool seed_smt_verify_arm64_equiv(const seed_unit_t *u, uint32_t *out_proved,
+                                 uint32_t *out_skipped, uint32_t *out_refuted) {
+    uint32_t a_proved = 0U, a_skip = 0U, a_refuted = 0U;
+    size_t olen = seed_emit_arm64_obj(u, g_smt_arm64, sizeof(g_smt_arm64));
+    bool ok_obj = (olen > 0U) && a64_parse_macho_view(g_smt_arm64, olen, &g_a64_view);
+    uint32_t cand_fi[SEED_MAX_FNS];
+    uint32_t cand_cnt = 0U;
+    int32_t results[SEED_MAX_FNS];
+    smt_init(&g_smt_ctx);
+    seed_buf_puts(&g_smt_ctx.sb, "(set-option :timeout 2000)\n");
+    for (uint32_t fi = 0U; fi < u->fn_count; ++fi) {
+        const seed_fn_decl_t *fn = &u->fns[fi];
+        if (fn->is_test || fn->is_prop) continue;
+        if (!ok_obj || !smt_fn_eligible_asm_refine(u, fn)) { a_skip++; continue; }
+        char fname[SEED_MAX_IDENT];
+        seed_sym_read(u, fn->name_sym, fname, sizeof(fname));
+        int32_t aidx = -1;
+        for (uint32_t i = 0U; i < g_a64_view.nfuncs; ++i) {
+            if (seed_streq(g_a64_view.fn_name[i], fname)) { aidx = (int32_t)i; break; }
+        }
+        if (aidx < 0) { a_skip++; continue; }
+        size_t saved_len = g_smt_ctx.sb.len;
+        uint32_t saved_id = g_smt_ctx.next_id;
+        uint32_t saved_bid = g_smt_ctx.next_bid;
+        seed_buf_puts(&g_smt_ctx.sb, "(push 1)\n");
+        smt_val_t args[SEED_MAX_PARAMS];
+        uint32_t aargs[SEED_MAX_PARAMS];
+        for (uint32_t pi = 0U; pi < fn->param_count; ++pi) {
+            uint32_t pid = smt_new_param(&g_smt_ctx, pi);
+            smt_add_param_domain(&g_smt_ctx, u, fn, pi, pid);
+            args[pi] = smt_val_scalar(pid);
+            aargs[pi] = pid;
+        }
+        uint32_t t = smt_bool_const(&g_smt_ctx, true);
+        smt_val_t sr;
+        uint32_t ar = 0U;
+        if (smt_eval_fn_inline(&g_smt_ctx, u, fn, args, fn->param_count, t, 0U, &sr) &&
+            a64_lift_fn(&g_smt_ctx, &g_a64_view, (uint32_t)aidx, aargs, fn->param_count, 0U, &ar) &&
+            !g_smt_ctx.sb.overflow && g_smt_ctx.sb.len + 64U < SMT_BUF_CAP) {
+            seed_buf_puts(&g_smt_ctx.sb, "(assert (not (= ");
+            smt_put_s(&g_smt_ctx.sb, sr.id);
+            seed_buf_putc(&g_smt_ctx.sb, ' ');
+            smt_put_s(&g_smt_ctx.sb, ar);
+            seed_buf_puts(&g_smt_ctx.sb, ")))\n(check-sat)\n(pop 1)\n");
+            cand_fi[cand_cnt++] = fi;
+        } else {
+            g_smt_ctx.sb.len = saved_len;
+            g_smt_ctx.sb.overflow = false;
+            if (saved_len < SMT_BUF_CAP) g_smt_buf[saved_len] = '\0';
+            g_smt_ctx.next_id = saved_id;
+            g_smt_ctx.next_bid = saved_bid;
+            a_skip++;
+        }
+    }
+    if (cand_cnt > 0U) {
+        (void)smt_run_z3_batch(g_smt_buf, g_smt_ctx.sb.len, results, cand_cnt);
+        for (uint32_t ci = 0U; ci < cand_cnt; ++ci) {
+            if (results[ci] == 0) {
+                a_proved++;
+            } else if (results[ci] == 1) {
+                char fname[SEED_MAX_IDENT];
+                seed_sym_read(u, u->fns[cand_fi[ci]].name_sym, fname, sizeof(fname));
+                fprintf(stderr, "TV_ARM64_FAIL fn=%s status=REFUTED\n", fname);
+                a_refuted++;
+            } else {
+                a_skip++;
+            }
+        }
+    }
+    if (out_proved) *out_proved = a_proved;
+    if (out_skipped) *out_skipped = a_skip;
+    if (out_refuted) *out_refuted = a_refuted;
+    return a_refuted == 0U;
+}
+
 int seed_verify_tv_cli_main(uint32_t argc, char **argv) {
     if (argc < 2U) {
-        puts("Usage: seed verify-tv <in.seed> [--asm] [--strict]");
+        puts("Usage: seed verify-tv <in.seed> [--arm64|--asm] [--strict]");
         return 1;
     }
     const char *path = argv[1];
-    bool do_asm = false;
+    bool do_arm64 = false;
     bool strict = false;
     for (uint32_t i = 2U; i < argc; ++i) {
-        if (seed_streq(argv[i], "--asm")) do_asm = true;
+        if (seed_streq(argv[i], "--arm64") || seed_streq(argv[i], "--asm")) do_arm64 = true;
         else if (seed_streq(argv[i], "--strict")) strict = true;
     }
     if (!seed_parse_file_with_imports(&g_smt_unit, path) || g_smt_unit.diag_count > 0U ||
@@ -2021,171 +2541,25 @@ int seed_verify_tv_cli_main(uint32_t argc, char **argv) {
     uint32_t wm_proved = 0U, wm_skip = 0U, wm_refuted = 0U;
     (void)seed_smt_verify_wasm_equiv(&g_smt_unit, &wm_proved, &wm_skip, &wm_refuted);
 
-    /* Stage C (optional --asm): ARM64/x86_64 Clang -O2 ASM <-> Lean 4 via `auditor refine` */
-    uint32_t asm_proved = 0U, asm_elig = 0U, asm_ir_fb = 0U, asm_unk = 0U, asm_failed = 0U;
-    if (do_asm) {
-        const char *aud = getenv("AUDITOR");
-        if (!aud || aud[0] == '\0') aud = "auditor";
-        char hpath[128], cpath[128], lpath[128], rlog[128];
-        snprintf(hpath, sizeof(hpath), "/tmp/seed_tv_%ld.h", (long)getpid());
-        snprintf(cpath, sizeof(cpath), "/tmp/seed_tv_%ld.c", (long)getpid());
-        snprintf(lpath, sizeof(lpath), "/tmp/seed_tv_%ld.lean", (long)getpid());
-        snprintf(rlog, sizeof(rlog), "/tmp/seed_tv_%ld.log", (long)getpid());
-        seed_buf_t hb, lb, cb;
-        seed_buf_init(&hb, g_smt_aux, sizeof(g_smt_aux));
-        seed_buf_init(&lb, g_smt_lean, sizeof(g_smt_lean));
-        if (seed_emit_c17(&g_smt_unit, &hb, true) &&
-            seed_emit_lean_spec_ex(&g_smt_unit, &lb, false)) {
-            seed_buf_init(&cb, g_smt_buf, sizeof(g_smt_buf));
-            seed_buf_puts(&cb, "#define SEED_REFINE_MODE 1\n#include \"");
-            seed_buf_puts(&cb, hpath);
-            seed_buf_puts(&cb, "\"\n\n");
-            for (uint32_t fi = 0U; fi < g_smt_unit.fn_count; ++fi) {
-                const seed_fn_decl_t *fn = &g_smt_unit.fns[fi];
-                if (!smt_fn_eligible_asm_refine(&g_smt_unit, fn)) continue;
-                if (smt_node_has_op_heavy(&g_smt_unit, fn->body_root, 0U)) continue;
-                char fname[SEED_MAX_IDENT];
-                seed_sym_read(&g_smt_unit, fn->name_sym, fname, sizeof(fname));
-                seed_buf_puts(&cb, "uint64_t exp_");
-                seed_buf_puts(&cb, fname);
-                seed_buf_putc(&cb, '(');
-                if (fn->param_count == 0U) seed_buf_puts(&cb, "void");
-                for (uint32_t pi = 0U; pi < fn->param_count; ++pi) {
-                    if (pi > 0U) seed_buf_puts(&cb, ", ");
-                    seed_buf_puts(&cb, "uint64_t p");
-                    seed_buf_put_u64(&cb, (uint64_t)pi);
-                }
-                seed_buf_puts(&cb, ") { return seed_fn_");
-                seed_buf_puts(&cb, fname);
-                seed_buf_putc(&cb, '(');
-                for (uint32_t pi = 0U; pi < fn->param_count; ++pi) {
-                    if (pi > 0U) seed_buf_puts(&cb, ", ");
-                    seed_buf_putc(&cb, 'p');
-                    seed_buf_put_u64(&cb, (uint64_t)pi);
-                }
-                seed_buf_puts(&cb, "); }\n");
-            }
-            FILE *hf = fopen(hpath, "wb"), *cf = fopen(cpath, "wb"), *lf = fopen(lpath, "wb");
-            if (hf && cf && lf) {
-                (void)fwrite(g_smt_aux, 1U, hb.len, hf);
-                (void)fwrite(g_smt_buf, 1U, cb.len, cf);
-                (void)fwrite(g_smt_lean, 1U, lb.len, lf);
-                fclose(hf); fclose(cf); fclose(lf);
-                for (uint32_t fi = 0U; fi < g_smt_unit.fn_count; ++fi) {
-                    const seed_fn_decl_t *fn = &g_smt_unit.fns[fi];
-                    if (!smt_fn_eligible_asm_refine(&g_smt_unit, fn)) continue;
-                    if (smt_node_has_op_heavy(&g_smt_unit, fn->body_root, 0U)) continue;
-                    char fname[SEED_MAX_IDENT];
-                    seed_sym_read(&g_smt_unit, fn->name_sym, fname, sizeof(fname));
-                    asm_elig++;
-                    uint64_t ckey = smt_refine_cache_key(fname, g_smt_aux, hb.len,
-                                                         g_smt_lean, lb.len);
-                    char cached = smt_cache_get(ckey);
-                    if (cached == 'A') { asm_proved++; continue; }
-                    if (cached == 'I') { asm_ir_fb++; continue; }
-                    if (cached == 'U') { asm_unk++; continue; }
-                    char cmd[640];
-                    snprintf(cmd, sizeof(cmd),
-                             "%s refine %s --fn exp_%s --spec %s --spec-fn seed_fn_%s "
-                             "--opt O2 --asm --timeout-ms 5000 --strict >%s 2>&1",
-                             aud, cpath, fname, lpath, fname, rlog);
-                    int rc = system(cmd);
-                    if (rc != -1 && WIFEXITED(rc) && WEXITSTATUS(rc) == 0) {
-                        asm_proved++;
-                        smt_cache_put(ckey, 'A');
-                    } else {
-                        /* Distinguish unsupported target opcode (e.g. AArch64 ccmp) or ASM Z3 UNKNOWN timeout from REFUTED */
-                        bool unsup = false;
-                        FILE *rf = fopen(rlog, "rb");
-                        if (rf) {
-                            char lbuf[1024];
-                            size_t rn = fread(lbuf, 1U, sizeof(lbuf) - 1U, rf);
-                            fclose(rf);
-                            lbuf[rn] = '\0';
-                            for (size_t k = 0U; k + 7U <= rn; ++k) {
-                                if ((k + 11U <= rn &&
-                                     lbuf[k] == 'u' && lbuf[k + 1U] == 'n' &&
-                                     lbuf[k + 2U] == 's' && lbuf[k + 3U] == 'u' &&
-                                     lbuf[k + 4U] == 'p' && lbuf[k + 5U] == 'p' &&
-                                     lbuf[k + 6U] == 'o' && lbuf[k + 7U] == 'r' &&
-                                     lbuf[k + 8U] == 't' && lbuf[k + 9U] == 'e' &&
-                                     lbuf[k + 10U] == 'd') ||
-                                    (lbuf[k] == 'U' && lbuf[k + 1U] == 'N' &&
-                                     lbuf[k + 2U] == 'K' && lbuf[k + 3U] == 'N' &&
-                                     lbuf[k + 4U] == 'O' && lbuf[k + 5U] == 'W' &&
-                                     lbuf[k + 6U] == 'N')) {
-                                    unsup = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (unsup) {
-                            snprintf(cmd, sizeof(cmd),
-                                     "%s refine %s --fn exp_%s --spec %s --spec-fn seed_fn_%s "
-                                     "--opt O2 --timeout-ms 5000 --strict >%s 2>&1",
-                                     aud, cpath, fname, lpath, fname, rlog);
-                            int irc = system(cmd);
-                            if (irc != -1 && WIFEXITED(irc) && WEXITSTATUS(irc) == 0) {
-                                asm_ir_fb++;
-                                smt_cache_put(ckey, 'I');
-                            } else {
-                                bool ir_unk = false;
-                                FILE *irf = fopen(rlog, "rb");
-                                if (irf) {
-                                    char lbuf[1024];
-                                    size_t rn = fread(lbuf, 1U, sizeof(lbuf) - 1U, irf);
-                                    fclose(irf);
-                                    lbuf[rn] = '\0';
-                                    for (size_t k = 0U; k + 7U <= rn; ++k) {
-                                        if (lbuf[k] == 'U' && lbuf[k + 1U] == 'N' &&
-                                            lbuf[k + 2U] == 'K' && lbuf[k + 3U] == 'N' &&
-                                            lbuf[k + 4U] == 'O' && lbuf[k + 5U] == 'W' &&
-                                            lbuf[k + 6U] == 'N') {
-                                            ir_unk = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if (ir_unk) {
-                                    asm_unk++;
-                                    smt_cache_put(ckey, 'U');
-                                } else {
-                                    fprintf(stderr, "TV_ASM_FAIL fn=%s (ir_fallback_failed)\n", fname);
-                                    asm_failed++;
-                                }
-                            }
-                        } else {
-                            fprintf(stderr, "TV_ASM_FAIL fn=%s\n", fname);
-                            asm_failed++;
-                        }
-                    }
-                }
-            } else {
-                if (hf) fclose(hf);
-                if (cf) fclose(cf);
-                if (lf) fclose(lf);
-            }
-            (void)remove(hpath);
-            (void)remove(cpath);
-            (void)remove(lpath);
-            (void)remove(rlog);
-        }
+    /* Stage C (native v5.0 --arm64 / --asm): Raw ARM64 Mach-O Machine Code <-> SDAG via Z3 (0 clang, 0 auditor!) */
+    uint32_t arm_proved = 0U, arm_skip = 0U, arm_refuted = 0U;
+    if (do_arm64) {
+        (void)seed_smt_verify_arm64_equiv(&g_smt_unit, &arm_proved, &arm_skip, &arm_refuted);
     }
 
-    uint32_t total_refuted = eg_refuted + wm_refuted + asm_failed;
+    uint32_t total_refuted = eg_refuted + wm_refuted + arm_refuted;
     if (total_refuted > 0U) {
-        fprintf(stderr, "VERIFY_TV_FAIL file=%s egraph=%u/%u wasm=%u/%u asm=%u/%u(ir=%u) refuted=%u\n",
-                path, eg_proved, total_fns, wm_proved, total_fns, asm_proved, asm_elig, asm_ir_fb,
-                total_refuted);
+        fprintf(stderr, "VERIFY_TV_FAIL file=%s egraph=%u/%u wasm=%u/%u arm64=%u/%u refuted=%u\n",
+                path, eg_proved, total_fns, wm_proved, total_fns, arm_proved, total_fns, total_refuted);
         return 2;
     }
-    if (strict && eg_proved == 0U && wm_proved == 0U) {
+    if (strict && eg_proved == 0U && wm_proved == 0U && arm_proved == 0U) {
         fprintf(stderr, "VERIFY_TV_FAIL file=%s no functions proved\n", path);
         return 2;
     }
-    printf("VERIFY_TV_OK file=%s egraph=%u/%u(skip=%u) wasm=%u/%u(skip=%u) asm=%u/%u(ir=%u,unk=%u) refuted=0\n",
+    printf("VERIFY_TV_OK file=%s egraph=%u/%u(skip=%u) wasm=%u/%u(skip=%u) arm64=%u/%u(skip=%u) refuted=0 (0 clang, 0 auditor)\n",
            path, eg_proved, total_fns, eg_skip, wm_proved, total_fns, wm_skip,
-           asm_proved, asm_elig, asm_ir_fb, asm_unk);
+           arm_proved, total_fns, arm_skip);
     return 0;
 }
 

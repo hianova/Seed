@@ -15,12 +15,12 @@ static uint32_t g_vals_in[SEED_MAX_SKEL];
 static uint32_t g_vals_out[SEED_MAX_SKEL];
 
 static const char *kFiles[] = {
-    "std/jet2.seed",
-    "std/searu.seed",
-    "std/lifting_fwht.seed",
-    "std/info_unitary.seed",
-    "std/sound_epistemic.seed",
-    "std/bloom_spatial.seed",
+    "tests/legacy/jet2.seed",
+    "tests/legacy/searu.seed",
+    "tests/legacy/lifting_fwht.seed",
+    "tests/legacy/info_unitary.seed",
+    "tests/legacy/sound_epistemic.seed",
+    "tests/legacy/bloom_spatial.seed",
     "std/core/math.seed",
     "std/core/crypto.seed",
     "std/core/transform.seed",

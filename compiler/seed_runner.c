@@ -7,12 +7,12 @@
 #include "seed_common.h"
 
 /* ============================================================================
- * SEED_RUNNER — Canonical Formatter, Test Runner & Direct Runner (v0.6)
+ * SEED_RUNNER — Canonical Formatter, Test Runner & Direct Runner (v5.0.0)
  * ============================================================================
  * Zero-heap subcommands:
  *   seed fmt <in.seed> [-o <out.seed> | --check]
- *   seed test <in.seed>
- *   seed run <in.seed> [--fn <name>] [int_args...]
+ *   seed test <in.seed> [--cc|--arm64]
+ *   seed run <in.seed> [--fn <name>] [--cc|--arm64] [int_args...]
  * ============================================================================ */
 
 static seed_unit_t g_run_unit;
@@ -278,26 +278,43 @@ int seed_fmt_cli_main(uint32_t argc, char **argv) {
 
 int seed_test_cli_main(uint32_t argc, char **argv) {
     if (argc < 2U) {
-        fputs("Usage: seed test <in.seed> [--cc]\n", stderr);
+        fputs("Usage: seed test <in.seed> [--cc|--arm64]\n", stderr);
         return 1;
     }
     const char *in_path = NULL;
     bool force_cc = runner_has_flag(argc, argv, "--cc");
+    bool use_arm64 = runner_has_flag(argc, argv, "--arm64");
     for (uint32_t i = 1U; i < argc; ++i) {
-        if (!seed_streq(argv[i], "--cc") && !in_path) {
+        if (!seed_streq(argv[i], "--cc") && !seed_streq(argv[i], "--arm64") && !in_path) {
             in_path = argv[i];
         }
     }
     if (!in_path) {
-        fputs("Usage: seed test <in.seed> [--cc]\n", stderr);
+        fputs("Usage: seed test <in.seed> [--cc|--arm64]\n", stderr);
         return 1;
     }
 
-    (void)seed_parse_file_with_imports(&g_run_unit, in_path);
+    if (!seed_parse_file_with_imports(&g_run_unit, in_path)) {
+        if (g_run_unit.diag_count > 0U) {
+            runner_print_diags(&g_run_unit);
+            return 2;
+        }
+        fprintf(stderr, "E0100 io:0 cannot read %s\n", in_path);
+        return 1;
+    }
     (void)seed_air_check_and_erase(&g_run_unit);
     if (g_run_unit.diag_count > 0U) {
         runner_print_diags(&g_run_unit);
         return 2;
+    }
+
+    if (use_arm64 && !runner_unit_uses_host_io(&g_run_unit)) {
+        int arm_exit = 0;
+        if (seed_arm64_jit_test_unit(&g_run_unit, &arm_exit)) {
+            return arm_exit;
+        }
+        fputs("ERROR: native ARM64 MAP_JIT test execution failed\n", stderr);
+        return 1;
     }
 
     if (!force_cc && !runner_unit_uses_host_io(&g_run_unit)) {
@@ -339,6 +356,7 @@ int seed_run_cli_main(uint32_t argc, char **argv) {
     const char *in_path = NULL;
     const char *fn_name = runner_find_opt(argc, argv, "--fn");
     bool force_cc = runner_has_flag(argc, argv, "--cc");
+    bool use_arm64 = runner_has_flag(argc, argv, "--arm64");
     uint64_t call_args[SEED_MAX_PARAMS];
     uint32_t call_argc = 0U;
 
@@ -357,7 +375,7 @@ int seed_run_cli_main(uint32_t argc, char **argv) {
             }
             continue;
         }
-        if (seed_streq(argv[i], "--cc")) {
+        if (seed_streq(argv[i], "--cc") || seed_streq(argv[i], "--arm64")) {
             continue;
         }
         if (!in_path) {
@@ -376,11 +394,18 @@ int seed_run_cli_main(uint32_t argc, char **argv) {
     }
 
     if (!in_path) {
-        fputs("Usage: seed run <in.seed> [--fn <name>] [int_args...]\n", stderr);
+        fputs("Usage: seed run <in.seed> [--fn <name>] [--cc|--arm64] [int_args...]\n", stderr);
         return 1;
     }
 
-    (void)seed_parse_file_with_imports(&g_run_unit, in_path);
+    if (!seed_parse_file_with_imports(&g_run_unit, in_path)) {
+        if (g_run_unit.diag_count > 0U) {
+            runner_print_diags(&g_run_unit);
+            return 2;
+        }
+        fprintf(stderr, "E0100 io:0 cannot read %s\n", in_path);
+        return 1;
+    }
     (void)seed_air_check_and_erase(&g_run_unit);
     if (g_run_unit.diag_count > 0U) {
         runner_print_diags(&g_run_unit);
@@ -417,6 +442,15 @@ int seed_run_cli_main(uint32_t argc, char **argv) {
             fprintf(stderr, "ERROR: struct/cell64 parameter %u not supported by CLI run\n", pi);
             return 2;
         }
+    }
+
+    if (use_arm64 && !runner_unit_uses_host_io(&g_run_unit)) {
+        int arm_exit = 0;
+        if (seed_arm64_jit_run_fn(&g_run_unit, fn_idx, call_args, call_argc, &arm_exit)) {
+            return arm_exit;
+        }
+        fputs("ERROR: native ARM64 MAP_JIT run failed\n", stderr);
+        return 1;
     }
 
     if (!force_cc && !runner_unit_uses_host_io(&g_run_unit)) {

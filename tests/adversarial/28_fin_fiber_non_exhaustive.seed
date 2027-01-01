@@ -1,0 +1,9 @@
+namespace adv_fin_fiber_missing
+
+pub fn bad_fiber4(tag: Fin<4>, x: u64) -> u64 {
+    match tag {
+        0 => x,
+        1 => x wrap+ 1,
+        2 => x wrap+ 2,
+    }
+}

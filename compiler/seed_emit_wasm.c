@@ -134,18 +134,6 @@ static uint32_t wasm_find_type_idx_by_sym(const seed_unit_t *u, uint32_t sym) {
     return UINT32_C(0xFFFFFFFF);
 }
 
-static uint32_t wasm_fn_ret_struct_idx(const seed_unit_t *u, const seed_fn_decl_t *fn) {
-    if (!u || !fn || fn->is_test || fn->is_prop || fn->ret_slot >= u->slot_count) {
-        return UINT32_C(0xFFFFFFFF);
-    }
-    const seed_slot_rec_t *s = &u->slots[fn->ret_slot];
-    if ((s->type_kind == (uint8_t)SEED_TY_STRUCT || s->type_kind == (uint8_t)SEED_TY_CELL64) &&
-        s->aux < u->type_count && !u->types[s->aux].is_alias) {
-        return s->aux;
-    }
-    return UINT32_C(0xFFFFFFFF);
-}
-
 static int32_t wasm_find_fn_unit_idx(const seed_unit_t *u, uint32_t sym) {
     char target[SEED_MAX_IDENT];
     seed_sym_read(u, sym, target, sizeof(target));
@@ -196,7 +184,7 @@ static uint32_t wasm_expr_struct_idx(const seed_unit_t *u, const seed_fn_decl_t 
     if (n->op == SEED_OP_CALL) {
         int32_t ui = wasm_find_fn_unit_idx(u, n->a);
         if (ui >= 0) {
-            return wasm_fn_ret_struct_idx(u, &u->fns[ui]);
+            return seed_fn_ret_struct_idx(u, &u->fns[ui]);
         }
         return UINT32_C(0xFFFFFFFF);
     }
