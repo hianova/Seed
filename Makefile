@@ -255,6 +255,18 @@ verify-v20: all test
 	$(LEAN) -DwarningAsError=true $(BUILD)/v20_egraph_cert.lean
 	$(AUDITOR) lean --pure-init --no-olean --strict $(BUILD)/v20_egraph_cert.lean
 	./$(BUILD)/seed audit-lean $(BUILD)/v20_egraph_cert.lean --strict
+	@echo "=== v2.0 Dogfood Regressions (C17 shadow, E-Graph alias, Lean step name) ==="
+	./$(BUILD)/seed check --agent tests/valid/v20_compiler_regressions.seed
+	./$(BUILD)/seed test tests/valid/v20_compiler_regressions.seed
+	./$(BUILD)/seed opt tests/valid/v20_compiler_regressions.seed -o $(BUILD)/v20_reg_opt.seed --egraph --stats --lean-cert $(BUILD)/v20_reg_cert.lean
+	./$(BUILD)/seed check --agent $(BUILD)/v20_reg_opt.seed
+	./$(BUILD)/seed test $(BUILD)/v20_reg_opt.seed
+	./$(BUILD)/seed emit-wasm $(BUILD)/v20_reg_opt.seed -o $(BUILD)/v20_reg_opt.wasm
+	$(AUDITOR) wasm $(BUILD)/v20_reg_opt.wasm --ring0 --no-path-leaks --strict
+	./$(BUILD)/seed emit-lean tests/valid/v20_compiler_regressions.seed -o $(BUILD)/v20_reg.lean
+	$(LEAN) -DwarningAsError=true $(BUILD)/v20_reg.lean
+	$(AUDITOR) lean --pure-init --no-olean --strict $(BUILD)/v20_reg.lean
+	./$(BUILD)/seed audit-lean $(BUILD)/v20_reg.lean --strict
 	@echo "=== v2.0 Pillar 3: Finite Adelic CRT / RNS Arithmetic ==="
 	./$(BUILD)/seed check --agent std/core/adelic_crt.seed
 	./$(BUILD)/seed test std/core/adelic_crt.seed

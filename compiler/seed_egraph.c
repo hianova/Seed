@@ -53,6 +53,7 @@ typedef struct {
     uint32_t a;       /* child e-class (or raw payload for CONST/BOOL/BVAR/OPAQUE) */
     uint32_t b;       /* child e-class (or raw payload for CONST/BVAR/FWHT) */
     uint32_t c;       /* child e-class (for SELECT) or aux/line */
+    uint32_t ver;     /* SSA version for SEED_OP_BVAR (0 for all other ops) */
     uint32_t eclass;  /* canonical owning e-class */
     uint32_t next;    /* linked list inside e-class */
 } eg_node_t;
@@ -66,6 +67,8 @@ static uint32_t g_eg_best_node[EG_MAX_CLASSES];
 static uint64_t g_eg_best_cost[EG_MAX_CLASSES];
 static uint32_t g_eg_local_ec[EG_MAX_LOCALS];
 static uint8_t g_eg_local_has[EG_MAX_LOCALS];
+static uint32_t g_eg_local_ver[EG_MAX_LOCALS];
+static uint64_t g_eg_local_deps[EG_MAX_LOCALS];
 static uint32_t g_eg_fired_mask;
 static uint32_t g_eg_total_rewrites;
 static uint32_t g_eg_total_classes;
@@ -79,6 +82,12 @@ static void eg_reset(void) {
         g_eg_class_head[i] = UINT32_C(0xFFFFFFFF);
         g_eg_best_node[i] = UINT32_C(0xFFFFFFFF);
         g_eg_best_cost[i] = UINT64_C(0x00FFFFFFFFFFFFFF);
+    }
+    for (uint32_t i = 0U; i < EG_MAX_LOCALS; ++i) {
+        g_eg_local_ec[i] = 0U;
+        g_eg_local_has[i] = 0U;
+        g_eg_local_ver[i] = 0U;
+        g_eg_local_deps[i] = UINT64_C(0);
     }
 }
 
@@ -130,10 +139,11 @@ static uint32_t eg_add_node(uint8_t op, uint8_t flags, uint16_t slot_idx,
             c = eg_find(c);
         }
     }
+    uint32_t ver = (op == (uint8_t)SEED_OP_BVAR && a < EG_MAX_LOCALS) ? g_eg_local_ver[a] : 0U;
     /* Deduplicate identical canonical e-nodes */
     for (uint32_t i = 0U; i < g_eg_node_cnt; ++i) {
         const eg_node_t *en = &g_eg_nodes[i];
-        if (en->op == op && en->a == a && en->b == b && en->c == c &&
+        if (en->op == op && en->a == a && en->b == b && en->c == c && en->ver == ver &&
             (op != (uint8_t)SEED_OP_RESCALE || en->slot_idx == slot_idx)) {
             return eg_find(en->eclass);
         }
@@ -150,6 +160,7 @@ static uint32_t eg_add_node(uint8_t op, uint8_t flags, uint16_t slot_idx,
     en->a = a;
     en->b = b;
     en->c = c;
+    en->ver = ver;
     en->eclass = cid;
     en->next = UINT32_C(0xFFFFFFFF);
     g_eg_parent[cid] = cid;
@@ -163,7 +174,7 @@ static uint32_t eg_add_const(uint64_t val) {
                        (uint32_t)(val >> 32U), 0U);
 }
 
-static bool eg_union(uint32_t c1, uint32_t c2, uint32_t rule_id) {
+static bool eg_union_raw(uint32_t c1, uint32_t c2) {
     if (c1 == UINT32_C(0xFFFFFFFF) || c2 == UINT32_C(0xFFFFFFFF)) return false;
     uint32_t r1 = eg_find(c1);
     uint32_t r2 = eg_find(c2);
@@ -187,6 +198,11 @@ static bool eg_union(uint32_t c1, uint32_t c2, uint32_t rule_id) {
         g_eg_class_head[r1] = head2;
         g_eg_class_head[r2] = UINT32_C(0xFFFFFFFF);
     }
+    return true;
+}
+
+static bool eg_union(uint32_t c1, uint32_t c2, uint32_t rule_id) {
+    if (!eg_union_raw(c1, c2)) return false;
     g_eg_fired_mask |= (UINT32_C(1) << (rule_id & 31U));
     g_eg_total_rewrites++;
     return true;
@@ -562,6 +578,126 @@ static bool eg_is_pure_expr_root(const seed_unit_t *u, uint32_t node) {
     return eg_is_pure_bin(op) || eg_is_pure_un(op) || op == (uint8_t)SEED_OP_SELECT;
 }
 
+static uint64_t eg_collect_deps(const seed_unit_t *u, uint32_t node, uint32_t depth) {
+    if (!u || node == 0U || node >= u->skel_count || depth > 128U) return UINT64_C(0);
+    const seed_skel_node_t *n = &u->skel[node];
+    uint8_t op = n->op;
+    if (op == (uint8_t)SEED_OP_BVAR) {
+        if (n->a >= EG_MAX_LOCALS) return UINT64_C(0);
+        uint64_t bit = UINT64_C(1) << (n->a & 63U);
+        return g_eg_local_has[n->a] ? (bit | g_eg_local_deps[n->a]) : bit;
+    }
+    if (op == (uint8_t)SEED_OP_CONST || op == (uint8_t)SEED_OP_BOOL ||
+        op == (uint8_t)SEED_OP_FN_REF || op == (uint8_t)SEED_OP_BARRIER ||
+        op == (uint8_t)SEED_OP_ENTROPY) {
+        return UINT64_C(0);
+    }
+    if (op == (uint8_t)SEED_OP_BLOCK) {
+        return eg_collect_deps(u, n->a, depth + 1U) | eg_collect_deps(u, n->b, depth + 1U);
+    }
+    if (op == (uint8_t)SEED_OP_CALL) {
+        return eg_collect_deps(u, n->b, depth + 1U);
+    }
+    if (op == (uint8_t)SEED_OP_ARG) {
+        return eg_collect_deps(u, n->a, depth + 1U) | eg_collect_deps(u, n->b, depth + 1U);
+    }
+    if (op == (uint8_t)SEED_OP_IF) {
+        return eg_collect_deps(u, n->a, depth + 1U) | eg_collect_deps(u, n->b, depth + 1U) |
+               eg_collect_deps(u, n->c & 0xFFFFU, depth + 1U);
+    }
+    if (op == (uint8_t)SEED_OP_MATCH) {
+        return eg_collect_deps(u, n->a, depth + 1U) | eg_collect_deps(u, n->b, depth + 1U);
+    }
+    if (op == (uint8_t)SEED_OP_MATCH_ARM) {
+        uint64_t d = eg_collect_deps(u, n->b, depth + 1U) | eg_collect_deps(u, n->c, depth + 1U);
+        if ((n->flags & 8U) != 0U) d |= eg_collect_deps(u, n->a, depth + 1U);
+        return d;
+    }
+    if (op == (uint8_t)SEED_OP_SELECT || op == (uint8_t)SEED_OP_MUL_SHR) {
+        return eg_collect_deps(u, n->a, depth + 1U) | eg_collect_deps(u, n->b, depth + 1U) |
+               eg_collect_deps(u, n->c, depth + 1U);
+    }
+    if (op == (uint8_t)SEED_OP_SYM_SHR || eg_is_pure_bin(op)) {
+        return eg_collect_deps(u, n->a, depth + 1U) | eg_collect_deps(u, n->b, depth + 1U);
+    }
+    if (op == (uint8_t)SEED_OP_SUPERPOS_UNIFORM) {
+        return eg_collect_deps(u, n->b, depth + 1U);
+    }
+    if (op == (uint8_t)SEED_OP_NOP || eg_is_pure_un(op)) {
+        return eg_collect_deps(u, n->a, depth + 1U);
+    }
+    return UINT64_C(0);
+}
+
+static uint64_t eg_collect_mut_mask(const seed_unit_t *u, uint32_t node, uint32_t depth) {
+    if (!u || node == 0U || node >= u->skel_count || depth > 200U) return UINT64_C(0);
+    const seed_skel_node_t *n = &u->skel[node];
+    uint8_t op = n->op;
+    if (op == (uint8_t)SEED_OP_BLOCK) {
+        return eg_collect_mut_mask(u, n->a, depth + 1U) | eg_collect_mut_mask(u, n->b, depth + 1U);
+    }
+    if (op == (uint8_t)SEED_OP_ASSIGN) {
+        uint64_t m = eg_collect_mut_mask(u, n->b, depth + 1U);
+        if (n->a > 0U && n->a < u->skel_count && u->skel[n->a].op == (uint8_t)SEED_OP_BVAR &&
+            u->skel[n->a].a < EG_MAX_LOCALS) {
+            m |= UINT64_C(1) << (u->skel[n->a].a & 63U);
+        }
+        return m;
+    }
+    if (op == (uint8_t)SEED_OP_LET) {
+        uint64_t m = eg_collect_mut_mask(u, n->b, depth + 1U);
+        if (n->a < EG_MAX_LOCALS) m |= UINT64_C(1) << (n->a & 63U);
+        return m;
+    }
+    if (op == (uint8_t)SEED_OP_IF) {
+        return eg_collect_mut_mask(u, n->b, depth + 1U) |
+               eg_collect_mut_mask(u, n->c & 0xFFFFU, depth + 1U);
+    }
+    if (op == (uint8_t)SEED_OP_MATCH) {
+        return eg_collect_mut_mask(u, n->b, depth + 1U);
+    }
+    if (op == (uint8_t)SEED_OP_MATCH_ARM) {
+        return eg_collect_mut_mask(u, n->b, depth + 1U) | eg_collect_mut_mask(u, n->c, depth + 1U);
+    }
+    if (op == (uint8_t)SEED_OP_STEP) {
+        uint32_t lv = n->c & 0xFFFFU;
+        uint64_t m = (lv < EG_MAX_LOCALS) ? (UINT64_C(1) << (lv & 63U)) : UINT64_C(0);
+        uint32_t bn = n->b;
+        if ((n->flags & 2U) != 0U && bn > 0U && bn < u->skel_count &&
+            u->skel[bn].op == (uint8_t)SEED_OP_ARG) {
+            bn = u->skel[bn].b;
+        }
+        return m | eg_collect_mut_mask(u, bn, depth + 1U);
+    }
+    if (op == (uint8_t)SEED_OP_PROVIDE_SCOPE) {
+        return eg_collect_mut_mask(u, n->c, depth + 1U);
+    }
+    return UINT64_C(0);
+}
+
+static void eg_invalidate_local(uint32_t lv) {
+    if (lv >= EG_MAX_LOCALS) return;
+    uint64_t bit = UINT64_C(1) << (lv & 63U);
+    g_eg_local_has[lv] = 0U;
+    g_eg_local_deps[lv] = UINT64_C(0);
+    g_eg_local_ver[lv]++;
+    for (uint32_t k = 0U; k < EG_MAX_LOCALS; ++k) {
+        if (g_eg_local_has[k] && (g_eg_local_deps[k] & bit) != UINT64_C(0)) {
+            g_eg_local_has[k] = 0U;
+            g_eg_local_deps[k] = UINT64_C(0);
+            g_eg_local_ver[k]++;
+        }
+    }
+}
+
+static void eg_invalidate_mask(uint64_t mask) {
+    for (uint32_t lv = 0U; lv < EG_MAX_LOCALS; ++lv) {
+        if ((mask & (UINT64_C(1) << (lv & 63U))) != UINT64_C(0)) {
+            eg_invalidate_local(lv);
+        }
+    }
+}
+
 static uint32_t eg_walk_stmt(seed_unit_t *u, uint32_t node, uint32_t fuel, uint32_t depth) {
     if (!u || node == 0U || node >= u->skel_count || depth > 200U) return node;
     uint8_t op = u->skel[node].op;
@@ -591,64 +727,100 @@ static uint32_t eg_walk_stmt(seed_unit_t *u, uint32_t node, uint32_t fuel, uint3
     }
     if (op == (uint8_t)SEED_OP_LET) {
         uint32_t lidx = u->skel[node].a;
+        uint16_t slot_idx = u->skel[node].slot_idx;
         bool is_mut = (u->skel[node].flags & 1U) != 0U;
         uint32_t rhs = u->skel[node].b;
+        uint64_t rhs_deps = eg_collect_deps(u, rhs, 0U);
+        uint32_t ec = UINT32_C(0xFFFFFFFF);
         if (!is_mut && lidx < EG_MAX_LOCALS && eg_is_pure_expr_root(u, rhs)) {
-            uint32_t ec = UINT32_C(0xFFFFFFFF);
             u->skel[node].b = eg_opt_expr(u, rhs, fuel, &ec);
-            if (ec != UINT32_C(0xFFFFFFFF)) {
-                g_eg_local_ec[lidx] = ec;
-                g_eg_local_has[lidx] = 1U;
-            }
+            rhs_deps |= eg_collect_deps(u, u->skel[node].b, 0U);
+        } else if (eg_is_pure_expr_root(u, rhs)) {
+            u->skel[node].b = eg_opt_expr(u, rhs, fuel, NULL);
         } else {
-            if (lidx < EG_MAX_LOCALS) g_eg_local_has[lidx] = 0U;
-            if (eg_is_pure_expr_root(u, rhs)) {
-                u->skel[node].b = eg_opt_expr(u, rhs, fuel, NULL);
-            } else {
-                u->skel[node].b = eg_walk_stmt(u, rhs, fuel, depth + 1U);
+            u->skel[node].b = eg_walk_stmt(u, rhs, fuel, depth + 1U);
+        }
+        eg_invalidate_local(lidx);
+        bool is_secret = (slot_idx < u->slot_count) &&
+                         (u->slots[slot_idx].type_kind == (uint8_t)SEED_TY_SECRET ||
+                          (u->slots[slot_idx].effect_mask & SEED_EFF_SECRET) != 0U);
+        if (!is_mut && !is_secret && lidx < EG_MAX_LOCALS && ec != UINT32_C(0xFFFFFFFF)) {
+            uint32_t bv_ec = eg_add_node((uint8_t)SEED_OP_BVAR, 0U, slot_idx, lidx, 0U, 0U);
+            if (bv_ec != UINT32_C(0xFFFFFFFF)) {
+                (void)eg_union_raw(ec, bv_ec);
             }
+            g_eg_local_ec[lidx] = eg_find(ec);
+            g_eg_local_has[lidx] = 1U;
+            g_eg_local_deps[lidx] = rhs_deps;
         }
         return node;
     }
     if (op == (uint8_t)SEED_OP_ASSIGN) {
-        uint32_t lhs = u->skel[node].a;
-        if (lhs > 0U && lhs < u->skel_count && u->skel[lhs].op == (uint8_t)SEED_OP_BVAR &&
-            u->skel[lhs].a < EG_MAX_LOCALS) {
-            g_eg_local_has[u->skel[lhs].a] = 0U;
-        }
         if (eg_is_pure_expr_root(u, u->skel[node].b)) {
             u->skel[node].b = eg_opt_expr(u, u->skel[node].b, fuel, NULL);
         } else {
             u->skel[node].b = eg_walk_stmt(u, u->skel[node].b, fuel, depth + 1U);
         }
+        uint32_t lhs = u->skel[node].a;
+        if (lhs > 0U && lhs < u->skel_count && u->skel[lhs].op == (uint8_t)SEED_OP_BVAR &&
+            u->skel[lhs].a < EG_MAX_LOCALS) {
+            eg_invalidate_local(u->skel[lhs].a);
+        }
         return node;
     }
     if (op == (uint8_t)SEED_OP_IF) {
+        if (eg_is_pure_expr_root(u, u->skel[node].a)) {
+            u->skel[node].a = eg_opt_expr(u, u->skel[node].a, fuel, NULL);
+        }
         uint8_t saved_has[EG_MAX_LOCALS];
+        uint64_t saved_deps[EG_MAX_LOCALS];
+        uint32_t saved_ec[EG_MAX_LOCALS];
         seed_memcpy_s(saved_has, g_eg_local_has, sizeof(saved_has));
+        seed_memcpy_s(saved_deps, g_eg_local_deps, sizeof(saved_deps));
+        seed_memcpy_s(saved_ec, g_eg_local_ec, sizeof(saved_ec));
         u->skel[node].b = eg_walk_stmt(u, u->skel[node].b, fuel, depth + 1U);
         seed_memcpy_s(g_eg_local_has, saved_has, sizeof(saved_has));
+        seed_memcpy_s(g_eg_local_deps, saved_deps, sizeof(saved_deps));
+        seed_memcpy_s(g_eg_local_ec, saved_ec, sizeof(saved_ec));
         uint32_t el = u->skel[node].c & 0xFFFFU;
         if (el > 0U) {
             uint32_t nel = eg_walk_stmt(u, el, fuel, depth + 1U);
             u->skel[node].c = (u->skel[node].c & UINT32_C(0xFFFF0000)) | (nel & 0xFFFFU);
         }
         seed_memcpy_s(g_eg_local_has, saved_has, sizeof(saved_has));
+        seed_memcpy_s(g_eg_local_deps, saved_deps, sizeof(saved_deps));
+        seed_memcpy_s(g_eg_local_ec, saved_ec, sizeof(saved_ec));
+        uint64_t mm = eg_collect_mut_mask(u, u->skel[node].b, 0U) |
+                      eg_collect_mut_mask(u, u->skel[node].c & 0xFFFFU, 0U);
+        eg_invalidate_mask(mm);
         return node;
     }
     if (op == (uint8_t)SEED_OP_STEP) {
         uint8_t saved_has[EG_MAX_LOCALS];
+        uint64_t saved_deps[EG_MAX_LOCALS];
+        uint32_t saved_ec[EG_MAX_LOCALS];
         seed_memcpy_s(saved_has, g_eg_local_has, sizeof(saved_has));
-        /* Inside loop, invalidate local aliases conservatively */
-        seed_memset_s(g_eg_local_has, 0U, sizeof(g_eg_local_has));
+        seed_memcpy_s(saved_deps, g_eg_local_deps, sizeof(saved_deps));
+        seed_memcpy_s(saved_ec, g_eg_local_ec, sizeof(saved_ec));
         uint32_t bnode = u->skel[node].b;
-        if ((u->skel[node].flags & 2U) != 0U && bnode > 0U && bnode < u->skel_count &&
-            u->skel[bnode].op == (uint8_t)SEED_OP_ARG) {
+        bool has_where = ((u->skel[node].flags & 2U) != 0U && bnode > 0U && bnode < u->skel_count &&
+                          u->skel[bnode].op == (uint8_t)SEED_OP_ARG);
+        uint32_t body_root = has_where ? u->skel[bnode].b : bnode;
+        uint32_t lv = u->skel[node].c & 0xFFFFU;
+        uint64_t mm = eg_collect_mut_mask(u, body_root, 0U);
+        if (lv < EG_MAX_LOCALS) mm |= UINT64_C(1) << (lv & 63U);
+        eg_invalidate_mask(mm);
+        seed_memset_s(g_eg_local_has, 0U, sizeof(g_eg_local_has));
+        seed_memset_s(g_eg_local_deps, 0U, sizeof(g_eg_local_deps));
+        if (has_where) {
             u->skel[bnode].b = eg_walk_stmt(u, u->skel[bnode].b, fuel, depth + 1U);
         } else {
             u->skel[node].b = eg_walk_stmt(u, bnode, fuel, depth + 1U);
         }
         seed_memcpy_s(g_eg_local_has, saved_has, sizeof(saved_has));
+        seed_memcpy_s(g_eg_local_deps, saved_deps, sizeof(saved_deps));
+        seed_memcpy_s(g_eg_local_ec, saved_ec, sizeof(saved_ec));
+        eg_invalidate_mask(mm);
         return node;
     }
     if (eg_is_pure_expr_root(u, node)) {

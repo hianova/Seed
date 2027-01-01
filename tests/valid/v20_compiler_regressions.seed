@@ -1,0 +1,99 @@
+namespace v20_compiler_regressions
+
+// Regression suite for the 3 compiler bugs uncovered while building Luna-1849:
+//   1. C17 emitter local slot shadowing in `let x = if ... { let inner = ... }`
+//   2. E-Graph stale alias substitution across mutation (ASSIGN, IF, STEP)
+//   3. Lean 4 emitter hardcoded `fi = 0U` for `step(...)` inside `if/else` exprs
+
+pub fn helper_id(x: u64) -> u64 {
+    x
+}
+
+pub fn nested_let_if_shadow(flag: u64, v: u64) needs [Magic(6)] -> u64 {
+    let x = if flag != 0 {
+        let a = v wrap+ 10
+        let b = a wrap* 2
+        b wrap+ 1
+    } else {
+        let c = v wrap+ 3
+        c
+    }
+    let y = if flag != 0 {
+        let inner = if v > 5 {
+            let k: u64 = 100
+            k wrap+ v
+        } else {
+            7
+        }
+        inner wrap+ 1
+    } else {
+        0
+    }
+    let z = {
+        let tmp: u64 = 4
+        tmp wrap+ x
+    }
+    (x wrap+ y) wrap+ z
+}
+
+pub fn egraph_mut_step_div(num: u64, den: u64) needs [Magic(128)] -> u64 {
+    let mut dividend: u64 = num << 16
+    let mut rem: u64 = 0
+    let mut quot: u64 = 0
+    step(64) i {
+        let bit = (dividend >> 63) & 1
+        dividend = dividend << 1
+        rem = (rem << 1) | bit
+        quot = quot << 1
+        if rem >= den {
+            rem = rem wrap- den
+            quot = quot | 1
+        }
+    }
+    quot
+}
+
+pub fn egraph_alias_mut(a: u64, flag: u64) needs [Magic(4)] -> u64 {
+    let mut m = a
+    let snap = m wrap+ 5
+    m = m wrap+ 100
+    let res1 = m wrap+ snap
+    if flag != 0 {
+        m = m wrap+ 7
+    }
+    (res1 wrap+ m) wrap+ snap
+}
+
+pub fn step_inside_if_else(den: u64) needs [Magic(16)] -> u64 {
+    if den == 0 {
+        0
+    } else {
+        let mut acc: u64 = 0
+        step(8) i {
+            acc = acc wrap+ den
+        }
+        acc
+    }
+}
+
+test "v20_compiler_regressions_kat" {
+    assert_eq(helper_id(7), 7)
+    // flag=1, v=6: x=33, y=107, z=37 -> 177
+    assert_eq(nested_let_if_shadow(1, 6), 177)
+    // flag=1, v=3: x=27, y=8, z=31 -> 66
+    assert_eq(nested_let_if_shadow(1, 3), 66)
+    // flag=0, v=6: x=9, y=0, z=13 -> 22
+    assert_eq(nested_let_if_shadow(0, 6), 22)
+
+    assert_eq(egraph_mut_step_div(1, 2), 32768)
+    assert_eq(egraph_mut_step_div(3, 4), 49152)
+    assert_eq(egraph_mut_step_div(1000, 1000), 65536)
+
+    // a=10, flag=1: snap=15, m=110, res1=125, m=117 -> 125+117+15 = 257
+    assert_eq(egraph_alias_mut(10, 1), 257)
+    // a=10, flag=0: snap=15, m=110, res1=125, m=110 -> 125+110+15 = 250
+    assert_eq(egraph_alias_mut(10, 0), 250)
+
+    assert_eq(step_inside_if_else(0), 0)
+    assert_eq(step_inside_if_else(5), 40)
+}

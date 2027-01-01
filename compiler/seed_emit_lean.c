@@ -20,6 +20,7 @@
 static uint8_t g_lean_local_slice[64];
 static uint8_t g_lean_local_elem[64];
 static uint8_t g_lean_skipped[SEED_MAX_FNS];
+static uint32_t g_lean_cur_fi = 0U;
 static char g_lean_fn_body[32768];
 
 static uint64_t lean_bit(uint32_t lidx) {
@@ -942,7 +943,7 @@ static void emit_expr_lean(const seed_unit_t *u, const seed_fn_decl_t *fn, uint3
         seed_buf_puts(out, " else (0 : UInt64))");
         return;
     case SEED_OP_BLOCK:
-        emit_stmt_seq_lean(u, fn, 0U, node, UINT64_C(0), NULL, 0U, true, false, NULL,
+        emit_stmt_seq_lean(u, fn, g_lean_cur_fi, node, UINT64_C(0), NULL, 0U, true, false, NULL,
                            out, 2U, depth + 1U);
         return;
     case SEED_OP_CALL: {
@@ -1537,6 +1538,10 @@ static void emit_step_helpers_lean(const seed_unit_t *u, const seed_fn_decl_t *f
             }
             continue;
         }
+        if (sn->op == SEED_OP_PROVIDE_SCOPE) {
+            emit_step_helpers_lean(u, fn, fi, sn->c, out, depth + 1U);
+            continue;
+        }
         if (sn->op == SEED_OP_STEP) {
             bool has_lim = false, has_where = false;
             uint32_t lim_expr = 0U, where_expr = 0U, body_node = 0U, loop_lidx = 0U;
@@ -1863,6 +1868,7 @@ bool seed_emit_lean_spec(const seed_unit_t *u, seed_buf_t *out) {
             g_lean_local_slice[i] = 0U;
             g_lean_local_elem[i] = 0U;
         }
+        g_lean_cur_fi = fi;
         emit_step_helpers_lean(u, fn, fi, fn->body_root, out, 0U);
 
         seed_buf_t bbuf;

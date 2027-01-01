@@ -797,10 +797,10 @@ static void emit_ret_zero_c(const seed_unit_t *u, const seed_fn_decl_t *fn, seed
 }
 
 static void emit_assign_target_stmt_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t node,
-                                      uint32_t target_lidx, seed_buf_t *out, uint32_t depth) {
+                                      uint32_t target_node, seed_buf_t *out, uint32_t depth) {
     if (!u || node == 0U || node >= u->skel_count || depth > 256U) {
-        seed_buf_puts(out, "    v");
-        seed_buf_put_u64(out, (uint64_t)target_lidx);
+        seed_buf_puts(out, "    seed_let_");
+        seed_buf_put_u64(out, (uint64_t)target_node);
         seed_buf_puts(out, " = UINT64_C(0);\n");
         return;
     }
@@ -815,10 +815,12 @@ static void emit_assign_target_stmt_c(const seed_unit_t *u, const seed_fn_decl_t
             cur = u->skel[cur].a;
         }
         stmts[sc++] = cur;
+        seed_buf_puts(out, "    {\n");
         for (uint32_t si = sc; si > 1U; --si) {
             emit_stmt_c(u, fn, stmts[si - 1U], out, nd, false);
         }
-        emit_assign_target_stmt_c(u, fn, stmts[0], target_lidx, out, nd);
+        emit_assign_target_stmt_c(u, fn, stmts[0], target_node, out, nd);
+        seed_buf_puts(out, "    }\n");
         return;
     }
     if (n->op == SEED_OP_IF) {
@@ -826,10 +828,10 @@ static void emit_assign_target_stmt_c(const seed_unit_t *u, const seed_fn_decl_t
         seed_buf_puts(out, "    if ((");
         emit_expr_c(u, fn, n->a, out, nd);
         seed_buf_puts(out, ") != UINT64_C(0)) {\n");
-        emit_assign_target_stmt_c(u, fn, n->b, target_lidx, out, nd);
+        emit_assign_target_stmt_c(u, fn, n->b, target_node, out, nd);
         if (el != 0U) {
             seed_buf_puts(out, "    } else {\n");
-            emit_assign_target_stmt_c(u, fn, el, target_lidx, out, nd);
+            emit_assign_target_stmt_c(u, fn, el, target_node, out, nd);
         }
         seed_buf_puts(out, "    }\n");
         return;
@@ -842,14 +844,14 @@ static void emit_assign_target_stmt_c(const seed_unit_t *u, const seed_fn_decl_t
             if (arm->op != SEED_OP_MATCH_ARM) break;
             if ((arm->flags & 1U) != 0U || arm->c == 0U) {
                 seed_buf_puts(out, guard == 0U ? "    {\n" : "    } else {\n");
-                emit_assign_target_stmt_c(u, fn, arm->b, target_lidx, out, nd);
+                emit_assign_target_stmt_c(u, fn, arm->b, target_node, out, nd);
                 seed_buf_puts(out, "    }\n");
                 break;
             }
             seed_buf_puts(out, guard == 0U ? "    if (" : "    } else if (");
             emit_match_pat_cond_c(u, fn, n->a, arm, out, nd);
             seed_buf_puts(out, ") {\n");
-            emit_assign_target_stmt_c(u, fn, arm->b, target_lidx, out, nd);
+            emit_assign_target_stmt_c(u, fn, arm->b, target_node, out, nd);
             cur = arm->c;
             guard++;
         }
@@ -865,12 +867,12 @@ static void emit_assign_target_stmt_c(const seed_unit_t *u, const seed_fn_decl_t
         seed_buf_puts(out, ";\n    (void)seed_cap_");
         seed_buf_puts(out, cname[0] ? cname : "cap");
         seed_buf_puts(out, ";\n");
-        emit_assign_target_stmt_c(u, fn, n->c, target_lidx, out, nd);
+        emit_assign_target_stmt_c(u, fn, n->c, target_node, out, nd);
         seed_buf_puts(out, "    }\n");
         return;
     }
-    seed_buf_puts(out, "    v");
-    seed_buf_put_u64(out, (uint64_t)target_lidx);
+    seed_buf_puts(out, "    seed_let_");
+    seed_buf_put_u64(out, (uint64_t)target_node);
     seed_buf_puts(out, " = ");
     emit_expr_c(u, fn, node, out, nd);
     seed_buf_puts(out, ";\n");
@@ -998,16 +1000,27 @@ static void emit_stmt_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
             }
             char tn[SEED_MAX_IDENT];
             seed_sym_read(u, u->types[st_idx].name_sym, tn, sizeof(tn));
-            seed_buf_puts(out, "    seed_pod_");
-            seed_buf_puts(out, tn);
-            seed_buf_puts(out, " v");
-            seed_buf_put_u64(out, (uint64_t)n->a);
             if (stmt_has_side_effect(u, n->b, 0U)) {
-                seed_buf_puts(out, " = {0};\n    (void)v");
+                seed_buf_puts(out, "    seed_pod_");
+                seed_buf_puts(out, tn);
+                seed_buf_puts(out, " seed_let_");
+                seed_buf_put_u64(out, (uint64_t)node);
+                seed_buf_puts(out, " = {0};\n");
+                emit_assign_target_stmt_c(u, fn, n->b, node, out, nd);
+                seed_buf_puts(out, "    seed_pod_");
+                seed_buf_puts(out, tn);
+                seed_buf_puts(out, " v");
+                seed_buf_put_u64(out, (uint64_t)n->a);
+                seed_buf_puts(out, " = seed_let_");
+                seed_buf_put_u64(out, (uint64_t)node);
+                seed_buf_puts(out, ";\n    (void)v");
                 seed_buf_put_u64(out, (uint64_t)n->a);
                 seed_buf_puts(out, ";\n");
-                emit_assign_target_stmt_c(u, fn, n->b, n->a, out, nd);
             } else {
+                seed_buf_puts(out, "    seed_pod_");
+                seed_buf_puts(out, tn);
+                seed_buf_puts(out, " v");
+                seed_buf_put_u64(out, (uint64_t)n->a);
                 seed_buf_puts(out, " = ");
                 emit_expr_c(u, fn, n->b, out, nd);
                 seed_buf_puts(out, ";\n    (void)v");
@@ -1026,16 +1039,23 @@ static void emit_stmt_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
             g_c_local_slice_elem[n->a] = 0U;
             g_c_local_arena_cap[n->a] = 0U;
         }
-        seed_buf_puts(out, "    uint64_t v");
-        seed_buf_put_u64(out, (uint64_t)n->a);
         if (stmt_has_side_effect(u, n->b, 0U) ||
             (g_c_ring0_strict && n->b > 0U && n->b < u->skel_count &&
              u->skel[n->b].op == SEED_OP_MATCH)) {
-            seed_buf_puts(out, " = UINT64_C(0);\n    (void)v");
+            seed_buf_puts(out, "    uint64_t seed_let_");
+            seed_buf_put_u64(out, (uint64_t)node);
+            seed_buf_puts(out, " = UINT64_C(0);\n");
+            emit_assign_target_stmt_c(u, fn, n->b, node, out, nd);
+            seed_buf_puts(out, "    uint64_t v");
+            seed_buf_put_u64(out, (uint64_t)n->a);
+            seed_buf_puts(out, " = seed_let_");
+            seed_buf_put_u64(out, (uint64_t)node);
+            seed_buf_puts(out, ";\n    (void)v");
             seed_buf_put_u64(out, (uint64_t)n->a);
             seed_buf_puts(out, ";\n");
-            emit_assign_target_stmt_c(u, fn, n->b, n->a, out, nd);
         } else {
+            seed_buf_puts(out, "    uint64_t v");
+            seed_buf_put_u64(out, (uint64_t)n->a);
             seed_buf_puts(out, " = ");
             emit_expr_c(u, fn, n->b, out, nd);
             seed_buf_puts(out, ";\n    (void)v");
