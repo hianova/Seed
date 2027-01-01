@@ -1,0 +1,275 @@
+# SPDX-License-Identifier: MIT
+CC ?= clang
+LEAN ?= $(or $(shell command -v lean 2>/dev/null),$(wildcard $(HOME)/.elan/bin/lean))
+AUDITOR ?= $(shell command -v auditor 2>/dev/null || ([ -x ../nature/Auditor/build/auditor ] && echo ../nature/Auditor/build/auditor))
+INFO_BIN ?= $(shell command -v info 2>/dev/null || ([ -x ../nature/INFO/build/info ] && echo ../nature/INFO/build/info))
+BUN ?= $(shell command -v bun 2>/dev/null)
+BUILD := build
+CFLAGS := -std=c17 -O2 -Wall -Wextra -Werror
+
+SEED_SRCS := compiler/seed_sdag.c compiler/seed_lens.c compiler/seed_air.c \
+             compiler/seed_diag.c compiler/seed_emit_c17.c compiler/seed_emit_lean.c \
+             compiler/seed_emit_wasm.c compiler/seed_emit_wgsl.c compiler/seed_mdl.c \
+             compiler/seed_audit_lean.c compiler/seed_vcs.c compiler/seed_runner.c \
+             compiler/seed_pkg.c compiler/seed_mcp.c compiler/seed_cli.c
+
+PREFIX ?= /usr/local
+.PHONY: all test test-vcs verify verify-v02 verify-v05 verify-v06 verify-v07 verify-v08 verify-v10 install poc selfhost selfhost-sdag clean
+
+all: $(BUILD)/seed $(BUILD)/gen_rs_tables $(BUILD)/riemann_verifier $(BUILD)/poc2_unified_sdag $(BUILD)/sound_epistemic_gen.h $(BUILD)/bloom_spatial_gen.h $(BUILD)/sdag_codec_gen.h
+
+$(BUILD)/sdag_codec_gen.h: $(BUILD)/seed selfhost/sdag_codec.seed
+	./$(BUILD)/seed build selfhost/sdag_codec.seed -o $@ --with-pod
+
+$(BUILD)/sound_epistemic_gen.h: $(BUILD)/seed std/sound_epistemic.seed
+	./$(BUILD)/seed build std/sound_epistemic.seed -o $@ --with-pod
+
+$(BUILD)/bloom_spatial_gen.h: $(BUILD)/seed std/bloom_spatial.seed
+	./$(BUILD)/seed build std/bloom_spatial.seed -o $@ --with-pod
+
+$(BUILD):
+	@mkdir -p $(BUILD)
+
+$(BUILD)/seed: $(SEED_SRCS) compiler/seed_common.h | $(BUILD)
+	$(CC) $(CFLAGS) $(SEED_SRCS) -o $@
+
+$(BUILD)/gen_rs_tables: tools/gen_rs_tables.c | $(BUILD)
+	$(CC) $(CFLAGS) $< -o $@
+
+poc/riemann_tables.h: $(BUILD)/gen_rs_tables
+	./$(BUILD)/gen_rs_tables
+
+$(BUILD)/riemann_seed_gen.h: $(BUILD)/seed poc/riemann_siegel.seed
+	./$(BUILD)/seed build poc/riemann_siegel.seed -o $@ --with-pod
+
+$(BUILD)/riemann_ring0.o: poc/riemann_ring0.c $(BUILD)/riemann_seed_gen.h poc/riemann_tables.h std/seed_ring0_stdlib.h
+	$(CC) $(CFLAGS) -ffreestanding -fno-builtin -mgeneral-regs-only -c poc/riemann_ring0.c -o $@
+
+$(BUILD)/riemann_verifier: poc/riemann_host.c $(BUILD)/riemann_ring0.o $(BUILD)/riemann_seed_gen.h
+	$(CC) $(CFLAGS) poc/riemann_host.c $(BUILD)/riemann_ring0.o -o $@
+
+$(BUILD)/unified_sdag_gen.h: $(BUILD)/seed poc/unified_sdag_codec.seed
+	./$(BUILD)/seed build poc/unified_sdag_codec.seed -o $@ --with-pod
+
+$(BUILD)/poc2_unified_sdag: poc/unified_sdag_host.c $(BUILD)/unified_sdag_gen.h compiler/seed_sdag.c compiler/seed_lens.c compiler/seed_air.c
+	$(CC) $(CFLAGS) poc/unified_sdag_host.c compiler/seed_sdag.c compiler/seed_lens.c compiler/seed_air.c -o $@
+
+test-vcs: all
+	@./tests/test_vcs.sh
+
+test: all test-vcs
+	@./$(BUILD)/seed >/dev/null 2>&1 || true
+	@for f in tests/adversarial/*.seed; do \
+		if ./$(BUILD)/seed check --agent "$$f" >/dev/null 2>&1; then \
+			echo "FAIL: adversarial $$f passed unexpectedly"; exit 1; \
+		fi; \
+	done
+	@./$(BUILD)/seed check --agent tests/valid/core_kernel.seed
+	@./$(BUILD)/seed fix --safe tests/valid/needs_autofix.seed -o $(BUILD)/fixed.seed
+	@./$(BUILD)/seed check --agent $(BUILD)/fixed.seed
+	@./$(BUILD)/seed check --agent std/jet2.seed
+	@./$(BUILD)/seed check --agent std/searu.seed
+	@./$(BUILD)/seed check --agent std/lifting_fwht.seed
+	@./$(BUILD)/seed emit-wasm std/math_ring0.seed -o $(BUILD)/std_math.wasm
+	@./$(BUILD)/seed emit-wasm std/superpos.seed -o $(BUILD)/std_superpos.wasm
+	@./$(BUILD)/seed emit-wasm std/jet2.seed -o $(BUILD)/std_jet2.wasm
+	@./$(BUILD)/seed emit-wasm std/searu.seed -o $(BUILD)/std_searu.wasm
+	@./$(BUILD)/seed emit-wasm std/lifting_fwht.seed -o $(BUILD)/std_lifting_fwht.wasm
+	@./$(BUILD)/seed emit-wasm std/info_unitary.seed -o $(BUILD)/std_info_unitary.wasm
+	@./$(BUILD)/seed emit-wasm std/sound_epistemic.seed -o $(BUILD)/std_sound_epistemic.wasm
+	@./$(BUILD)/seed emit-wasm std/bloom_spatial.seed -o $(BUILD)/std_bloom_spatial.wasm
+	@./$(BUILD)/seed emit-wasm poc/luna1849_ledger.seed -o $(BUILD)/luna1849_ledger.wasm
+	@./$(BUILD)/seed emit-wasm poc/riemann_siegel.seed -o $(BUILD)/riemann_siegel.wasm
+	@./$(BUILD)/seed emit-pod std/pod.seed -o $(BUILD)/std_pod.mjs
+	@if [ -n "$(BUN)" ] && command -v "$(BUN)" >/dev/null 2>&1; then \
+		"$(BUN)" tests/test_wasm_bun.mjs; \
+	else \
+		echo "SKIP: bun not found (skipping tests/test_wasm_bun.mjs)"; \
+	fi
+
+verify: all test
+	$(LEAN) -DwarningAsError=true spec/SeedCalculus.lean
+	$(AUDITOR) lean --pure-init --no-olean --strict spec/SeedCalculus.lean
+	./$(BUILD)/seed audit-lean spec/SeedCalculus.lean --strict
+	$(AUDITOR) bug --check-nsw --strict compiler
+	$(AUDITOR) bug --check-nsw --strict poc/riemann_ring0.c
+	$(AUDITOR) asm --ring0-gate --no-path-leaks --strict $(BUILD)/riemann_ring0.o
+	$(AUDITOR) wasm $(BUILD)/std_math.wasm $(BUILD)/std_superpos.wasm $(BUILD)/std_jet2.wasm $(BUILD)/std_searu.wasm $(BUILD)/std_lifting_fwht.wasm $(BUILD)/std_info_unitary.wasm $(BUILD)/std_sound_epistemic.wasm $(BUILD)/std_bloom_spatial.wasm $(BUILD)/luna1849_ledger.wasm $(BUILD)/riemann_siegel.wasm --ring0 --no-path-leaks --strict
+	$(AUDITOR) gpu poc/gpu_warp_safe.wgsl --strict
+	$(AUDITOR) scan -C . --bugs --strict
+
+verify-v02: all test
+	./$(BUILD)/seed build std/jet2.seed -o $(BUILD)/jet2_gen.h --with-pod
+	./$(BUILD)/seed emit-lean std/jet2.seed -o $(BUILD)/jet2_spec.lean
+	./$(BUILD)/seed build std/searu.seed -o $(BUILD)/searu_gen.h --with-pod
+	./$(BUILD)/seed emit-lean std/searu.seed -o $(BUILD)/searu_spec.lean
+	./$(BUILD)/seed build std/lifting_fwht.seed -o $(BUILD)/lifting_fwht_gen.h --with-pod
+	./$(BUILD)/seed emit-lean std/lifting_fwht.seed -o $(BUILD)/lifting_fwht_spec.lean
+	./$(BUILD)/seed emit-lean poc/riemann_siegel.seed -o $(BUILD)/riemann_spec.lean
+	$(LEAN) -DwarningAsError=true $(BUILD)/jet2_spec.lean
+	$(LEAN) -DwarningAsError=true $(BUILD)/searu_spec.lean
+	$(LEAN) -DwarningAsError=true $(BUILD)/lifting_fwht_spec.lean
+	$(LEAN) -DwarningAsError=true $(BUILD)/riemann_spec.lean
+	$(AUDITOR) lean --pure-init --no-olean --strict $(BUILD)/jet2_spec.lean $(BUILD)/searu_spec.lean $(BUILD)/lifting_fwht_spec.lean $(BUILD)/riemann_spec.lean
+
+verify-v05: all test
+	@bash tests/test_v05.sh
+	./$(BUILD)/seed build std/info_unitary.seed -o $(BUILD)/info_unitary_gen.h --with-pod
+	./$(BUILD)/seed emit-lean std/info_unitary.seed -o $(BUILD)/info_unitary_spec.lean
+	./$(BUILD)/seed build std/sound_epistemic.seed -o $(BUILD)/sound_epistemic_gen.h --with-pod
+	./$(BUILD)/seed emit-lean std/sound_epistemic.seed -o $(BUILD)/sound_epistemic_spec.lean
+	./$(BUILD)/seed build std/bloom_spatial.seed -o $(BUILD)/bloom_spatial_gen.h --with-pod
+	./$(BUILD)/seed emit-lean std/bloom_spatial.seed -o $(BUILD)/bloom_spatial_spec.lean
+	./$(BUILD)/seed emit-wgsl std/bloom_spatial.seed -o $(BUILD)/bloom_spatial.wgsl
+	$(AUDITOR) gpu $(BUILD)/bloom_spatial.wgsl --strict
+	$(LEAN) -DwarningAsError=true $(BUILD)/info_unitary_spec.lean
+	$(LEAN) -DwarningAsError=true $(BUILD)/sound_epistemic_spec.lean
+	$(LEAN) -DwarningAsError=true $(BUILD)/bloom_spatial_spec.lean
+	$(AUDITOR) lean --pure-init --no-olean --strict $(BUILD)/info_unitary_spec.lean $(BUILD)/sound_epistemic_spec.lean $(BUILD)/bloom_spatial_spec.lean
+	./$(BUILD)/seed audit-lean $(BUILD)/info_unitary_spec.lean --strict
+	./$(BUILD)/seed audit-lean $(BUILD)/sound_epistemic_spec.lean --strict
+	./$(BUILD)/seed audit-lean $(BUILD)/bloom_spatial_spec.lean --strict
+	$(AUDITOR) ct tests/v05_ct_refine_harness.c --fn exp_gl_add --o3 --strict
+	$(AUDITOR) ct tests/v05_ct_refine_harness.c --fn exp_gl_sub --o3 --strict
+	$(AUDITOR) ct tests/v05_ct_refine_harness.c --fn exp_gl_neg --o3 --strict
+	$(AUDITOR) ct tests/v05_ct_refine_harness.c --fn exp_gl_reduce128 --o3 --strict
+	$(AUDITOR) ct tests/v05_ct_refine_harness.c --fn exp_gl_mul --o3 --strict
+	$(AUDITOR) ct tests/v05_ct_refine_harness.c --fn exp_ascon_p12 --o3 --strict
+	$(AUDITOR) refine tests/v05_ct_refine_harness.c --fn exp_b4_neg --spec $(BUILD)/sound_epistemic_spec.lean --spec-fn seed_fn_b4_neg --opt O2 --asm --strict
+	$(AUDITOR) refine tests/v05_ct_refine_harness.c --fn exp_hohfeld_dual --spec $(BUILD)/sound_epistemic_spec.lean --spec-fn seed_fn_hohfeld_dual --opt O2 --asm --strict
+	$(AUDITOR) refine tests/v05_ct_refine_harness.c --fn exp_z4_coboundary_face --spec $(BUILD)/sound_epistemic_spec.lean --spec-fn seed_fn_z4_coboundary_face --opt O2 --asm --strict
+	$(AUDITOR) refine tests/v05_ct_refine_harness.c --fn exp_gl_is_canonical --spec $(BUILD)/sound_epistemic_spec.lean --spec-fn seed_fn_gl_is_canonical --opt O2 --asm --strict
+	$(AUDITOR) refine tests/v05_ct_refine_harness.c --fn exp_bloom_ground_pack --spec $(BUILD)/bloom_spatial_spec.lean --spec-fn seed_fn_bloom_ground_pack --opt O2 --asm --strict
+
+verify-v06: all test
+	@bash tests/test_pkg_mcp.sh
+	@for f in std/core/*.seed; do \
+		echo "=== seed test $$f ==="; \
+		./$(BUILD)/seed test "$$f"; \
+	done
+	@for f in apps/*/*.seed; do \
+		echo "=== seed test $$f ==="; \
+		./$(BUILD)/seed test "$$f"; \
+	done
+	@echo "=== seed run apps/ledger_engine/main.seed ==="
+	./$(BUILD)/seed run apps/ledger_engine/main.seed
+	./$(BUILD)/seed pkg check --dir apps/ledger_engine
+	./$(BUILD)/seed fmt apps/ledger_engine/main.seed -o $(BUILD)/fmt_check_v06.seed
+	./$(BUILD)/seed fmt $(BUILD)/fmt_check_v06.seed --check
+	./$(BUILD)/seed emit-wasm apps/sdag_decoder_seed/sdag_verify.seed -o $(BUILD)/sdag_verify.wasm
+	$(AUDITOR) wasm $(BUILD)/sdag_verify.wasm --ring0 --no-path-leaks --strict
+	./$(BUILD)/seed emit-wgsl std/core/spatial.seed -o $(BUILD)/core_spatial.wgsl
+	$(AUDITOR) gpu $(BUILD)/core_spatial.wgsl --strict
+	$(AUDITOR) bug --check-nsw --strict compiler
+	$(AUDITOR) scan -C . --bugs --strict
+
+verify-v07: all test
+	./$(BUILD)/seed check --agent selfhost/sdag_codec.seed
+	./$(BUILD)/seed test selfhost/sdag_codec.seed
+	./$(BUILD)/seed check --agent apps/stream_codec/codec.seed
+	./$(BUILD)/seed test apps/stream_codec/codec.seed
+	./$(BUILD)/seed run apps/stream_codec/codec.seed
+	./$(BUILD)/seed phase std/info_unitary.seed
+	./$(BUILD)/seed phase std/sound_epistemic.seed
+	./$(BUILD)/seed phase selfhost/sdag_codec.seed
+	./$(BUILD)/seed phase apps/stream_codec/codec.seed
+	@OUT19=$$(./$(BUILD)/seed check --agent tests/adversarial/19_immutable_slice_write.seed 2>&1 || true); \
+	 echo "$$OUT19" | grep -q "E0304" || (echo "FAIL: expected E0304: $$OUT19"; exit 1)
+	@OUT20=$$(./$(BUILD)/seed check --agent tests/adversarial/20_phase_linear_violation.seed 2>&1 || true); \
+	 echo "$$OUT20" | grep -q "E0413" || (echo "FAIL: expected E0413: $$OUT20"; exit 1)
+	$(CC) $(CFLAGS) tests/test_sdag_parity.c compiler/seed_sdag.c compiler/seed_lens.c compiler/seed_air.c compiler/seed_diag.c -o $(BUILD)/test_sdag_parity
+	./$(BUILD)/test_sdag_parity
+	@printf '%s\n' \
+	  '#include "sdag_codec_gen.h"' \
+	  'uint64_t exp_zz_enc(uint64_t u) { return seed_fn_sdag_zigzag_enc(u); }' \
+	  'uint64_t exp_zz_dec(uint64_t z) { return seed_fn_sdag_zigzag_dec(z); }' \
+	  'seed_pod_LebRes exp_leb_put(seed_slice_u8_t d, uint64_t p, uint64_t v) { return seed_fn_sdag_leb_put(d, p, v); }' \
+	  'seed_pod_LebRes exp_leb_get(seed_slice_u8_t s, uint64_t p) { return seed_fn_sdag_leb_get(s, p); }' \
+	  'uint64_t exp_fnv(seed_slice_u8_t d) { return seed_fn_sdag_fnv1a64(d); }' \
+	  'uint64_t exp_crc(seed_slice_u8_t d) { return seed_fn_sdag_crc32_ieee(d); }' \
+	  'uint64_t exp_whdr(seed_slice_u8_t d, const seed_pod_SdagHdr *h) { return seed_fn_sdag_write_hdr(d, h); }' \
+	  'seed_pod_HdrCheck exp_vhdr(seed_slice_u8_t s, uint64_t n) { return seed_fn_sdag_verify_hdr(s, n); }' \
+	  'uint64_t exp_denc(seed_slice_u32_t v, seed_slice_u8_t d) { return seed_fn_sdag_delta_encode_u32(v, d); }' \
+	  'uint64_t exp_ddec(seed_slice_u8_t s, uint64_t c, seed_slice_u32_t o) { return seed_fn_sdag_delta_decode_u32(s, c, o); }' \
+	  > $(BUILD)/sdag_codec_audit.c
+	$(AUDITOR) bug --check-nsw --strict $(BUILD)/sdag_codec_audit.c
+
+verify-v08: all test
+	./$(BUILD)/seed check --agent tests/valid/v08_features.seed
+	./$(BUILD)/seed test tests/valid/v08_features.seed
+	@OUT21=$$(./$(BUILD)/seed check --agent tests/adversarial/21_secret_step_where.seed 2>&1 || true); \
+	 echo "$$OUT21" | grep -q "E0203" || (echo "FAIL: expected E0203: $$OUT21"; exit 1)
+	./$(BUILD)/seed lens to-sdag tests/valid/v08_features.seed -o $(BUILD)/v08.sdgc --col --with-decls
+	./$(BUILD)/seed lens to-seed $(BUILD)/v08.sdgc -o $(BUILD)/v08_rt.seed
+	./$(BUILD)/seed check --agent $(BUILD)/v08_rt.seed
+	./$(BUILD)/seed emit-wasm tests/valid/v08_features.seed -o $(BUILD)/v08_features.wasm
+	$(AUDITOR) wasm $(BUILD)/v08_features.wasm --ring0 --no-path-leaks --strict
+	./$(BUILD)/seed emit-wasm bench/showdown/lz4_seed.seed -o $(BUILD)/lz4_seed.wasm
+	$(AUDITOR) wasm $(BUILD)/lz4_seed.wasm --ring0 --no-path-leaks --strict
+
+verify-v10: all test
+	./$(BUILD)/seed check --agent tests/valid/v10_slice_io.seed
+	./$(BUILD)/seed test tests/valid/v10_slice_io.seed
+	./$(BUILD)/seed check --agent tests/valid/v10_wasm_arena_struct.seed
+	./$(BUILD)/seed test tests/valid/v10_wasm_arena_struct.seed
+	./$(BUILD)/seed check --agent tests/valid/v10_lean_proj.seed
+	./$(BUILD)/seed test tests/valid/v10_lean_proj.seed
+	@OUT22=$$(./$(BUILD)/seed check --agent tests/adversarial/22_immutable_slice_copy.seed 2>&1 || true); \
+	 echo "$$OUT22" | grep -q "E0304" || (echo "FAIL: expected E0304: $$OUT22"; exit 1)
+	@OUT23=$$(./$(BUILD)/seed check --agent tests/adversarial/23_hostio_in_ring0.seed 2>&1 || true); \
+	 echo "$$OUT23" | grep -q "E0403" || (echo "FAIL: expected E0403: $$OUT23"; exit 1)
+	@OUT24=$$(./$(BUILD)/seed check --agent tests/adversarial/24_local_cap_exceeded.seed 2>&1 || true); \
+	 echo "$$OUT24" | grep -q "E0603" || (echo "FAIL: expected E0603: $$OUT24"; exit 1)
+	./$(BUILD)/seed build tests/valid/v10_slice_io.seed -o $(BUILD)/v10_slice_io.h --with-pod --ring0-strict --lib $(BUILD)/v10_lib.a
+	@test -s $(BUILD)/v10_lib.a
+	./$(BUILD)/seed emit-wasm tests/valid/v10_wasm_arena_struct.seed -o $(BUILD)/v10_wasm_arena_struct.wasm
+	./$(BUILD)/seed emit-wasm bench/showdown/lz4_seed.seed -o $(BUILD)/lz4_seed.wasm
+	./$(BUILD)/seed emit-wasm bench/showdown/mp4_h264_seed.seed -o $(BUILD)/mp4_h264_seed.wasm
+	./$(BUILD)/seed emit-wasm bench/showdown/zlib_inflate_seed.seed -o $(BUILD)/zlib_inflate_seed.wasm
+	./$(BUILD)/seed emit-wasm bench/showdown/png_seed.seed -o $(BUILD)/png_seed.wasm
+	$(AUDITOR) wasm $(BUILD)/v10_wasm_arena_struct.wasm $(BUILD)/lz4_seed.wasm $(BUILD)/mp4_h264_seed.wasm $(BUILD)/zlib_inflate_seed.wasm $(BUILD)/png_seed.wasm --ring0 --no-path-leaks --strict
+	./$(BUILD)/seed emit-lean tests/valid/v10_lean_proj.seed -o $(BUILD)/v10_lean_proj.lean
+	$(LEAN) -DwarningAsError=true $(BUILD)/v10_lean_proj.lean
+	$(AUDITOR) lean --pure-init --no-olean --strict $(BUILD)/v10_lean_proj.lean
+	./$(BUILD)/seed audit-lean $(BUILD)/v10_lean_proj.lean --strict
+
+install: $(BUILD)/seed
+	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/seed/spec $(DESTDIR)$(PREFIX)/share/seed/std
+	install -m 755 $(BUILD)/seed $(DESTDIR)$(PREFIX)/bin/seed
+	install -m 644 spec/agent_card.md $(DESTDIR)$(PREFIX)/share/seed/spec/agent_card.md
+	cp -R std/. $(DESTDIR)$(PREFIX)/share/seed/std/
+
+selfhost-sdag: $(BUILD)/seed $(BUILD)/sdag_codec_gen.h
+	$(CC) $(CFLAGS) -DSEED_USE_SEED_SDAG $(SEED_SRCS) -o $(BUILD)/seed_dogfood
+	./$(BUILD)/seed lens to-sdag std/sound_epistemic.seed -o $(BUILD)/dog_ref_sound.sdgc --col --with-decls
+	./$(BUILD)/seed_dogfood lens to-sdag std/sound_epistemic.seed -o $(BUILD)/dog_new_sound.sdgc --col --with-decls
+	./$(BUILD)/seed lens to-sdag selfhost/sdag_codec.seed -o $(BUILD)/dog_ref_codec.sdgc --col --with-decls
+	./$(BUILD)/seed_dogfood lens to-sdag selfhost/sdag_codec.seed -o $(BUILD)/dog_new_codec.sdgc --col --with-decls
+	@R1=$$(shasum -a 256 $(BUILD)/dog_ref_sound.sdgc | awk '{print $$1}'); \
+	 N1=$$(shasum -a 256 $(BUILD)/dog_new_sound.sdgc | awk '{print $$1}'); \
+	 R2=$$(shasum -a 256 $(BUILD)/dog_ref_codec.sdgc | awk '{print $$1}'); \
+	 N2=$$(shasum -a 256 $(BUILD)/dog_new_codec.sdgc | awk '{print $$1}'); \
+	 echo "SDGC_SOUND_REF=$$R1"; echo "SDGC_SOUND_DOG=$$N1"; \
+	 echo "SDGC_CODEC_REF=$$R2"; echo "SDGC_CODEC_DOG=$$N2"; \
+	 test "$$R1" = "$$N1" && test "$$R2" = "$$N2"
+	SEED_BIN=./$(BUILD)/seed_dogfood ./tests/test_vcs.sh
+
+poc: $(BUILD)/riemann_verifier $(BUILD)/poc2_unified_sdag
+	./$(BUILD)/riemann_verifier 10000
+	./$(BUILD)/poc2_unified_sdag
+
+selfhost: $(BUILD)/seed
+	./$(BUILD)/seed build selfhost/seed_mini.seed -o $(BUILD)/seed_mini_gen.h
+	$(CC) $(CFLAGS) -DSEED_STAGE_HDR='"../build/seed_mini_gen.h"' selfhost/stage_main.c -o $(BUILD)/seed_stage1
+	./$(BUILD)/seed_stage1 selfhost/seed_mini.seed $(BUILD)/seed_stage2.c
+	$(CC) $(CFLAGS) -DSEED_STAGE_HDR='"../build/seed_mini_gen.h"' selfhost/stage_main.c $(BUILD)/seed_stage2.c -o $(BUILD)/seed_stage2
+	./$(BUILD)/seed_stage2 selfhost/seed_mini.seed $(BUILD)/seed_stage3.c
+	$(CC) $(CFLAGS) -DSEED_STAGE_HDR='"../build/seed_mini_gen.h"' selfhost/stage_main.c $(BUILD)/seed_stage3.c -o $(BUILD)/seed_stage3
+	./$(BUILD)/seed_stage3 selfhost/seed_mini.seed $(BUILD)/seed_stage4.c
+	@H3=$$(shasum -a 256 $(BUILD)/seed_stage3.c | awk '{print $$1}'); \
+	 H4=$$(shasum -a 256 $(BUILD)/seed_stage4.c | awk '{print $$1}'); \
+	 echo "STAGE3=$$H3"; echo "STAGE4=$$H4"; test "$$H3" = "$$H4"
+	$(AUDITOR) bug --check-nsw --strict $(BUILD)/seed_stage3.c
+
+clean:
+	rm -rf $(BUILD)

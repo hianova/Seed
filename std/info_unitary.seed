@@ -1,0 +1,95 @@
+namespace std_info_unitary
+
+// Pure .seed INFO Three-Axis Ring-0 Core:
+//   1. Compaction extreme (OrthLiftingRing0): exact 3-step integer Givens lifting
+//   2. Delocalization extreme (Z[i] interference & Z[omega] AME(4,6) parity recovery)
+//   3. Temporal axis (Info.Coding): KT probability update & E1/E2/E3 renorm band
+
+pub cell64 InfoLiftCell64 {
+    s0: i64
+    s1: i64
+    s2: i64
+    s3: i64
+    p_q16: i64
+    u_q16: i64
+    epoch: u64
+    flags: u64
+}
+
+// --- 1. Compaction: 3-Step Integer Givens Lifting (100% lossless bit-exact) ---
+
+pub fn orth_lift3_fwd_x(x: i64, y: i64, p_q16: i64) -> i64 {
+    x wrap+ mul_shr(p_q16, y, 16)
+}
+
+pub fn orth_lift3_fwd_y(x1: i64, y: i64, u_q16: i64) -> i64 {
+    y wrap+ mul_shr(u_q16, x1, 16)
+}
+
+pub fn orth_lift3_inv_x(x1: i64, y: i64, p_q16: i64) -> i64 {
+    x1 wrap- mul_shr(p_q16, y, 16)
+}
+
+pub fn orth_lift3_inv_y(x1: i64, y1: i64, u_q16: i64) -> i64 {
+    y1 wrap- mul_shr(u_q16, x1, 16)
+}
+
+pub fn orth_lift_roundtrip_x(x: i64, y: i64, p_q16: i64, u_q16: i64) -> i64 {
+    let x1 = orth_lift3_fwd_x(x, y, p_q16)
+    let y1 = orth_lift3_fwd_y(x1, y, u_q16)
+    let x2 = orth_lift3_fwd_x(x1, y1, p_q16)
+    let x1r = orth_lift3_inv_x(x2, y1, p_q16)
+    let yr = orth_lift3_inv_y(x1r, y1, u_q16)
+    orth_lift3_inv_x(x1r, yr, p_q16)
+}
+
+// --- 2. Delocalization: Z[i] Gaussian & Z[omega] Eisenstein Rings ---
+
+pub fn gint_mul_re(a: i64, b: i64, c: i64, d: i64) -> i64 {
+    (a wrap* c) wrap- (b wrap* d)
+}
+
+pub fn gint_mul_im(a: i64, b: i64, c: i64, d: i64) -> i64 {
+    (a wrap* d) wrap+ (b wrap* c)
+}
+
+pub fn gint_norm2(a: i64, b: i64) -> i64 {
+    (a wrap* a) wrap+ (b wrap* b)
+}
+
+// Z[omega] with omega^2 + omega + 1 = 0, (a + b*omega) * omega = -b + (a - b)*omega
+pub fn eint_mul_omega_a(_a: i64, b: i64) -> i64 {
+    0 wrap- b
+}
+
+pub fn eint_mul_omega_b(a: i64, b: i64) -> i64 {
+    a wrap- b
+}
+
+pub fn eint_norm2(a: i64, b: i64) -> i64 {
+    ((a wrap* a) wrap- (a wrap* b)) wrap+ (b wrap* b)
+}
+
+// Holographic 2-of-3 erasure recovery primitive (parity = s0 ^ s1 ^ s2)
+pub fn ame_parity_recover(surv_a: u64, surv_b: u64, parity: u64) -> u64 {
+    surv_a ^ surv_b ^ parity
+}
+
+// --- 3. Temporal Axis: KT Update & E1/E2/E3 Arithmetic Coder Band ---
+
+// Returns E1=1 (both in lower half), E2=2 (both in upper half), E3=3 (straddling mid), 0=done
+pub fn e123_renorm_class(lo: u64, hi: u64) needs [Magic(12)] -> u64 {
+    let half: u64 = 0x80000000
+    let q1: u64 = 0x40000000
+    let q3: u64 = 0xC0000000
+    let e1 = if hi < half { 1 } else { 0 }
+    let e2 = if lo >= half { 2 } else { 0 }
+    let e3 = if lo >= q1 { if hi < q3 { 3 } else { 0 } } else { 0 }
+    select(e1 != 0, 1, select(e2 != 0, 2, e3))
+}
+
+pub fn kt_count_delta_q16(c0: u64, c1: u64, bit: u64) -> u64 {
+    let num0 = (c0 << 1) wrap+ 1
+    let num1 = (c1 << 1) wrap+ 1
+    select(bit != 0, num1, num0)
+}

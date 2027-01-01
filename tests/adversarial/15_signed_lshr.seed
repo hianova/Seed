@@ -1,0 +1,5 @@
+namespace adv_signed_lshr
+
+pub fn bad_signed_shift(x: Scaled<i64, -24>) -> Scaled<i64, -24> {
+    x >> 2
+}

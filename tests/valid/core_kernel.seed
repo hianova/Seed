@@ -1,0 +1,31 @@
+namespace valid
+
+pub cell64 ManifoldCell64 {
+    num: Scaled<i64, -20>
+    den: Scaled<i64, -12>
+    b_lo: Scaled<i64, -8>
+    b_hi: Scaled<i64, -8>
+    chart: u8
+    flags: GroupBits<8, KanLock>
+    pad: Vector<u8, 30>
+}
+
+pub fn wrap_add_safe(a: i64, b: i64) -> i64 {
+    a wrap+ b
+}
+
+pub fn sat_add_safe(a: i64, b: i64) -> i64 {
+    a sat+ b
+}
+
+pub fn sat_sub_safe(a: i64, b: i64) -> i64 {
+    a sat- b
+}
+
+pub fn secret_select(s: Secret<i64>, v: i64) -> Secret<i64> {
+    mux(s, v)
+}
+
+pub fn schmitt_cmp(a: i64, b: i64) needs [Magic(2)] -> i64 {
+    if a < b { 1 } else { 0 }
+}

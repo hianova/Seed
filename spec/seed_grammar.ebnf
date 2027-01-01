@@ -1,0 +1,122 @@
+(* ============================================================================
+ * Seed v1.0.0 Core Grammar (LL(1) / PEG, Unambiguous, Constrained-Decoding Ready)
+ * ============================================================================
+ * Total reserved keywords: 22 (< 25)
+ *   namespace, pub, priv, struct, cell64, type, where, invariant,
+ *   fn, let, mut, move, if, else, match, step,
+ *   needs, fails, provide, test, property, lean_proj
+ *
+ * Layer 0/1 Structural Prohibitions (NOT representable in this grammar):
+ *   - No `/` division operator (use Projective<W> cross-mul or Dyadic shifts)
+ *   - No `NULL` / `null` literal and no raw pointer `*T` / `&T` syntax
+ *   - No `f32` / `f64` float types (Layer 2 uses explicit `ext_f32` / `ext_f64`)
+ *   - No unbounded `while` / `for` / `loop` (use `step(N)` bounded fuel)
+ *   - No `dyn` / `trait` / `'a` lifetime annotations / macros / exceptions
+ *   - No undefined-overflow `+` / `-` / `*` (use typed Scaled / sat+ / wrap+)
+ * ============================================================================ *)
+
+Program        := NamespaceDecl? ImportDecl* Decl* EOF ;
+
+NamespaceDecl  := "namespace" Ident ;
+ImportDecl     := "provide" StringLit ;
+
+Decl           := Vis? ( TypeDecl | StructDecl | Cell64Decl | FnDecl )
+                | TestDecl | PropertyDecl | LeanProjDecl ;
+
+Vis            := "pub" | "priv" ;
+
+TypeDecl       := "type" Ident "=" TypeExpr ( "where" "{" Expr "}" )? ;
+
+StructDecl     := "struct" Ident "{" FieldList? "}" InvariantBlock? ;
+Cell64Decl     := "cell64" Ident "{" FieldList? "}" InvariantBlock? ;
+FieldList      := Field ( ","? Field )* ;
+Field          := Ident ":" TypeExpr ;
+InvariantBlock := "invariant" "{" Expr "}" ;
+
+FnDecl         := "fn" FnName "(" ParamList? ")" EffectSpec? "->" TypeExpr Block ;
+FnName         := Ident ( "." Ident )? ;
+ParamList      := Param ( "," Param )* ","? ;
+Param          := "mut"? Ident ":" TypeExpr ;
+
+EffectSpec     := NeedsClause? FailsClause? ;
+NeedsClause    := "needs" "[" EffectList "]" ;
+FailsClause    := "fails" "[" TypeList "]" ;
+EffectList     := EffectItem ( "," EffectItem )* ;
+EffectItem     := "Observe"
+                | "Magic" "(" IntLit ")"
+                | "Entropy"
+                | "HostIO"
+                | "Gpu" ;
+TypeList       := TypeExpr ( "," TypeExpr )* ;
+
+TypeExpr       := BaseType ( "<" TypeArgList ">" )? ;
+TypeArgList    := TypeArg ( "," TypeArg )* ;
+TypeArg        := TypeExpr | SignedIntLit ;
+BaseType       := "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "u64" | "i64"
+                | "u128" | "i128" | "bool"
+                | "Scaled" | "Projective" | "Dyadic" | "GroupBits"
+                | "Superpos" | "Secret" | "Uniform" | "Lane"
+                | "Fin" | "Shift" | "Vector" | "Slice" | "Arena" | "Option"
+                | "Interval64" | "ext_f32" | "ext_f64"
+                | Ident ;
+
+Block          := "{" Stmt* Expr? "}" ;
+Stmt           := LetStmt
+                | ProvideStmt
+                | StepStmt
+                | AssignStmt
+                | Expr ;
+
+LetStmt        := "let" "mut"? Ident ( ":" TypeExpr )? ( "=" Expr )? ;
+AssignStmt     := LValue "=" Expr ;
+LValue         := Ident ( "." Ident | "[" Expr "]" )* ;
+
+ProvideStmt    := "provide" Ident "=" Expr Block ;
+StepStmt       := "step" "(" IntLit ( "," Expr )? ")" Ident ( "where" Expr )? Block ;
+
+Expr           := OrExpr ;
+OrExpr         := AndExpr ( "||" AndExpr )* ;
+AndExpr        := EqExpr ( "&&" EqExpr )* ;
+EqExpr         := CmpExpr ( ( "==" | "!=" ) CmpExpr )* ;
+CmpExpr        := BitOrExpr ( ( "<" | "<=" | ">" | ">=" ) BitOrExpr )* ;
+BitOrExpr      := BitXorExpr ( "|" BitXorExpr )* ;
+BitXorExpr     := BitAndExpr ( "^" BitAndExpr )* ;
+BitAndExpr     := ShiftExpr ( "&" ShiftExpr )* ;
+ShiftExpr      := AddExpr ( ( "<<" | ">>" ) AddExpr )* ;
+AddExpr        := MulExpr ( ( "+" | "-" | "sat+" | "sat-" | "wrap+" | "wrap-" ) MulExpr )* ;
+MulExpr        := UnaryExpr ( ( "*" | "wrap*" ) UnaryExpr )* ;
+UnaryExpr      := ( "-" | "!" | "~" | "move" ) UnaryExpr | PostfixExpr ;
+
+PostfixExpr    := PrimaryExpr ( "." Ident ( "(" ArgList? ")" )? | "[" Expr "]" )* ;
+ArgList        := Expr ( "," Expr )* ","? ;
+
+PrimaryExpr    := IntLit
+                | BoolLit
+                | StringLit
+                | Ident ( "{" FieldInitList? "}" | "(" ArgList? ")" )?
+                | "[" Expr ";" IntLit "]"
+                | "[" ArgList? "]"
+                | "(" Expr ")"
+                | IfExpr
+                | MatchExpr
+                | Block ;
+
+FieldInitList  := FieldInit ( "," FieldInit )* ","? ;
+FieldInit      := Ident ":" Expr ;
+
+IfExpr         := "if" Expr Block ( "else" ( IfExpr | Block ) )? ;
+MatchExpr      := "match" Expr "{" MatchArm* "}" ;
+MatchArm       := Pattern "=>" ( Expr | Block ) ","? ;
+Pattern        := "_" | BoolLit | IntLit | Ident ( "(" PatternList? ")" )? ;
+PatternList    := Pattern ( "," Pattern )* ;
+
+TestDecl       := "test" StringLit Block ;
+PropertyDecl   := "property" StringLit "(" ParamList? ")" Block ;
+LeanProjDecl   := "lean_proj" StringLit Block ;
+
+BoolLit        := "true" | "false" ;
+SignedIntLit   := "-"? IntLit ;
+IntLit         := "0x" [0-9A-Fa-f_]+ | [0-9][0-9_]* ;
+StringLit      := '"' [^"\\]* ( '\\' . [^"\\]* )* '"' ;
+Ident          := [A-Za-z_][A-Za-z0-9_]* ;
+(* Comments: // line comment only; zero preprocessor, zero macros *)

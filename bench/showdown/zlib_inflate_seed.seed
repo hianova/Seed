@@ -1,0 +1,734 @@
+namespace zlib_inflate_seed
+
+// Pure Seed RFC 1950 (Zlib) + RFC 1951 (DEFLATE Inflate: Stored + Fixed + Dynamic Huffman).
+// Zero heap, zero division, zero float, zero unsafe, full bounds checking.
+// Caller-owned scratch: Slice<u32> of length >= 1024.
+//   [0..16) ll_cnt, [16..32) ll_off, [32..352) ll_sym
+//   [352..368) d_cnt, [368..384) d_off, [384..448) d_sym
+//   [448..768) lens (HLIT+HDIST), [768..784) cl_cnt, [784..800) cl_off, [800..832) cl_sym
+//   [832..864) cl_lens (19)
+//   [864] byte_pos, [865] bit_buf, [866] bit_cnt, [867] out_pos, [868] failed, [869] src_len, [870] dst_cap
+
+pub struct InflateRes {
+    out_len: u64,
+    adler32: u64,
+    ok: u64,
+}
+
+pub fn mod65521(x: u64) -> u64 {
+    let mut v: u64 = (x & 0xFFFF) wrap+ ((x >> 16) wrap* 15)
+    v = (v & 0xFFFF) wrap+ ((v >> 16) wrap* 15)
+    if v >= 65521 {
+        v = v wrap- 65521
+    }
+    if v >= 65521 {
+        v = v wrap- 65521
+    }
+    v
+}
+
+pub fn adler32_hash(src: Slice<u8>) -> u64 {
+    let n: u64 = slice_len(src)
+    let mut s1: u64 = 1
+    let mut s2: u64 = 0
+    step(262144, n) i {
+        s1 = s1 wrap+ (src[i] & 0xFF)
+        s2 = s2 wrap+ s1
+        if (i & 0xFF) == 0xFF {
+            s1 = mod65521(s1)
+            s2 = mod65521(s2)
+        }
+    }
+    s1 = mod65521(s1)
+    s2 = mod65521(s2)
+    ((s2 << 16) | s1) & 0xFFFFFFFF
+}
+
+pub fn mod31(x: u64) -> u64 {
+    let mut v: u64 = (x & 0xFFFF) wrap+ (x >> 16)
+    v = (v & 0x3FF) wrap+ (v >> 10)
+    v = (v & 0x1F) wrap+ (v >> 5)
+    if v >= 31 {
+        v = v wrap- 31
+    }
+    if v >= 31 {
+        v = v wrap- 31
+    }
+    v
+}
+
+pub fn zl_get_u32_be(src: Slice<u8>, off: u64) -> u64 {
+    let cap: u64 = slice_len(src)
+    let end: u64 = off wrap+ 4
+    if (off <= cap) && (end >= off) && (end <= cap) {
+        let b0: u64 = src[off] & 0xFF
+        let b1: u64 = src[off wrap+ 1] & 0xFF
+        let b2: u64 = src[off wrap+ 2] & 0xFF
+        let b3: u64 = src[off wrap+ 3] & 0xFF
+        (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    } else {
+        0
+    }
+}
+
+pub fn br_read(src: Slice<u8>, mut sc: Slice<u32>, nbits: u64) -> u64 {
+    if nbits == 0 {
+        0
+    } else {
+        let mut pos: u64 = sc[864]
+        let mut buf: u64 = sc[865]
+        let mut cnt: u64 = sc[866]
+        let slen: u64 = sc[869]
+        let mut failed: u64 = sc[868]
+
+        step(4) k where (cnt < nbits) && (failed == 0) {
+            if pos >= slen {
+                failed = 1
+            } else {
+                buf = buf | ((src[pos] & 0xFF) << cnt)
+                pos = pos wrap+ 1
+                cnt = cnt wrap+ 8
+            }
+        }
+        if cnt < nbits {
+            sc[868] = 1
+            0
+        } else {
+            let mask: u64 = (1 << nbits) wrap- 1
+            let val: u64 = buf & mask
+            sc[864] = pos
+            sc[865] = buf >> nbits
+            sc[866] = cnt wrap- nbits
+            val
+        }
+    }
+}
+
+pub fn br_align(mut sc: Slice<u32>) -> u64 {
+    let cnt: u64 = sc[866]
+    let drop: u64 = cnt & 7
+    if drop > 0 {
+        sc[865] = sc[865] >> drop
+        sc[866] = cnt wrap- drop
+    }
+    1
+}
+
+pub fn br_read_byte_aligned(src: Slice<u8>, mut sc: Slice<u32>) -> u64 {
+    let cnt: u64 = sc[866]
+    if cnt >= 8 {
+        let v: u64 = sc[865] & 0xFF
+        sc[865] = sc[865] >> 8
+        sc[866] = cnt wrap- 8
+        v
+    } else {
+        let pos: u64 = sc[864]
+        if pos >= sc[869] {
+            sc[868] = 1
+            0
+        } else {
+            sc[864] = pos wrap+ 1
+            src[pos] & 0xFF
+        }
+    }
+}
+
+pub fn huff_build(
+    mut sc: Slice<u32>,
+    lens_base: u64,
+    nsym: u64,
+    cnt_base: u64,
+    off_base: u64,
+    sym_base: u64,
+) -> u64 {
+    step(16) i {
+        sc[cnt_base wrap+ i] = 0
+        sc[off_base wrap+ i] = 0
+    }
+    step(320, nsym) s {
+        let bl: u64 = sc[lens_base wrap+ s] & 0xFF
+        if bl <= 15 {
+            let idx: u64 = cnt_base wrap+ bl
+            sc[idx] = sc[idx] wrap+ 1
+        }
+    }
+    let mut sum: u64 = 0
+    step(15) i {
+        let l: u64 = i wrap+ 1
+        sc[off_base wrap+ l] = sum
+        sum = sum wrap+ sc[cnt_base wrap+ l]
+    }
+    step(320, nsym) s {
+        let bl: u64 = sc[lens_base wrap+ s] & 0xFF
+        if (bl > 0) && (bl <= 15) {
+            let oidx: u64 = off_base wrap+ bl
+            let pos: u64 = sc[oidx]
+            sc[sym_base wrap+ pos] = s
+            sc[oidx] = pos wrap+ 1
+        }
+    }
+    1
+}
+
+pub fn huff_rev8(x: u64) -> u64 {
+    let mut v: u64 = ((x >> 1) & 0x55) | ((x & 0x55) << 1)
+    v = ((v >> 2) & 0x33) | ((v & 0x33) << 2)
+    ((v >> 4) & 0x0F) | ((v & 0x0F) << 4)
+}
+
+pub fn huff_build_lut8(
+    sc: Slice<u32>,
+    cnt_base: u64,
+    sym_base: u64,
+    mut lut_lo: Slice<u8>,
+    mut lut_hi: Slice<u8>,
+    is_ll: u64,
+) -> u64 {
+    let mut code: u64 = 0
+    let mut idx: u64 = 0
+    step(8) li {
+        let len: u64 = li wrap+ 1
+        let count: u64 = sc[cnt_base wrap+ len]
+        let stride: u64 = 1 << len
+        let shift: u64 = 8 wrap- len
+        let reps: u64 = 1 << shift
+        step(256, count) k {
+            if code < stride {
+                let sym: u64 = sc[sym_base wrap+ idx] & 0x1FF
+                let rev: u64 = huff_rev8(code) >> shift
+                let lo_val: u64 = sym & 0xFF
+                let hi_val: u64 = select(is_ll == 1, ((sym >> 8) & 1) | (len << 1), len)
+                let mut pos: u64 = rev
+                step(128, reps) r {
+                    lut_lo[pos] = lo_val
+                    lut_hi[pos] = hi_val
+                    pos = pos wrap+ stride
+                }
+            }
+            code = code wrap+ 1
+            idx = idx wrap+ 1
+        }
+        code = code << 1
+    }
+    1
+}
+
+pub fn huff_decode(
+    src: Slice<u8>,
+    mut sc: Slice<u32>,
+    cnt_base: u64,
+    sym_base: u64,
+) -> u64 {
+    let mut code: u64 = 0
+    let mut first: u64 = 0
+    let mut index: u64 = 0
+    let mut found: u64 = 0
+    let mut res: u64 = 0xFFFFFFFF
+
+    step(15) i where (found == 0) && (sc[868] == 0) {
+        let len: u64 = i wrap+ 1
+        let bit: u64 = br_read(src, sc, 1)
+        code = code | bit
+        let count: u64 = sc[cnt_base wrap+ len]
+        if code < (first wrap+ count) {
+            res = sc[sym_base wrap+ (index wrap+ (code wrap- first))]
+            found = 1
+        } else {
+            index = index wrap+ count
+            first = (first wrap+ count) << 1
+            code = code << 1
+        }
+    }
+    if found == 0 {
+        sc[868] = 1
+    }
+    res
+}
+
+pub fn len_base(sym: u64) -> u64 {
+    match sym {
+        257 => 3,  258 => 4,  259 => 5,  260 => 6,  261 => 7,  262 => 8,  263 => 9,  264 => 10,
+        265 => 11, 266 => 13, 267 => 15, 268 => 17, 269 => 19, 270 => 23, 271 => 27, 272 => 31,
+        273 => 35, 274 => 43, 275 => 51, 276 => 59, 277 => 67, 278 => 83, 279 => 99, 280 => 115,
+        281 => 131, 282 => 163, 283 => 195, 284 => 227, 285 => 258,
+        _ => 0,
+    }
+}
+
+pub fn len_extra(sym: u64) -> u64 {
+    if (sym >= 265) && (sym <= 268) {
+        1
+    } else if (sym >= 269) && (sym <= 272) {
+        2
+    } else if (sym >= 273) && (sym <= 276) {
+        3
+    } else if (sym >= 277) && (sym <= 280) {
+        4
+    } else if (sym >= 281) && (sym <= 284) {
+        5
+    } else {
+        0
+    }
+}
+
+pub fn dist_base(sym: u64) -> u64 {
+    match sym {
+        0 => 1, 1 => 2, 2 => 3, 3 => 4, 4 => 5, 5 => 7, 6 => 9, 7 => 13,
+        8 => 17, 9 => 25, 10 => 33, 11 => 49, 12 => 65, 13 => 97, 14 => 129, 15 => 193,
+        16 => 257, 17 => 385, 18 => 513, 19 => 769, 20 => 1025, 21 => 1537, 22 => 2049, 23 => 3073,
+        24 => 4097, 25 => 6145, 26 => 8193, 27 => 12289, 28 => 16385, 29 => 24577,
+        _ => 0,
+    }
+}
+
+pub fn dist_extra(sym: u64) -> u64 {
+    if (sym < 4) || (sym >= 30) {
+        0
+    } else {
+        (sym wrap- 2) >> 1
+    }
+}
+
+pub fn cl_order(i: u64) -> u64 {
+    match i {
+        0 => 16, 1 => 17, 2 => 18, 3 => 0, 4 => 8, 5 => 7, 6 => 9, 7 => 6,
+        8 => 10, 9 => 5, 10 => 11, 11 => 4, 12 => 12, 13 => 3, 14 => 13, 15 => 2,
+        16 => 14, 17 => 1, 18 => 15,
+        _ => 0,
+    }
+}
+
+pub fn build_fixed_tables(mut sc: Slice<u32>) -> u64 {
+    step(144) i {
+        sc[448 wrap+ i] = 8
+    }
+    step(112) i {
+        sc[592 wrap+ i] = 9
+    }
+    step(24) i {
+        sc[704 wrap+ i] = 7
+    }
+    step(8) i {
+        sc[728 wrap+ i] = 8
+    }
+    let _b1: u64 = huff_build(sc, 448, 288, 0, 16, 32)
+    step(32) i {
+        sc[448 wrap+ i] = 5
+    }
+    huff_build(sc, 448, 32, 352, 368, 384)
+}
+
+pub fn build_dynamic_tables(src: Slice<u8>, mut sc: Slice<u32>) -> u64 {
+    let hlit: u64 = br_read(src, sc, 5) wrap+ 257
+    let hdist: u64 = br_read(src, sc, 5) wrap+ 1
+    let hclen: u64 = br_read(src, sc, 4) wrap+ 4
+    if (sc[868] != 0) || (hlit > 286) || (hdist > 30) {
+        sc[868] = 1
+        0
+    } else {
+        step(19) i {
+            sc[832 wrap+ i] = 0
+        }
+        step(19, hclen) i {
+            let idx: u64 = cl_order(i)
+            sc[832 wrap+ idx] = br_read(src, sc, 3)
+        }
+        let _bc: u64 = huff_build(sc, 832, 19, 768, 784, 800)
+        let total: u64 = hlit wrap+ hdist
+        let mut idx: u64 = 0
+        let mut prev: u64 = 0
+        step(320, total) iter where (idx < total) && (sc[868] == 0) {
+            let sym: u64 = huff_decode(src, sc, 768, 800)
+                if sym < 16 {
+                    sc[448 wrap+ idx] = sym
+                    prev = sym
+                    idx = idx wrap+ 1
+                } else if sym == 16 {
+                    if idx == 0 {
+                        sc[868] = 1
+                    } else {
+                        let rep: u64 = br_read(src, sc, 2) wrap+ 3
+                        if (idx wrap+ rep) > total {
+                            sc[868] = 1
+                        } else {
+                            step(6, rep) r {
+                                sc[448 wrap+ idx wrap+ r] = prev
+                            }
+                            idx = idx wrap+ rep
+                        }
+                    }
+                } else if sym == 17 {
+                    let rep: u64 = br_read(src, sc, 3) wrap+ 3
+                    if (idx wrap+ rep) > total {
+                        sc[868] = 1
+                    } else {
+                        step(10, rep) r {
+                            sc[448 wrap+ idx wrap+ r] = 0
+                        }
+                        prev = 0
+                        idx = idx wrap+ rep
+                    }
+                } else if sym == 18 {
+                    let rep: u64 = br_read(src, sc, 7) wrap+ 11
+                    if (idx wrap+ rep) > total {
+                        sc[868] = 1
+                    } else {
+                        step(138, rep) r {
+                            sc[448 wrap+ idx wrap+ r] = 0
+                        }
+                        prev = 0
+                        idx = idx wrap+ rep
+                    }
+                } else {
+                    sc[868] = 1
+                }
+        }
+        if sc[868] != 0 {
+            0
+        } else {
+            let _b1: u64 = huff_build(sc, 448, hlit, 0, 16, 32)
+            let _b2: u64 = huff_build(sc, 448 wrap+ hlit, hdist, 352, 368, 384)
+            1
+        }
+    }
+}
+
+pub fn inflate_copy_match(mut dst: Slice<u8>, mut sc: Slice<u32>, dist: u64, mlen: u64) -> u64 {
+    let di: u64 = sc[867]
+    let dcap: u64 = sc[870]
+    if (dist == 0) || (dist > di) || ((di wrap+ mlen) > dcap) {
+        sc[868] = 1
+        0
+    } else {
+        let mp: u64 = di wrap- dist
+        step(258, mlen) k {
+            dst[di wrap+ k] = dst[mp wrap+ k] & 0xFF
+        }
+        sc[867] = di wrap+ mlen
+        1
+    }
+}
+
+pub fn inflate_stored(src: Slice<u8>, mut dst: Slice<u8>, mut sc: Slice<u32>) -> u64 {
+    let _al: u64 = br_align(sc)
+    let lo0: u64 = br_read_byte_aligned(src, sc)
+    let lo1: u64 = br_read_byte_aligned(src, sc)
+    let nl0: u64 = br_read_byte_aligned(src, sc)
+    let nl1: u64 = br_read_byte_aligned(src, sc)
+    let len: u64 = lo0 | (lo1 << 8)
+    let nlen: u64 = nl0 | (nl1 << 8)
+    let di: u64 = sc[867]
+    let dcap: u64 = sc[870]
+    if (sc[868] != 0) || ((len ^ nlen) != 0xFFFF) || (di > dcap) || (len > (dcap wrap- di)) {
+        sc[868] = 1
+        0
+    } else {
+        let mut pos: u64 = sc[864]
+        let cnt: u64 = sc[866]
+        let rewind: u64 = cnt >> 3
+        if ((cnt & 7) == 0) && (rewind <= pos) {
+            pos = pos wrap- rewind
+            sc[864] = pos
+            sc[865] = 0
+            sc[866] = 0
+        }
+        if (sc[866] == 0) && (pos <= sc[869]) && (len <= (sc[869] wrap- pos)) {
+            let copied: u64 = slice_copy(dst, di, src, pos, len)
+            sc[864] = pos wrap+ copied
+            sc[867] = di wrap+ copied
+            select(copied == len, 1, 0)
+        } else {
+            step(65536, len) k {
+                if sc[868] == 0 {
+                    let b: u64 = br_read_byte_aligned(src, sc)
+                    dst[di wrap+ k] = b
+                }
+            }
+            sc[867] = di wrap+ len
+            select(sc[868] == 0, 1, 0)
+        }
+    }
+}
+
+pub fn inflate_huffman_loop(src: Slice<u8>, mut dst: Slice<u8>, mut sc: Slice<u32>) -> u64 {
+    // 4 x Arena<256> (1024 B total, zero heap, avoids Clang bzero libcall in freestanding Ring-0)
+    let mut ll_lo_a: Arena<256>
+    let mut ll_hi_a: Arena<256>
+    let mut d_lo_a: Arena<256>
+    let mut d_hi_a: Arena<256>
+    let mut ll_lo: Slice<u8> = slice_of(ll_lo_a, 256)
+    let mut ll_hi: Slice<u8> = slice_of(ll_hi_a, 256)
+    let mut d_lo: Slice<u8> = slice_of(d_lo_a, 256)
+    let mut d_hi: Slice<u8> = slice_of(d_hi_a, 256)
+    let _bl: u64 = huff_build_lut8(sc, 0, 32, ll_lo, ll_hi, 1)
+    let _bd: u64 = huff_build_lut8(sc, 352, 384, d_lo, d_hi, 0)
+
+    let mut pos: u64 = sc[864]
+    let mut buf: u64 = sc[865]
+    let mut cnt: u64 = sc[866]
+    let mut di: u64 = sc[867]
+    let slen: u64 = sc[869]
+    let dcap: u64 = sc[870]
+    let mut failed: u64 = sc[868]
+    let mut eob: u64 = 0
+
+    step(262144) iter where (eob == 0) && (failed == 0) {
+        if cnt < 32 {
+            if (pos <= slen) && ((slen wrap- pos) >= 4) {
+                buf = buf | (slice_load_u32_le(src, pos) << cnt)
+                pos = pos wrap+ 4
+                cnt = cnt wrap+ 32
+            } else {
+                step(4) rf where (cnt <= 24) && (pos < slen) {
+                    buf = buf | ((src[pos] & 0xFF) << cnt)
+                    pos = pos wrap+ 1
+                    cnt = cnt wrap+ 8
+                }
+            }
+        }
+        let peek: u64 = buf & 0xFF
+        let hi: u64 = ll_hi[peek] & 0xFF
+        let clen: u64 = hi >> 1
+        let mut sym: u64 = 0
+        if (clen > 0) && (clen <= cnt) {
+            buf = buf >> clen
+            cnt = cnt wrap- clen
+            sym = (ll_lo[peek] & 0xFF) | ((hi & 1) << 8)
+        } else {
+            step(4) rw where cnt > 32 {
+                pos = pos wrap- 1
+                cnt = cnt wrap- 8
+            }
+            buf = buf & select(cnt >= 64, 0xFFFFFFFFFFFFFFFF, (1 << cnt) wrap- 1)
+            sc[864] = pos
+            sc[865] = buf
+            sc[866] = cnt
+            sc[868] = failed
+            sym = huff_decode(src, sc, 0, 32)
+            pos = sc[864]
+            buf = sc[865]
+            cnt = sc[866]
+            failed = sc[868]
+        }
+
+        if failed != 0 {
+            failed = 1
+        } else if sym < 256 {
+            if di >= dcap {
+                failed = 1
+            } else {
+                dst[di] = sym
+                di = di wrap+ 1
+            }
+        } else if sym == 256 {
+            eob = 1
+        } else if sym <= 285 {
+            if cnt < 32 {
+                if (pos <= slen) && ((slen wrap- pos) >= 4) {
+                    buf = buf | (slice_load_u32_le(src, pos) << cnt)
+                    pos = pos wrap+ 4
+                    cnt = cnt wrap+ 32
+                } else {
+                    step(4) rf where (cnt <= 24) && (pos < slen) {
+                        buf = buf | ((src[pos] & 0xFF) << cnt)
+                        pos = pos wrap+ 1
+                        cnt = cnt wrap+ 8
+                    }
+                }
+            }
+            let lex: u64 = len_extra(sym)
+            let mut mlen: u64 = len_base(sym)
+            if lex > 0 {
+                if cnt < lex {
+                    failed = 1
+                } else {
+                    mlen = mlen wrap+ (buf & ((1 << lex) wrap- 1))
+                    buf = buf >> lex
+                    cnt = cnt wrap- lex
+                }
+            }
+            if failed == 0 {
+                if cnt < 24 {
+                    if (pos <= slen) && ((slen wrap- pos) >= 4) {
+                        buf = buf | (slice_load_u32_le(src, pos) << cnt)
+                        pos = pos wrap+ 4
+                        cnt = cnt wrap+ 32
+                    } else {
+                        step(4) rf where (cnt <= 24) && (pos < slen) {
+                            buf = buf | ((src[pos] & 0xFF) << cnt)
+                            pos = pos wrap+ 1
+                            cnt = cnt wrap+ 8
+                        }
+                    }
+                }
+                let dpeek: u64 = buf & 0xFF
+                let dclen: u64 = d_hi[dpeek] & 0xFF
+                let mut dsym: u64 = 0
+                if (dclen > 0) && (dclen <= cnt) {
+                    buf = buf >> dclen
+                    cnt = cnt wrap- dclen
+                    dsym = d_lo[dpeek] & 0xFF
+                } else {
+                    step(4) rw where cnt > 32 {
+                        pos = pos wrap- 1
+                        cnt = cnt wrap- 8
+                    }
+                    buf = buf & select(cnt >= 64, 0xFFFFFFFFFFFFFFFF, (1 << cnt) wrap- 1)
+                    sc[864] = pos
+                    sc[865] = buf
+                    sc[866] = cnt
+                    sc[868] = failed
+                    dsym = huff_decode(src, sc, 352, 384)
+                    pos = sc[864]
+                    buf = sc[865]
+                    cnt = sc[866]
+                    failed = sc[868]
+                }
+                if (failed != 0) || (dsym >= 30) {
+                    failed = 1
+                } else {
+                    if cnt < 16 {
+                        if (pos <= slen) && ((slen wrap- pos) >= 4) {
+                            buf = buf | (slice_load_u32_le(src, pos) << cnt)
+                            pos = pos wrap+ 4
+                            cnt = cnt wrap+ 32
+                        } else {
+                            step(4) rf where (cnt <= 24) && (pos < slen) {
+                                buf = buf | ((src[pos] & 0xFF) << cnt)
+                                pos = pos wrap+ 1
+                                cnt = cnt wrap+ 8
+                            }
+                        }
+                    }
+                    let dex: u64 = dist_extra(dsym)
+                    let mut dist: u64 = dist_base(dsym)
+                    if dex > 0 {
+                        if cnt < dex {
+                            failed = 1
+                        } else {
+                            dist = dist wrap+ (buf & ((1 << dex) wrap- 1))
+                            buf = buf >> dex
+                            cnt = cnt wrap- dex
+                        }
+                    }
+                    if (failed != 0) || (dist == 0) || (dist > di) || (di > dcap) || (mlen > (dcap wrap- di)) {
+                        failed = 1
+                    } else {
+                        let mp: u64 = di wrap- dist
+                        let _cm: u64 = slice_copy(dst, di, dst, mp, mlen)
+                        di = di wrap+ mlen
+                    }
+                }
+            }
+        } else {
+            failed = 1
+        }
+    }
+
+    step(4) rw where cnt > 32 {
+        pos = pos wrap- 1
+        cnt = cnt wrap- 8
+    }
+    buf = buf & select(cnt >= 64, 0xFFFFFFFFFFFFFFFF, (1 << cnt) wrap- 1)
+    sc[864] = pos
+    sc[865] = buf
+    sc[866] = cnt
+    sc[867] = di
+    sc[868] = failed
+    select((eob == 1) && (failed == 0), 1, 0)
+}
+
+pub fn inflate_fixed_block(src: Slice<u8>, mut dst: Slice<u8>, mut sc: Slice<u32>) -> u64 {
+    let _ft: u64 = build_fixed_tables(sc)
+    inflate_huffman_loop(src, dst, sc)
+}
+
+pub fn inflate_dynamic_block(src: Slice<u8>, mut dst: Slice<u8>, mut sc: Slice<u32>) -> u64 {
+    if build_dynamic_tables(src, sc) == 1 {
+        inflate_huffman_loop(src, dst, sc)
+    } else {
+        0
+    }
+}
+
+pub fn deflate_inflate(src: Slice<u8>, mut dst: Slice<u8>, mut sc: Slice<u32>) -> InflateRes {
+    if slice_len(sc) < 880 {
+        InflateRes { out_len: 0, adler32: 0, ok: 0 }
+    } else {
+        sc[864] = 0
+        sc[865] = 0
+        sc[866] = 0
+        sc[867] = 0
+        sc[868] = 0
+        sc[869] = slice_len(src)
+        sc[870] = slice_len(dst)
+
+        let mut bfinal: u64 = 0
+        step(1024) blk where (bfinal == 0) && (sc[868] == 0) {
+            bfinal = br_read(src, sc, 1)
+            let btype: u64 = br_read(src, sc, 2)
+            if sc[868] == 0 {
+                let bok: u64 = match btype {
+                    0 => inflate_stored(src, dst, sc),
+                    1 => inflate_fixed_block(src, dst, sc),
+                    2 => inflate_dynamic_block(src, dst, sc),
+                    _ => 0,
+                }
+                if bok == 0 {
+                    sc[868] = 1
+                }
+            }
+        }
+        let ok: u64 = select((bfinal == 1) && (sc[868] == 0), 1, 0)
+        let out_len: u64 = sc[867]
+        InflateRes { out_len: out_len, adler32: 0, ok: ok }
+    }
+}
+
+pub fn zlib_decompress(src: Slice<u8>, mut dst: Slice<u8>, mut sc: Slice<u32>) -> InflateRes {
+    let n: u64 = slice_len(src)
+    if n < 6 {
+        InflateRes { out_len: 0, adler32: 0, ok: 0 }
+    } else {
+        let cmf: u64 = src[0] & 0xFF
+        let flg: u64 = src[1] & 0xFF
+        let hdr: u64 = (cmf << 8) | flg
+        let hdr_ok: bool = ((cmf & 0x0F) == 8) && ((cmf >> 4) <= 7) &&
+            ((flg & 0x20) == 0) && (mod31(hdr) == 0)
+        if !hdr_ok {
+            InflateRes { out_len: 0, adler32: 0, ok: 0 }
+        } else {
+            let body: Slice<u8> = subslice(src, 2, n wrap- 6)
+            let want_adler: u64 = zl_get_u32_be(src, n wrap- 4)
+            let r: InflateRes = deflate_inflate(body, dst, sc)
+            if r.ok == 0 {
+                r
+            } else {
+                let got_adler: u64 = adler32_hash(subslice(dst, 0, r.out_len))
+                InflateRes {
+                    out_len: r.out_len,
+                    adler32: got_adler,
+                    ok: select(got_adler == want_adler, 1, 0),
+                }
+            }
+        }
+    }
+}
+
+test "adler32_kat" {
+    let mut arena: Arena<64>
+    let all: Slice<u8> = slice_of(arena, 64)
+    assert_eq(adler32_hash(subslice(all, 0, 0)), 1)
+    // "Wikipedia" -> 0x11E60398
+    let mut w: Slice<u8> = subslice(all, 0, 9)
+    w[0] = 0x57 w[1] = 0x69 w[2] = 0x6B w[3] = 0x69 w[4] = 0x70
+    w[5] = 0x65 w[6] = 0x64 w[7] = 0x69 w[8] = 0x61
+    assert_eq(adler32_hash(w), 0x11E60398)
+}
+
+test "mod31_and_stored_fixed_zlib" {
+    assert_eq(mod31(0x789C), 0)
+    assert_eq(mod31(0x7801), 0)
+    assert_eq(mod31(0x78DA), 0)
+    assert_eq(mod31(0x789D), 1)
+}

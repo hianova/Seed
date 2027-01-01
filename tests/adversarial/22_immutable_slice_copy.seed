@@ -1,0 +1,5 @@
+namespace adv_immut_slice_copy
+
+pub fn bad_copy(dst: Slice<u8>, src: Slice<u8>) -> u64 {
+    slice_copy(dst, 0, src, 0, 4)
+}

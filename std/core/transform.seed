@@ -1,0 +1,136 @@
+namespace std_core_transform
+
+// Standalone Ring-0 reversible transforms, algebraic rings, and coding helpers:
+//   1. Q16 3-step integer Givens lifting (100% lossless bit-exact)
+//   2. Walsh FWHT fusion & superposition projection
+//   3. Z[i] Gaussian & Z[omega] Eisenstein ring arithmetic
+//   4. 2-of-3 erasure parity recovery & E1/E2/E3 arithmetic coder band
+
+pub cell64 LiftState64 {
+    s0: i64
+    s1: i64
+    s2: i64
+    s3: i64
+    p_q16: i64
+    u_q16: i64
+    epoch: u64
+    flags: u64
+}
+
+// --- 1. Q16 3-Step Integer Givens Lifting ---
+
+pub fn lift3_fwd_x(x: i64, y: i64, p_q16: i64) -> i64 {
+    x wrap+ mul_shr(p_q16, y, 16)
+}
+
+pub fn lift3_fwd_y(x1: i64, y: i64, u_q16: i64) -> i64 {
+    y wrap+ mul_shr(u_q16, x1, 16)
+}
+
+pub fn lift3_inv_x(x1: i64, y: i64, p_q16: i64) -> i64 {
+    x1 wrap- mul_shr(p_q16, y, 16)
+}
+
+pub fn lift3_inv_y(x1: i64, y1: i64, u_q16: i64) -> i64 {
+    y1 wrap- mul_shr(u_q16, x1, 16)
+}
+
+pub fn lift3_roundtrip_x(x: i64, y: i64, p_q16: i64, u_q16: i64) -> i64 {
+    let x1 = lift3_fwd_x(x, y, p_q16)
+    let y1 = lift3_fwd_y(x1, y, u_q16)
+    let x2 = lift3_fwd_x(x1, y1, p_q16)
+    let x1r = lift3_inv_x(x2, y1, p_q16)
+    let yr = lift3_inv_y(x1r, y1, u_q16)
+    lift3_inv_x(x1r, yr, p_q16)
+}
+
+// --- 2. Walsh FWHT Fusion & Convolution ---
+
+pub fn fwht_double_cancel(x: i64) -> i64 {
+    x.fwht(4).fwht(4)
+}
+
+pub fn walsh_uniform_project(amp: i64) needs [Observe] -> i64 {
+    Superpos<Walsh, 4, Int>.uniform(amp).project(0)
+}
+
+pub fn walsh_convolve(a: i64, b: i64) -> i64 {
+    convolve(a, b)
+}
+
+// --- 3. Z[i] Gaussian & Z[omega] Eisenstein Rings ---
+
+pub fn gauss_mul_re(a: i64, b: i64, c: i64, d: i64) -> i64 {
+    (a wrap* c) wrap- (b wrap* d)
+}
+
+pub fn gauss_mul_im(a: i64, b: i64, c: i64, d: i64) -> i64 {
+    (a wrap* d) wrap+ (b wrap* c)
+}
+
+pub fn gauss_norm2(a: i64, b: i64) -> i64 {
+    (a wrap* a) wrap+ (b wrap* b)
+}
+
+// Z[omega] with omega^2 + omega + 1 = 0: (a + b*omega) * omega = -b + (a - b)*omega
+pub fn eisen_mul_omega_a(_a: i64, b: i64) -> i64 {
+    0 wrap- b
+}
+
+pub fn eisen_mul_omega_b(a: i64, b: i64) -> i64 {
+    a wrap- b
+}
+
+pub fn eisen_norm2(a: i64, b: i64) -> i64 {
+    ((a wrap* a) wrap- (a wrap* b)) wrap+ (b wrap* b)
+}
+
+// --- 4. 2-of-3 Erasure Parity & E1/E2/E3 Arithmetic Coder Band ---
+
+pub fn parity_recover_2of3(surv_a: u64, surv_b: u64, parity: u64) -> u64 {
+    surv_a ^ surv_b ^ parity
+}
+
+// Returns E1=1 (lower half), E2=2 (upper half), E3=3 (straddling mid), 0=done
+pub fn coder_renorm_band(lo: u64, hi: u64) needs [Magic(12)] -> u64 {
+    let half: u64 = 0x80000000
+    let q1: u64 = 0x40000000
+    let q3: u64 = 0xC0000000
+    let e1 = if hi < half { 1 } else { 0 }
+    let e2 = if lo >= half { 2 } else { 0 }
+    let e3 = if lo >= q1 { if hi < q3 { 3 } else { 0 } } else { 0 }
+    select(e1 != 0, 1, select(e2 != 0, 2, e3))
+}
+
+pub fn kt_count_delta_q16(c0: u64, c1: u64, bit: u64) -> u64 {
+    let num0 = (c0 << 1) wrap+ 1
+    let num1 = (c1 << 1) wrap+ 1
+    select(bit != 0, num1, num0)
+}
+
+// --- Built-in Unit Tests ---
+
+test "transform_lifting_and_fwht" {
+    assert_eq(lift3_roundtrip_x(12345, -6789, 27146, 46341), 12345)
+    assert_eq(fwht_double_cancel(7), 28)
+    assert_eq(walsh_convolve(6, 7), 42)
+}
+
+test "transform_rings_and_parity" {
+    assert_eq(gauss_mul_re(2, 3, 4, 5), -7)
+    assert_eq(gauss_mul_im(2, 3, 4, 5), 22)
+    assert_eq(gauss_norm2(3, 4), 25)
+    assert_eq(eisen_mul_omega_a(5, 3), -3)
+    assert_eq(eisen_mul_omega_b(5, 3), 2)
+    assert_eq(eisen_norm2(3, 1), 7)
+    assert_eq(parity_recover_2of3(0x1234, 0x5678, 0x1234 ^ 0x5678 ^ 0x9ABC), 0x9ABC)
+}
+
+test "transform_coder_bands" {
+    assert_eq(coder_renorm_band(0x10000000, 0x70000000), 1)
+    assert_eq(coder_renorm_band(0x90000000, 0xF0000000), 2)
+    assert_eq(coder_renorm_band(0x50000000, 0xB0000000), 3)
+    assert_eq(coder_renorm_band(0x10000000, 0xF0000000), 0)
+    assert_eq(kt_count_delta_q16(3, 5, 0), 7)
+    assert_eq(kt_count_delta_q16(3, 5, 1), 11)
+}

@@ -1,0 +1,48 @@
+namespace std_lifting_fwht
+
+// Pure .seed 3-shear integer Givens lifting + compile-time Superpos fusion tests.
+// Exercises: mul_shr, sym_shr, rescale folding, fwht(fwht(x)) -> x << 2,
+// project(Superpos<Walsh, 4, Int>.uniform(amp), 0) -> amp, and Walsh convolve.
+
+pub fn lift3_round_q16(coeff_q16: i64, x: i64) -> i64 {
+    mul_shr(coeff_q16, x, 16)
+}
+
+pub fn lift3_fwd_x(x: i64, y: i64, p_q16: i64) -> i64 {
+    x wrap+ lift3_round_q16(p_q16, y)
+}
+
+pub fn lift3_inv_x(x1: i64, y: i64, p_q16: i64) -> i64 {
+    x1 wrap- lift3_round_q16(p_q16, y)
+}
+
+pub fn lift3_pair_fwd_x(x: i64, y: i64, p_q16: i64, u_q16: i64) -> i64 {
+    let x1 = x wrap+ mul_shr(p_q16, y, 16)
+    let y1 = y wrap+ mul_shr(u_q16, x1, 16)
+    x1 wrap+ mul_shr(p_q16, y1, 16)
+}
+
+pub fn fwht_double_cancel(x: i64) -> i64 {
+    x.fwht(4).fwht(4)
+}
+
+pub fn superpos_uniform_proj(amp: i64) needs [Observe] -> i64 {
+    Superpos<Walsh, 4, Int>.uniform(amp).project(0)
+}
+
+pub fn walsh_convolve(a: i64, b: i64) -> i64 {
+    convolve(a, b)
+}
+
+pub fn rescale_q24_to_q36(x: Scaled<i64, -24>) -> Scaled<i64, -36> {
+    rescale(x, -36)
+}
+
+pub fn rescale_q48_to_q36(x: Scaled<i64, -48>) -> Scaled<i64, -36> {
+    rescale(x, -36)
+}
+
+pub fn scaled_mix_q24_q36(a: Scaled<i64, -24>, b: Scaled<i64, -36>) -> Scaled<i64, -36> {
+    let a36 = rescale(a, -36)
+    a36 wrap+ b
+}

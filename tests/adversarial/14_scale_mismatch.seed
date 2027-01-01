@@ -1,0 +1,5 @@
+namespace adv_scale_mismatch
+
+pub fn bad_scale_add(a: Scaled<i64, -24>, b: Scaled<i64, -36>) -> Scaled<i64, -24> {
+    a wrap+ b
+}

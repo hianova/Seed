@@ -1,0 +1,34 @@
+namespace std_pod
+
+pub cell64 ManifoldCell64 {
+    num: Scaled<i64, -20>
+    den: Scaled<i64, -12>
+    b_lo: Scaled<i64, -8>
+    b_hi: Scaled<i64, -8>
+    chart: u8
+    flags: GroupBits<8, KanLock>
+    pad: Vector<u8, 30>
+}
+
+pub cell64 LedgerCell64 {
+    player_cash: Scaled<i64, -8>
+    corp_capital: Scaled<i64, -8>
+    amm_pool_a: Scaled<i64, -8>
+    amm_pool_b: Scaled<i64, -8>
+    day: u32
+    tx_count: u32
+    no_arb_margin: Scaled<i64, -8>
+    flags: u64
+    pad: Vector<u8, 8>
+}
+
+pub cell64 RiemannCell64 {
+    t_lo: Scaled<i64, -24>
+    t_hi: Scaled<i64, -24>
+    z_lo: Scaled<i64, -32>
+    z_hi: Scaled<i64, -32>
+    zero_count: u32
+    gram_idx: u32
+    flags: u64
+    pad: Vector<u8, 16>
+}

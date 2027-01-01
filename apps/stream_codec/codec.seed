@@ -1,0 +1,351 @@
+namespace stream_codec
+
+provide "../../selfhost/sdag_codec.seed"
+
+// Lossless dual-mode byte-stream codec ("SDZ1" = 0x315A4453 LE).
+// Header (16 bytes): [0..4) magic, [4..8) mode (0=raw, 1=RLE), [8..12) orig_len, [12..16) crc32.
+
+pub struct CodecRes {
+    out_len: u64,
+    mode: u64,
+    crc32: u64,
+    ok: u64,
+}
+
+pub fn sdz1_magic() -> u64 {
+    0x315A4453
+}
+
+pub fn sdz1_rle_encode_body(src: Slice<u8>, mut dst: Slice<u8>) -> CodecRes {
+    let n: u64 = slice_len(src)
+    let dcap: u64 = slice_len(dst)
+    let mut si: u64 = 0
+    let mut di: u64 = 0
+    let mut failed: u64 = 0
+
+    step(4096, n) iter {
+        if (failed == 0) && (si < n) {
+            let cur: u64 = src[si] & 0xFF
+            let rem: u64 = n wrap- si
+            let mut run_len: u64 = 1
+            let mut run_stop: u64 = 0
+            step(130, rem) r {
+                if (run_stop == 0) && (r > 0) {
+                    if (src[si wrap+ r] & 0xFF) == cur {
+                        run_len = run_len wrap+ 1
+                    } else {
+                        run_stop = 1
+                    }
+                }
+            }
+            if run_len >= 3 {
+                if (di wrap+ 2) <= dcap {
+                    dst[di] = 0x80 | (run_len wrap- 3)
+                    dst[di wrap+ 1] = cur
+                    di = di wrap+ 2
+                    si = si wrap+ run_len
+                } else {
+                    failed = 1
+                }
+            } else {
+                let lit_max: u64 = select(rem < 128, rem, 128)
+                let mut lit_len: u64 = 0
+                let mut lit_stop: u64 = 0
+                step(128, lit_max) k {
+                    if lit_stop == 0 {
+                        let pos: u64 = si wrap+ k
+                        let rem_k: u64 = n wrap- pos
+                        let mut triple: u64 = 0
+                        if (k > 0) && (rem_k >= 3) {
+                            let a: u64 = src[pos] & 0xFF
+                            let b: u64 = src[pos wrap+ 1] & 0xFF
+                            let c: u64 = src[pos wrap+ 2] & 0xFF
+                            if (a == b) && (a == c) {
+                                triple = 1
+                            }
+                        }
+                        if triple == 1 {
+                            lit_stop = 1
+                        } else {
+                            lit_len = lit_len wrap+ 1
+                        }
+                    }
+                }
+                if lit_len == 0 {
+                    lit_len = 1
+                }
+                if (di wrap+ 1 wrap+ lit_len) <= dcap {
+                    dst[di] = lit_len wrap- 1
+                    di = di wrap+ 1
+                    step(128, lit_len) m {
+                        dst[di wrap+ m] = src[si wrap+ m] & 0xFF
+                    }
+                    di = di wrap+ lit_len
+                    si = si wrap+ lit_len
+                } else {
+                    failed = 1
+                }
+            }
+        }
+    }
+
+    CodecRes {
+        out_len: di,
+        mode: 1,
+        crc32: 0,
+        ok: select(failed == 0, 1, 0),
+    }
+}
+
+pub fn sdz1_rle_decode_body(src: Slice<u8>, orig_len: u64, mut dst: Slice<u8>) -> u64 {
+    let slen: u64 = slice_len(src)
+    let mut si: u64 = 0
+    let mut di: u64 = 0
+    let mut failed: u64 = 0
+
+    step(4096, orig_len) iter {
+        if (failed == 0) && (di < orig_len) {
+            if si >= slen {
+                failed = 1
+            } else {
+                let tok: u64 = src[si] & 0xFF
+                si = si wrap+ 1
+                if (tok & 0x80) != 0 {
+                    let cnt: u64 = (tok & 0x7F) wrap+ 3
+                    if (si < slen) && ((di wrap+ cnt) <= orig_len) {
+                        let val: u64 = src[si] & 0xFF
+                        si = si wrap+ 1
+                        step(130, cnt) k {
+                            dst[di wrap+ k] = val
+                        }
+                        di = di wrap+ cnt
+                    } else {
+                        failed = 1
+                    }
+                } else {
+                    let cnt: u64 = (tok & 0x7F) wrap+ 1
+                    if ((si wrap+ cnt) <= slen) && ((di wrap+ cnt) <= orig_len) {
+                        step(128, cnt) k {
+                            dst[di wrap+ k] = src[si wrap+ k] & 0xFF
+                        }
+                        si = si wrap+ cnt
+                        di = di wrap+ cnt
+                    } else {
+                        failed = 1
+                    }
+                }
+            }
+        }
+    }
+
+    if (failed == 0) && (di == orig_len) && (si == slen) {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn sdz1_raw_copy(src: Slice<u8>, mut dst: Slice<u8>, dst_off: u64, n: u64) -> u64 {
+    let sc: u64 = slice_len(src)
+    let dc: u64 = slice_len(dst)
+    let end: u64 = dst_off wrap+ n
+    if (n <= sc) && (dst_off <= dc) && (end >= dst_off) && (end <= dc) {
+        step(4096, n) i {
+            dst[dst_off wrap+ i] = src[i] & 0xFF
+        }
+        n
+    } else {
+        0
+    }
+}
+
+pub fn sdz1_compress(src: Slice<u8>, mut dst: Slice<u8>) -> CodecRes {
+    let orig_len: u64 = slice_len(src)
+    let dst_cap: u64 = slice_len(dst)
+    if (dst_cap < 16) || ((16 wrap+ orig_len) > dst_cap) {
+        CodecRes { out_len: 0, mode: 0, crc32: 0, ok: 0 }
+    } else {
+        let body_dst: Slice<u8> = subslice(dst, 16, dst_cap wrap- 16)
+        let rle: CodecRes = sdz1_rle_encode_body(src, body_dst)
+        let rle_better: u64 = select((rle.ok == 1) && (rle.out_len < orig_len), 1, 0)
+        let mode: u64 = match rle_better {
+            1 => 1,
+            _ => 0,
+        }
+        let body_len: u64 = match mode {
+            1 => rle.out_len,
+            _ => sdz1_raw_copy(src, dst, 16, orig_len),
+        }
+        let crc: u64 = sdag_crc32_ieee(src)
+        let w0: u64 = sdag_put_u32_le(dst, 0, sdz1_magic())
+        let w1: u64 = sdag_put_u32_le(dst, 4, mode)
+        let w2: u64 = sdag_put_u32_le(dst, 8, orig_len)
+        let w3: u64 = sdag_put_u32_le(dst, 12, crc)
+        CodecRes {
+            out_len: 16 wrap+ body_len,
+            mode: mode,
+            crc32: crc,
+            ok: w0 & w1 & w2 & w3,
+        }
+    }
+}
+
+pub fn sdz1_decompress(src: Slice<u8>, mut dst: Slice<u8>) -> CodecRes {
+    let slen: u64 = slice_len(src)
+    let dcap: u64 = slice_len(dst)
+    if slen < 16 {
+        CodecRes { out_len: 0, mode: 0, crc32: 0, ok: 0 }
+    } else {
+        let magic: u64 = sdag_get_u32_le(src, 0)
+        let mode: u64 = sdag_get_u32_le(src, 4)
+        let orig_len: u64 = sdag_get_u32_le(src, 8)
+        let want_crc: u64 = sdag_get_u32_le(src, 12)
+        if (magic != sdz1_magic()) || (orig_len > dcap) {
+            CodecRes { out_len: 0, mode: mode, crc32: 0, ok: 0 }
+        } else {
+            let body: Slice<u8> = subslice(src, 16, slen wrap- 16)
+            let dec_ok: u64 = match mode {
+                0 => select((slice_len(body) == orig_len) && (sdz1_raw_copy(body, dst, 0, orig_len) == orig_len), 1, 0),
+                1 => sdz1_rle_decode_body(body, orig_len, dst),
+                _ => 0,
+            }
+            if dec_ok == 1 {
+                let out_view: Slice<u8> = subslice(dst, 0, orig_len)
+                let got_crc: u64 = sdag_crc32_ieee(out_view)
+                CodecRes {
+                    out_len: orig_len,
+                    mode: mode,
+                    crc32: got_crc,
+                    ok: select(got_crc == want_crc, 1, 0),
+                }
+            } else {
+                CodecRes { out_len: 0, mode: mode, crc32: 0, ok: 0 }
+            }
+        }
+    }
+}
+
+test "sdz1_compress_structured_rle" {
+    let mut arena: Arena<4096>
+    let all: Slice<u8> = slice_of(arena, 4096)
+    let mut inp: Slice<u8> = subslice(all, 0, 384)
+    let mut cmp: Slice<u8> = subslice(all, 1024, 1536)
+    let mut out: Slice<u8> = subslice(all, 2560, 384)
+
+    step(384) i {
+        if i < 128 {
+            inp[i] = 0x41
+        } else if i < 256 {
+            inp[i] = 0x5A
+        } else if i < 320 {
+            inp[i] = i & 0xFF
+        } else {
+            inp[i] = 0x00
+        }
+    }
+
+    let c: CodecRes = sdz1_compress(inp, cmp)
+    assert_eq(c.ok, 1)
+    assert_eq(c.mode, 1)
+    assert_eq(select(c.out_len < 384, 1, 0), 1)
+
+    let cview: Slice<u8> = subslice(cmp, 0, c.out_len)
+    let d: CodecRes = sdz1_decompress(cview, out)
+    assert_eq(d.ok, 1)
+    assert_eq(d.out_len, 384)
+    assert_eq(d.crc32, c.crc32)
+
+    let mut diff: u64 = 0
+    step(384) i {
+        if (inp[i] & 0xFF) != (out[i] & 0xFF) {
+            diff = diff wrap+ 1
+        }
+    }
+    assert_eq(diff, 0)
+}
+
+test "sdz1_incompressible_raw_fallback" {
+    let mut arena: Arena<4096>
+    let all: Slice<u8> = slice_of(arena, 4096)
+    let mut inp: Slice<u8> = subslice(all, 0, 128)
+    let mut cmp: Slice<u8> = subslice(all, 1024, 1536)
+    let mut out: Slice<u8> = subslice(all, 2560, 128)
+
+    let mut st: u64 = 0x9E3779B97F4A7C15
+    step(128) i {
+        st = (st wrap* 6364136223846793005) wrap+ 1442695040888963407
+        inp[i] = (st >> 24) & 0xFF
+    }
+
+    let c: CodecRes = sdz1_compress(inp, cmp)
+    assert_eq(c.ok, 1)
+    assert_eq(c.mode, 0)
+    assert_eq(c.out_len, 144)
+
+    let cview: Slice<u8> = subslice(cmp, 0, c.out_len)
+    let d: CodecRes = sdz1_decompress(cview, out)
+    assert_eq(d.ok, 1)
+    assert_eq(d.out_len, 128)
+    assert_eq(d.crc32, c.crc32)
+
+    let mut diff: u64 = 0
+    step(128) i {
+        if (inp[i] & 0xFF) != (out[i] & 0xFF) {
+            diff = diff wrap+ 1
+        }
+    }
+    assert_eq(diff, 0)
+}
+
+test "sdz1_empty_and_corruption_reject" {
+    let mut arena: Arena<4096>
+    let all: Slice<u8> = slice_of(arena, 4096)
+    let empty: Slice<u8> = subslice(all, 0, 0)
+    let mut cmp: Slice<u8> = subslice(all, 1024, 1536)
+    let mut out: Slice<u8> = subslice(all, 2560, 64)
+
+    let ce: CodecRes = sdz1_compress(empty, cmp)
+    assert_eq(ce.ok, 1)
+    assert_eq(ce.mode, 0)
+    assert_eq(ce.out_len, 16)
+    assert_eq(ce.crc32, 0)
+    let de: CodecRes = sdz1_decompress(subslice(cmp, 0, ce.out_len), out)
+    assert_eq(de.ok, 1)
+    assert_eq(de.out_len, 0)
+
+    let mut inp: Slice<u8> = subslice(all, 0, 48)
+    step(48) i {
+        inp[i] = 0x33
+    }
+    let c1: CodecRes = sdz1_compress(inp, cmp)
+    assert_eq(c1.ok, 1)
+    cmp[c1.out_len wrap- 1] = cmp[c1.out_len wrap- 1] ^ 0x01
+    let bad_crc: CodecRes = sdz1_decompress(subslice(cmp, 0, c1.out_len), out)
+    assert_eq(bad_crc.ok, 0)
+
+    cmp[0] = 0x00
+    let bad_magic: CodecRes = sdz1_decompress(subslice(cmp, 0, c1.out_len), out)
+    assert_eq(bad_magic.ok, 0)
+}
+
+pub fn main() -> u64 {
+    let mut arena: Arena<4096>
+    let all: Slice<u8> = slice_of(arena, 4096)
+    let mut inp: Slice<u8> = subslice(all, 0, 384)
+    let mut cmp: Slice<u8> = subslice(all, 1024, 1536)
+    let mut out: Slice<u8> = subslice(all, 2560, 384)
+
+    step(384) i {
+        if i < 192 {
+            inp[i] = 0x41
+        } else if i < 320 {
+            inp[i] = 0x5A
+        } else {
+            inp[i] = i & 0xFF
+        }
+    }
+
+    let c: CodecRes = sdz1_compress(inp, cmp)
+    let d: CodecRes = sdz1_decompress(subslice(cmp, 0, c.out_len), out)
+    select((c.ok == 1) && (d.ok == 1) && (d.crc32 == c.crc32), c.out_len, 0)
+}

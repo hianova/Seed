@@ -1,0 +1,4 @@
+namespace adv
+pub fn bad(a: i64, b: i64) needs [Magic(1)] -> i64 {
+    (a < b) + (a > b) + (a == b)
+}

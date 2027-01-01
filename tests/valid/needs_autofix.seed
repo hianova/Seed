@@ -1,0 +1,7 @@
+namespace autofix_demo
+
+pub cell64 UnderPadded {
+    x: i64
+    y: i64
+    z: i64
+}

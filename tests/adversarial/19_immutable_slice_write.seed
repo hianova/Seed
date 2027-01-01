@@ -1,0 +1,6 @@
+namespace adv_immut_slice
+
+pub fn write_ro(s: Slice<u8>) -> u64 {
+    s[0] = 42
+    0
+}

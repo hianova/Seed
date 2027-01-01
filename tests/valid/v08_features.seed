@@ -1,0 +1,84 @@
+namespace v08_features
+
+pub fn bounded_early_exit(lim: u64, stop_at: u64) -> u64 {
+    let mut acc: u64 = 0
+    let mut trips: u64 = 0
+    step(1000, lim) i where acc < stop_at {
+        acc = acc wrap+ i wrap+ 1
+        trips = trips wrap+ 1
+    }
+    trips
+}
+
+pub fn match_expr_side_effect(mode: u64, mut dst: Slice<u8>) -> u64 {
+    let res: u64 = match mode {
+        0 => {
+            dst[0] = 77
+            11
+        },
+        _ => {
+            dst[0] = 88
+            22
+        },
+    }
+    let _unused: u64 = res wrap+ 1
+    res
+}
+
+pub fn deep_block_40(x: u64) -> u64 {
+    let mut a: u64 = x
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a = a wrap+ 1
+    a
+}
+
+test "v08_step_where_and_match_fx_and_deep_block" {
+    assert_eq(bounded_early_exit(100, 20), 6)
+    assert_eq(bounded_early_exit(3, 9999), 3)
+    assert_eq(deep_block_40(2), 42)
+
+    let mut arena: Arena<16>
+    let mut s: Slice<u8> = slice_of(arena, 16)
+    assert_eq(match_expr_side_effect(0, s), 11)
+    assert_eq(s[0], 77)
+    assert_eq(match_expr_side_effect(5, s), 22)
+    assert_eq(s[0], 88)
+}

@@ -1,0 +1,98 @@
+namespace std_bloom_spatial
+
+// Pure .seed BLOOM Spatial Geometry x Visibility-DAG x GPU Compute Core:
+//   1. Exact 64B GPU-direct POD cell (`BloomObjCell64`) & 32-bit Grounding ID
+//   2. High-Speed Swept Integer CCD (`HighSpeedCcd`: zero float, zero div)
+//   3. Stratified 32-node Visibility-DAG unfolding (`ctz`, `popcnt`, source peel)
+//   4. Layer-2 GPU compute kernel (`needs [Gpu]` -> `seed emit-wgsl`)
+
+pub cell64 BloomObjCell64 {
+    pos_x: i64
+    pos_y: i64
+    pos_z: i64
+    vel_x: i64
+    vel_y: i64
+    vel_z: i64
+    radius_mm: u64
+    ground_flags: u64
+}
+
+// --- 1. Grounding Packed 32-bit ID: [domain:2 | slot:14 | part:8 | depth_q8:8] ---
+
+pub fn bloom_ground_pack(domain: u64, slot: u64, part: u64, depth_q8: u64) -> u64 {
+    ((domain & 3) << 30) | ((slot & 0x3FFF) << 16) | ((part & 0xFF) << 8) | (depth_q8 & 0xFF)
+}
+
+pub fn bloom_ground_domain(g: u64) -> u64 {
+    (g >> 30) & 3
+}
+
+pub fn bloom_ground_slot(g: u64) -> u64 {
+    (g >> 16) & 0x3FFF
+}
+
+pub fn bloom_ground_part(g: u64) -> u64 {
+    (g >> 8) & 0xFF
+}
+
+pub fn bloom_ground_depth_q8(g: u64) -> u64 {
+    g & 0xFF
+}
+
+// --- 2. High-Speed Swept Integer CCD (Zero Float, Zero Div) ---
+
+pub fn ccd_1d_colliding(a: i64, b: i64, p: i64) -> u64 {
+    select((a <= p) & (p <= b), 1, 0)
+}
+
+pub fn ccd_1d_tunnel(a: i64, b: i64, s: i64, len: i64) -> u64 {
+    let end_p = s wrap+ len
+    select((s < a) & (b < end_p), 1, 0)
+}
+
+pub fn ccd_1d_swept_hit(a: i64, b: i64, s: i64, len: i64) -> u64 {
+    let end_p = s wrap+ len
+    select((s <= b) & (a <= end_p), 1, 0)
+}
+
+// 3D sphere vs axis-aligned plane along signed distance d0 -> d1 with radius r
+pub fn ccd_sphere_plane_hit(d0: i64, d1: i64, r: i64) -> u64 {
+    let neg_r = 0 wrap- r
+    let lo = select(d0 < d1, d0, d1)
+    let hi = select(d0 > d1, d0, d1)
+    select((lo <= r) & (hi >= neg_r), 1, 0)
+}
+
+// --- 3. Stratified Visibility-DAG Unfolding (32-node Bitmask) ---
+
+pub fn vis_node_mask(node_count: u64) -> u64 {
+    select(node_count >= 32, 0xFFFFFFFF, (1 << (node_count & 31)) wrap- 1)
+}
+
+pub fn vis_pick_first(mask: u64) -> u64 {
+    ctz(mask)
+}
+
+pub fn vis_remaining_count(mask: u64) -> u64 {
+    popcnt(mask & 0xFFFFFFFF)
+}
+
+// Given remaining node mask & in-degree-nonzero mask, pick ready sources to peel
+pub fn vis_peel_ready(remaining: u64, blocked: u64) -> u64 {
+    (remaining & (~blocked)) & 0xFFFFFFFF
+}
+
+// If nodes remain but zero sources are ready, graph contains an occlusion cycle
+pub fn vis_has_cycle_step(remaining: u64, blocked: u64) -> u64 {
+    let ready = vis_peel_ready(remaining, blocked)
+    select((remaining & 0xFFFFFFFF) != 0, select(ready == 0, 1, 0), 0)
+}
+
+// --- 4. Layer-2 GPU Compute Kernel (emitted via `seed emit-wgsl`) ---
+
+pub fn bloom_walsh_cull_kernel(lid: u32, gid: u32, val: u32, param: u32) needs [Gpu] -> u32 {
+    let mixed = val ^ param
+    barrier(lid)
+    let keep = select((mixed & 1) == 0, mixed, mixed wrap+ gid)
+    keep
+}

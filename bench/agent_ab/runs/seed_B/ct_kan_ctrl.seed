@@ -1,0 +1,15 @@
+pub fn ct_select(secret_cond: Secret<i64>, val: i64) -> i64 {
+    mux(secret_cond, val)
+}
+
+pub fn kan_project(req: u64, cur: u64, lock: u64) -> u64 {
+    (req & (~lock)) | (cur & lock)
+}
+
+pub fn schmitt_zone(x: i64, lo: i64, hi: i64) needs [Magic(4)] -> i64 {
+    if x < lo {
+        0
+    } else {
+        if x > hi { 2 } else { 1 }
+    }
+}

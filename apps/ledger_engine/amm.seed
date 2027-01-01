@@ -1,0 +1,89 @@
+namespace ledger_amm
+
+provide "types.seed"
+provide "../../std/core/math.seed"
+
+// Fixed-point Q16 fee routing and swap quoting (zero float, zero division).
+// Order kinds:
+//   0 => market order (~30 bps fee = 197 / 65536, ~5 bps impact = 33 / 65536)
+//   1 => limit order  (~10 bps fee = 66 / 65536, zero impact)
+//   2 => rebate order (0 bps fee, ~2.4 bps maker bonus = 16 / 65536)
+//   _ => rejected     (TradeQuote { out_amount: 0, fee: 0, ok: 0 })
+
+pub fn amm_fee_for_kind(amount_in: i64, kind: u64) needs [Magic(4)] -> i64 {
+    if amount_in <= 0 {
+        0
+    } else {
+        match kind {
+            0 => mul_shr(amount_in, 197, 16),
+            1 => mul_shr(amount_in, 66, 16),
+            2 => 0,
+            _ => 0,
+        }
+    }
+}
+
+pub fn amm_quote_swap(amount_in: i64, kind: u64, rate_q16: i64) needs [Magic(8)] -> TradeQuote {
+    if amount_in <= 0 || rate_q16 <= 0 {
+        TradeQuote { out_amount: 0, fee: 0, ok: 0 }
+    } else {
+        let fee = amm_fee_for_kind(amount_in, kind)
+        let net_in = sub_wrap(amount_in, fee)
+        let gross_out = mul_shr(net_in, rate_q16, 16)
+        match kind {
+            0 => {
+                let slip = mul_shr(net_in, 33, 16)
+                let adj = sub_wrap(gross_out, slip)
+                let out = if adj < 0 { 0 } else { adj }
+                TradeQuote { out_amount: out, fee: fee, ok: 1 }
+            },
+            1 => {
+                let out = if gross_out < 0 { 0 } else { gross_out }
+                TradeQuote { out_amount: out, fee: fee, ok: 1 }
+            },
+            2 => {
+                let bonus = mul_shr(amount_in, 16, 16)
+                let out = add_wrap(gross_out, bonus)
+                TradeQuote { out_amount: out, fee: 0, ok: 1 }
+            },
+            _ => TradeQuote { out_amount: 0, fee: 0, ok: 0 },
+        }
+    }
+}
+
+pub fn amm_quote_fee(amount_in: i64, kind: u64, rate_q16: i64) needs [Magic(8)] -> i64 {
+    let q = amm_quote_swap(amount_in, kind, rate_q16)
+    q.fee
+}
+
+pub fn amm_quote_out(amount_in: i64, kind: u64, rate_q16: i64) needs [Magic(8)] -> i64 {
+    let q = amm_quote_swap(amount_in, kind, rate_q16)
+    q.out_amount
+}
+
+pub fn amm_quote_ok(amount_in: i64, kind: u64, rate_q16: i64) needs [Magic(8)] -> u64 {
+    let q = amm_quote_swap(amount_in, kind, rate_q16)
+    q.ok
+}
+
+pub fn amm_apply_quote(
+    mut vault: ExchangeVault64,
+    amount_in: i64,
+    kind: u64,
+    rate_q16: i64,
+) needs [Magic(8)] -> u64 {
+    let q = amm_quote_swap(amount_in, kind, rate_q16)
+    if q.ok == 0 {
+        0
+    } else {
+        let net_in = sub_wrap(amount_in, q.fee)
+        vault.player_quote = vault.player_quote wrap- amount_in
+        vault.quote_reserve = vault.quote_reserve wrap+ net_in
+        vault.fee_vault = vault.fee_vault wrap+ q.fee
+        vault.player_base = vault.player_base wrap+ q.out_amount
+        vault.base_reserve = vault.base_reserve wrap- q.out_amount
+        vault.epoch = vault.epoch wrap+ 1
+        vault.tx_count = vault.tx_count wrap+ 1
+        1
+    }
+}

@@ -1,0 +1,10 @@
+build/
+.DS_Store
+*.olean
+*.o
+*.a
+*.wasm
+*.sdgr
+*.sdgc
+.seed/
+*.tmp

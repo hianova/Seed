@@ -1,0 +1,9 @@
+namespace adv_lane_let_barrier
+
+pub fn bad_lane_let_barrier(lane_cond: Lane<bool>, lid: u64) needs [Gpu] -> u64 {
+    let flag = lane_cond
+    if flag {
+        barrier(lid)
+    }
+    lid
+}

@@ -1,0 +1,23 @@
+namespace std_superpos
+
+// Unified FLOW + INFO Ring-0 elemental kernel in Seed:
+//   - Conjugate 1-sparse uniform init: Superpos<Walsh, 4, Int>.uniform(amp)
+//   - Exact 3-Shear Integer Lifting (bijective, zero div, zero FP)
+//   - AME(4,6) / Lat4 holonomy / SEARU CLZ power-law
+// Pure header emitted alongside Seed C17 output for full 64B Arena ops.
+
+pub fn walsh_uniform_amp(amp: i64) -> Superpos<Walsh, 4, Int> {
+    Superpos<Walsh, 4, Int>.uniform(amp)
+}
+
+pub fn lat4_flip_bits(x: u64) -> u64 {
+    ((x & 2) >> 1) | ((x & 1) << 1)
+}
+
+pub fn z4_cycle3_defect(g01: u64, g12: u64, g20: u64) -> u64 {
+    (g01 wrap+ g12 wrap+ g20) & 3
+}
+
+pub fn v4_cycle3_defect(g01: u64, g12: u64, g20: u64) -> u64 {
+    (g01 ^ g12 ^ g20) & 3
+}

@@ -1,0 +1,7 @@
+namespace adv_phase_linear
+
+pub fn non_linear_claim(a: u64, b: u64) needs [Magic(0)] -> u64 {
+    let x: u64 = a wrap* b
+    let y: u64 = x wrap* (a wrap+ b)
+    y wrap* x
+}

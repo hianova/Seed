@@ -1,0 +1,109 @@
+namespace std_core_logic
+
+// Standalone Ring-0 multi-valued logic, sheaf holonomy, and normative guards:
+//   1. Belnap 4-valued bilattice B_4 (0=BOT, 1=FALSE, 2=TRUE, 3=TOP; [t:1 | f:1])
+//   2. Discrete Z_4 sheaf cohomology H^1 holonomy & gauge shift
+//   3. Hohfeld 8-position Klein V_4 involutions
+//   4. Hume factual-vs-normative sort guard
+
+// --- 1. Belnap Bilattice B_4 (00=BOT, 01=FALSE, 10=TRUE, 11=TOP) ---
+
+pub fn b4_k_join(a: u64, b: u64) -> u64 {
+    (a | b) & 3
+}
+
+pub fn b4_k_meet(a: u64, b: u64) -> u64 {
+    (a & b) & 3
+}
+
+pub fn b4_t_and(a: u64, b: u64) -> u64 {
+    let t = (a & 2) & (b & 2)
+    let f = (a & 1) | (b & 1)
+    (t | f) & 3
+}
+
+pub fn b4_t_or(a: u64, b: u64) -> u64 {
+    let t = (a & 2) | (b & 2)
+    let f = (a & 1) & (b & 1)
+    (t | f) & 3
+}
+
+pub fn b4_neg(a: u64) -> u64 {
+    (((a & 1) << 1) | ((a >> 1) & 1)) & 3
+}
+
+pub fn b4_conflation(a: u64) -> u64 {
+    b4_neg(a) ^ 3
+}
+
+// --- 2. Discrete Z_4 Cohomology (H^1 Holonomy) ---
+
+pub fn z4_coboundary_face(e_ab: u64, e_bc: u64, e_ca: u64) -> u64 {
+    (e_ab wrap+ e_bc wrap+ e_ca) & 3
+}
+
+pub fn z4_gauge_shift(edge: u64, g_u: u64, g_v: u64) -> u64 {
+    (edge wrap+ g_u wrap- g_v) & 3
+}
+
+pub fn z4_holonomy_obstructed(e_ab: u64, e_bc: u64, e_ca: u64) -> u64 {
+    select(z4_coboundary_face(e_ab, e_bc, e_ca) != 0, 1, 0)
+}
+
+// --- 3. Hohfeld 8-Position Klein V_4 Involutions ---
+
+// Encoding: [square:1 (0=first, 1=second) | neg:1 | corr:1]
+pub fn hohfeld_correlative(pos: u64) -> u64 {
+    (pos ^ 2) & 7
+}
+
+pub fn hohfeld_negation(pos: u64) -> u64 {
+    (pos ^ 1) & 7
+}
+
+pub fn hohfeld_dual(pos: u64) -> u64 {
+    (pos ^ 3) & 7
+}
+
+// Kinetic-freeze conflict: Power(4) paired with Disability(7) on the same edge
+pub fn hohfeld_has_freeze_conflict(a: u64, b: u64) -> u64 {
+    select((a == 4) & (b == 7), 1, select((a == 7) & (b == 4), 1, 0))
+}
+
+// --- 4. Hume Sort Guard ---
+
+// sort: 0=FACTUAL, 1=NORMATIVE, 2=INSTITUTIONAL; forbids direct Is(0)->Ought(1)
+pub fn hume_sort_allowed(src_sort: u64, dst_sort: u64) -> u64 {
+    select((src_sort == 0) & (dst_sort == 1), 0, 1)
+}
+
+// --- Built-in Unit Tests ---
+
+test "logic_belnap_b4" {
+    assert_eq(b4_k_join(1, 2), 3)
+    assert_eq(b4_k_meet(3, 2), 2)
+    assert_eq(b4_t_and(2, 1), 1)
+    assert_eq(b4_t_or(2, 1), 2)
+    assert_eq(b4_neg(2), 1)
+    assert_eq(b4_neg(3), 3)
+    assert_eq(b4_conflation(0), 3)
+    assert_eq(b4_conflation(3), 0)
+}
+
+test "logic_z4_holonomy" {
+    assert_eq(z4_coboundary_face(1, 2, 1), 0)
+    assert_eq(z4_holonomy_obstructed(1, 2, 1), 0)
+    assert_eq(z4_holonomy_obstructed(1, 1, 1), 1)
+    assert_eq(z4_gauge_shift(2, 1, 3), 0)
+}
+
+test "logic_hohfeld_and_hume" {
+    assert_eq(hohfeld_correlative(hohfeld_correlative(5)), 5)
+    assert_eq(hohfeld_negation(hohfeld_negation(4)), 4)
+    assert_eq(hohfeld_dual(4), 7)
+    assert_eq(hohfeld_has_freeze_conflict(4, 7), 1)
+    assert_eq(hohfeld_has_freeze_conflict(4, 5), 0)
+    assert_eq(hume_sort_allowed(0, 1), 0)
+    assert_eq(hume_sort_allowed(0, 2), 1)
+    assert_eq(hume_sort_allowed(2, 1), 1)
+}

@@ -1,0 +1,53 @@
+namespace ledger_receipt
+
+provide "../../std/core/crypto.seed"
+
+// Double-entry conservation verifier and constant-time Goldilocks/Ascon
+// transaction receipt digest (zero branches on Secret<u64>).
+
+pub fn receipt_double_entry_ok(delta_player: i64, delta_vault: i64) -> u64 {
+    if (delta_player wrap+ delta_vault) == 0 {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn receipt_three_way_ok(
+    delta_player: i64,
+    delta_reserve: i64,
+    delta_fee_vault: i64,
+) -> u64 {
+    let total = (delta_player wrap+ delta_reserve) wrap+ delta_fee_vault
+    if total == 0 {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn receipt_digest_gl(
+    nonce: Secret<u64>,
+    amount_in: Secret<u64>,
+    out_amount: Secret<u64>,
+    fee: Secret<u64>,
+) -> Secret<u64> {
+    // Domain tag "LEDGER_1" = 0x4C45444745525F31 (< Goldilocks p)
+    let k: u64 = 0x9E3779B97F4A7C15
+    let h0 = gl_add(nonce, 0x4C45444745525F31)
+    let h1 = gl_add(gl_mul(h0, k), amount_in)
+    let h2 = gl_add(gl_mul(h1, k), out_amount)
+    gl_add(gl_mul(h2, k), fee)
+}
+
+pub fn receipt_digest_ct(
+    nonce: Secret<u64>,
+    amount_in: Secret<u64>,
+    out_amount: Secret<u64>,
+    fee: Secret<u64>,
+    kind: Secret<u64>,
+) -> Secret<u64> {
+    let g = receipt_digest_gl(nonce, amount_in, out_amount, fee)
+    let a = ascon_p12(nonce, amount_in, out_amount, fee, kind)
+    gl_add(g, a)
+}

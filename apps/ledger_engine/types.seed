@@ -1,0 +1,21 @@
+namespace ledger_types
+
+// Exact 64-byte cache-line vault state for zero-float double-entry exchange.
+pub cell64 ExchangeVault64 {
+    base_reserve: Scaled<i64, -8>
+    quote_reserve: Scaled<i64, -8>
+    player_base: Scaled<i64, -8>
+    player_quote: Scaled<i64, -8>
+    fee_vault: Scaled<i64, -8>
+    epoch: u64
+    tx_count: u32
+    flags: u32
+    pad: Vector<u8, 8>
+}
+
+// By-value swap quote returned from fixed-point AMM routing.
+pub struct TradeQuote {
+    out_amount: i64
+    fee: i64
+    ok: u64
+}

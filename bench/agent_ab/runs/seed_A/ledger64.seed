@@ -1,0 +1,25 @@
+namespace ledger64;
+
+pub cell64 Ledger64 {
+    player_bal: i64,
+    corp_bal: i64,
+    epoch: u64,
+    flags: u64,
+    pad: Vector<u8, 32>,
+}
+
+pub fn ledger_credit(bal: i64, amt: i64) -> i64 {
+    bal wrap+ amt
+}
+
+pub fn ledger_debit(bal: i64, amt: i64) -> i64 {
+    bal wrap- amt
+}
+
+pub fn ledger_sum(a: i64, b: i64) -> i64 {
+    a wrap+ b
+}
+
+pub fn ledger_fee_q8(amt: u64) -> u64 {
+    amt >> 8
+}

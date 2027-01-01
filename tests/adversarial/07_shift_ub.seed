@@ -1,0 +1,2 @@
+namespace adv
+pub fn bad(x: u64) -> u64 { x << 70 }

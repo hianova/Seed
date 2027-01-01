@@ -1,0 +1,18 @@
+namespace std_math_ring0
+
+pub fn add_wrap(a: i64, b: i64) -> i64 { a wrap+ b }
+pub fn sub_wrap(a: i64, b: i64) -> i64 { a wrap- b }
+pub fn mul_wrap(a: i64, b: i64) -> i64 { a wrap* b }
+pub fn add_sat(a: i64, b: i64) -> i64 { a sat+ b }
+pub fn sub_sat(a: i64, b: i64) -> i64 { a sat- b }
+pub fn bit_mix(a: u64, b: u64) -> u64 { (a ^ b) wrap+ ((a & b) << 1) }
+pub fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a < b { b wrap- a } else { a wrap- b }
+}
+pub fn secret_gate(s: Secret<i64>, v: i64) -> Secret<i64> { mux(s, v) }
+pub fn kan_project(req: u64, cur: u64, lock: u64) -> u64 {
+    (req & (~lock)) | (cur & lock)
+}
+pub fn schmitt_zone(x: i64, lo: i64, hi: i64) needs [Magic(4)] -> i64 {
+    if x < lo { 0 } else if x > hi { 2 } else { 1 }
+}

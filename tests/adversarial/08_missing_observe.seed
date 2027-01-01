@@ -1,0 +1,2 @@
+namespace adv
+pub fn bad(a: i64) -> i64 { observe(a) }

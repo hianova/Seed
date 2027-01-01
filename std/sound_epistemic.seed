@@ -1,0 +1,214 @@
+namespace std_sound_epistemic
+
+// Pure .seed SOUND Epistemic x Cohomology x Constant-Time Crypto Core:
+//   1. Belnap 4-valued bilattice B_4 (0=BOT, 1=FALSE, 2=TRUE, 3=TOP; [t:1 | f:1])
+//   2. Hume firewall & Hohfeld 8-position Klein V_4 group
+//   3. Discrete Z_4 sheaf cohomology H^1 holonomy & gauge transformation
+//   4. Constant-time Goldilocks field (p = 2^64 - 2^32 + 1) & NIST SP 800-232 Ascon-p[12]
+
+// --- 1. Belnap Bilattice B_4 (00=BOT, 01=FALSE, 10=TRUE, 11=TOP) ---
+
+pub fn b4_k_join(a: u64, b: u64) -> u64 {
+    (a | b) & 3
+}
+
+pub fn b4_k_meet(a: u64, b: u64) -> u64 {
+    (a & b) & 3
+}
+
+pub fn b4_t_and(a: u64, b: u64) -> u64 {
+    let t = (a & 2) & (b & 2)
+    let f = (a & 1) | (b & 1)
+    (t | f) & 3
+}
+
+pub fn b4_t_or(a: u64, b: u64) -> u64 {
+    let t = (a & 2) | (b & 2)
+    let f = (a & 1) & (b & 1)
+    (t | f) & 3
+}
+
+pub fn b4_neg(a: u64) -> u64 {
+    (((a & 1) << 1) | ((a >> 1) & 1)) & 3
+}
+
+pub fn b4_conflation(a: u64) -> u64 {
+    b4_neg(a) ^ 3
+}
+
+// --- 2. Hume Firewall & Hohfeld 8-Position Klein V_4 Group ---
+
+// sort: 0=FACTUAL, 1=NORMATIVE, 2=INSTITUTIONAL; forbids direct Is(0)->Ought(1)
+pub fn hume_firewall_ok(src_sort: u64, dst_sort: u64) -> u64 {
+    select((src_sort == 0) & (dst_sort == 1), 0, 1)
+}
+
+// Hohfeld encoding [square:1 (0=first, 1=second) | neg:1 | corr:1]
+pub fn hohfeld_correlative(pos: u64) -> u64 {
+    (pos ^ 2) & 7
+}
+
+pub fn hohfeld_negation(pos: u64) -> u64 {
+    (pos ^ 1) & 7
+}
+
+pub fn hohfeld_dual(pos: u64) -> u64 {
+    (pos ^ 3) & 7
+}
+
+// Kinetic-freeze trap: Power(4) paired with Disability(7) on same edge
+pub fn hohfeld_is_kinetic_freeze(a: u64, b: u64) -> u64 {
+    select((a == 4) & (b == 7), 1, select((a == 7) & (b == 4), 1, 0))
+}
+
+// --- 3. Discrete Z_4 Sheaf Cohomology (H^1 Holonomy) ---
+
+pub fn z4_coboundary_face(e_ab: u64, e_bc: u64, e_ca: u64) -> u64 {
+    (e_ab wrap+ e_bc wrap+ e_ca) & 3
+}
+
+pub fn z4_gauge_shift(edge: u64, g_u: u64, g_v: u64) -> u64 {
+    (edge wrap+ g_u wrap- g_v) & 3
+}
+
+pub fn z4_holonomy_obstructed(e_ab: u64, e_bc: u64, e_ca: u64) -> u64 {
+    select(z4_coboundary_face(e_ab, e_bc, e_ca) != 0, 1, 0)
+}
+
+// --- 4. Constant-Time Goldilocks Field F_p (p = 2^64 - 2^32 + 1) ---
+
+pub fn gl_is_canonical(a: Secret<u64>) -> Secret<u64> {
+    a < 0xFFFFFFFF00000001
+}
+
+pub fn gl_add(a: Secret<u64>, b: Secret<u64>) -> Secret<u64> {
+    let p: u64 = 0xFFFFFFFF00000001
+    let sum = a wrap+ b
+    let ovf = sum < a
+    let t0 = sum wrap+ select(ovf, 0xFFFFFFFF, 0)
+    let ovf2 = t0 < sum
+    let t1 = t0 wrap+ select(ovf2, 0xFFFFFFFF, 0)
+    select(t1 >= p, t1 wrap- p, t1)
+}
+
+pub fn gl_sub(a: Secret<u64>, b: Secret<u64>) -> Secret<u64> {
+    let p: u64 = 0xFFFFFFFF00000001
+    let diff = a wrap- b
+    let borrow = a < b
+    diff wrap+ select(borrow, p, 0)
+}
+
+pub fn gl_neg(a: Secret<u64>) -> Secret<u64> {
+    let p: u64 = 0xFFFFFFFF00000001
+    select(a == 0, 0, p wrap- a)
+}
+
+pub fn gl_reduce128(lo: Secret<u64>, hi: Secret<u64>) -> Secret<u64> {
+    let p: u64 = 0xFFFFFFFF00000001
+    let hi0 = hi & 0xFFFFFFFF
+    let hi1 = hi >> 32
+    let sub = hi0 wrap+ hi1
+    let borrow = lo < sub
+    let t0 = (lo wrap- sub) wrap- select(borrow, 0xFFFFFFFF, 0)
+    let t1 = t0 wrap+ (hi0 << 32)
+    let carry = t1 < t0
+    let t2 = t1 wrap+ select(carry, 0xFFFFFFFF, 0)
+    select(t2 >= p, t2 wrap- p, t2)
+}
+
+pub fn gl_mul(a: Secret<u64>, b: Secret<u64>) -> Secret<u64> {
+    let a0 = a & 0xFFFFFFFF
+    let a1 = a >> 32
+    let b0 = b & 0xFFFFFFFF
+    let b1 = b >> 32
+    let p00 = a0 wrap* b0
+    let p01 = a0 wrap* b1
+    let p10 = a1 wrap* b0
+    let p11 = a1 wrap* b1
+    let mid = (p00 >> 32) wrap+ (p01 & 0xFFFFFFFF) wrap+ (p10 & 0xFFFFFFFF)
+    let lo = (p00 & 0xFFFFFFFF) | (mid << 32)
+    let hi = p11 wrap+ (p01 >> 32) wrap+ (p10 >> 32) wrap+ (mid >> 32)
+    gl_reduce128(lo, hi)
+}
+
+// --- 5. Constant-Time NIST SP 800-232 64-Way Ascon-p[12] ---
+
+pub fn ascon_round_x0(x0: Secret<u64>, x1: Secret<u64>, x2: Secret<u64>,
+                      x3: Secret<u64>, x4: Secret<u64>, rc: u64) -> Secret<u64> {
+    let p0 = x0 ^ x4
+    let p2 = (x2 ^ rc) ^ x1
+    let p4 = x4 ^ x3
+    let t0 = (~p0) & x1
+    let t1 = (~x1) & p2
+    let y0 = p0 ^ t1
+    let y4 = p4 ^ t0
+    let yl = y0 ^ y4
+    yl ^ rotr(yl, 19) ^ rotr(yl, 28)
+}
+
+pub fn ascon_round_x1(x0: Secret<u64>, x1: Secret<u64>, x2: Secret<u64>,
+                      x3: Secret<u64>, x4: Secret<u64>, rc: u64) -> Secret<u64> {
+    let p0 = x0 ^ x4
+    let p2 = (x2 ^ rc) ^ x1
+    let t1 = (~x1) & p2
+    let t2 = (~p2) & x3
+    let y0 = p0 ^ t1
+    let y1 = x1 ^ t2
+    let yl = y1 ^ y0
+    yl ^ rotr(yl, 61) ^ rotr(yl, 39)
+}
+
+pub fn ascon_round_x2(x1: Secret<u64>, x2: Secret<u64>, x3: Secret<u64>,
+                      x4: Secret<u64>, rc: u64) -> Secret<u64> {
+    let p2 = (x2 ^ rc) ^ x1
+    let p4 = x4 ^ x3
+    let t3 = (~x3) & p4
+    let yl = ~(p2 ^ t3)
+    yl ^ rotr(yl, 1) ^ rotr(yl, 6)
+}
+
+pub fn ascon_round_x3(x0: Secret<u64>, x1: Secret<u64>, x2: Secret<u64>,
+                      x3: Secret<u64>, x4: Secret<u64>, rc: u64) -> Secret<u64> {
+    let p0 = x0 ^ x4
+    let p2 = (x2 ^ rc) ^ x1
+    let p4 = x4 ^ x3
+    let t3 = (~x3) & p4
+    let t4 = (~p4) & p0
+    let y2 = p2 ^ t3
+    let y3 = x3 ^ t4
+    let yl = y3 ^ y2
+    yl ^ rotr(yl, 10) ^ rotr(yl, 17)
+}
+
+pub fn ascon_round_x4(x0: Secret<u64>, x1: Secret<u64>,
+                      x3: Secret<u64>, x4: Secret<u64>) -> Secret<u64> {
+    let p0 = x0 ^ x4
+    let p4 = x4 ^ x3
+    let t0 = (~p0) & x1
+    let yl = p4 ^ t0
+    yl ^ rotr(yl, 7) ^ rotr(yl, 41)
+}
+
+pub fn ascon_p12(x0: Secret<u64>, x1: Secret<u64>, x2: Secret<u64>,
+                 x3: Secret<u64>, x4: Secret<u64>) -> Secret<u64> {
+    let mut s0 = x0
+    let mut s1 = x1
+    let mut s2 = x2
+    let mut s3 = x3
+    let mut s4 = x4
+    let mut rc: u64 = 0xF0
+    step(12) i {
+        let nx0 = ascon_round_x0(s0, s1, s2, s3, s4, rc)
+        let nx1 = ascon_round_x1(s0, s1, s2, s3, s4, rc)
+        let nx2 = ascon_round_x2(s1, s2, s3, s4, rc)
+        let nx3 = ascon_round_x3(s0, s1, s2, s3, s4, rc)
+        let nx4 = ascon_round_x4(s0, s1, s3, s4)
+        s0 = nx0
+        s1 = nx1
+        s2 = nx2
+        s3 = nx3
+        s4 = nx4
+        rc = rc wrap- 0x0F
+    }
+    s0 ^ s1 ^ s2 ^ s3 ^ s4
+}

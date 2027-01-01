@@ -1,0 +1,50 @@
+namespace std_searu
+
+// Pure .seed Ring-0 SEARU chaos, CLZ Zipf power-law & Kan-pin engine
+// replacing core combinators of searu.h (0 powf, 0 div, 0 FPU, 0 heap).
+
+pub cell64 SearuEngram64 {
+    canvas: Vector<u64, 4>
+    rng: u64
+    best_energy: u64
+    chaos_q8: u64
+    iter_flags: u64
+}
+
+pub fn searu_splitmix64_next(state: u64) -> u64 {
+    let z0 = state wrap+ 0x9E3779B97F4A7C15
+    let z1 = (z0 ^ (z0 >> 30)) wrap* 0xBF58476D1CE4E5B9
+    let z2 = (z1 ^ (z1 >> 27)) wrap* 0x94D049BB133111EB
+    z2 ^ (z2 >> 31)
+}
+
+pub fn searu_zipf_jump(u: u64, chaos_q8: u64) needs [Magic(8)] -> u64 {
+    let c0 = if chaos_q8 < 128 { 128 } else { chaos_q8 }
+    let c = if c0 > 384 { 384 } else { c0 }
+    let lz = clz(u)
+    let exp0 = (lz wrap* c) >> 8
+    let exp = if exp0 > 20 { 20 } else { exp0 }
+    1 << exp
+}
+
+pub fn searu_adapt_chaos_q8(stagnation: u64, frustrated: u64) needs [Magic(4)] -> u64 {
+    let boost = if frustrated != 0 { 48 } else { 0 }
+    let raw = 128 wrap+ (stagnation << 1) wrap+ boost
+    if raw > 384 { 384 } else { raw }
+}
+
+pub fn searu_kan_mutate_word(cur: u64, flip_mask: u64, kan_pin: u64) -> u64 {
+    cur ^ (flip_mask & (~kan_pin))
+}
+
+pub fn searu_step_engram(mut e: SearuEngram64, flip_mask: u64, kan_pin: u64) -> u64 {
+    let next_rng = searu_splitmix64_next(e.rng)
+    e.rng = next_rng
+    let w = next_rng & 3
+    e.iter_flags = e.iter_flags wrap+ 1
+    let mut mixed = searu_kan_mutate_word(next_rng, flip_mask, kan_pin)
+    if w == 0 {
+        mixed = mixed ^ 1
+    }
+    mixed
+}

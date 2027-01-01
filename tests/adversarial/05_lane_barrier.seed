@@ -1,0 +1,8 @@
+namespace adv
+pub fn bad(l: Lane<bool>) needs [Gpu] -> i64 {
+    if l {
+        barrier(l)
+    } else {
+        0
+    }
+}

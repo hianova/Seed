@@ -1,0 +1,78 @@
+namespace v10_wasm_arena_struct
+
+pub struct PairStats {
+    sum: u64,
+    first_word: u64,
+    tag: u32,
+    ok: u32,
+}
+
+pub fn make_pair(a: u64, b: u64, tag: u32) -> PairStats {
+    PairStats {
+        sum: a wrap+ b,
+        first_word: a,
+        tag: tag,
+        ok: 1,
+    }
+}
+
+pub fn mutate_pair(mut p: PairStats, new_val: u64) -> u64 {
+    p.first_word = new_val
+    p.sum = p.sum wrap+ new_val
+    p.sum
+}
+
+pub fn inner_arena_work(seed: u64) -> u64 {
+    let mut inner: Arena<256>
+    let mut s: Slice<u8> = slice_of(inner, 256)
+    let _w: u64 = slice_store_u32_le(s, 0, seed)
+    let _w2: u64 = slice_store_u32_le(s, 128, seed ^ 0xA5A5A5A5)
+    let r0: u64 = slice_load_u32_le(s, 0)
+    let r1: u64 = slice_load_u32_le(s, 128)
+    r0 ^ r1
+}
+
+pub fn nested_arena_test(outer_val: u64, inner_val: u64) -> u64 {
+    let mut outer: Arena<256>
+    let mut os: Slice<u8> = slice_of(outer, 256)
+    let _wo: u64 = slice_store_u32_le(os, 0, outer_val)
+    let _wo2: u64 = slice_store_u32_le(os, 64, 0x11223344)
+    let inner_res: u64 = inner_arena_work(inner_val)
+    let after0: u64 = slice_load_u32_le(os, 0)
+    let after1: u64 = slice_load_u32_le(os, 64)
+    if (after0 == outer_val) && (after1 == 0x11223344) && (inner_res == 0xA5A5A5A5) {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn struct_and_slice_roundtrip(src: Slice<u8>, mut dst: Slice<u8>, n: u64) -> u64 {
+    let copied: u64 = slice_copy(dst, 0, src, 0, n)
+    let w0: u64 = slice_load_u32_le(dst, 0)
+    let _st: u64 = slice_store_u32_le(dst, 16, w0 wrap+ 1)
+    let w1: u64 = slice_load_u32_le(dst, 16)
+    let p: PairStats = make_pair(w0, w1, 7)
+    let m: u64 = mutate_pair(p, 10)
+    select((copied == n) && (p.ok == 1) && (p.tag == 7) && (m == (w0 wrap+ w1 wrap+ 10)), m, 0)
+}
+
+pub fn test_nested_struct_call(x: u64) -> u64 {
+    let p: PairStats = make_pair(x, x wrap+ 5, 3)
+    let mut a: Arena<256>
+    let mut s: Slice<u8> = slice_of(a, 256)
+    let _w: u64 = slice_store_u32_le(s, 0, 0xCAFEBABE)
+    let nested_ok: u64 = nested_arena_test(0x12345678, 0x99887766)
+    let still_here: u64 = slice_load_u32_le(s, 0)
+    select((nested_ok == 1) && (still_here == 0xCAFEBABE), p.sum wrap+ p.tag, 0)
+}
+
+test "v10_wasm_arena_struct_checks" {
+    assert_eq(nested_arena_test(0x12345678, 0x99887766), 1)
+    assert_eq(test_nested_struct_call(20), 48)
+    let mut a: Arena<128>
+    let mut src: Slice<u8> = slice_of(a, 32)
+    let mut dst: Slice<u8> = subslice(slice_of(a, 128), 64, 32)
+    let _w: u64 = slice_store_u32_le(src, 0, 100)
+    assert_eq(struct_and_slice_roundtrip(src, dst, 16), 211)
+}

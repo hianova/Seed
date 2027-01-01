@@ -1,0 +1,159 @@
+namespace std_core_math
+
+// Standalone Ring-0 fixed-point, 2-Jet kinematics, integer sqrt, and interval helpers.
+// Zero heap, zero float, zero hardware division, exact Scaled<T, E> exponent algebra.
+
+pub cell64 MotionState64 {
+    pos: Scaled<i64, -16>
+    vel: Scaled<i64, -16>
+    acc: Scaled<i64, -16>
+    phase: i64
+    min_pos: Scaled<i64, -16>
+    max_pos: Scaled<i64, -16>
+    epoch: u64
+    flags: u64
+}
+
+// --- 1. Wrapping & Saturating Arithmetic Helpers ---
+
+pub fn add_wrap(a: i64, b: i64) -> i64 { a wrap+ b }
+pub fn sub_wrap(a: i64, b: i64) -> i64 { a wrap- b }
+pub fn mul_wrap(a: i64, b: i64) -> i64 { a wrap* b }
+pub fn add_sat(a: i64, b: i64) -> i64 { a sat+ b }
+pub fn sub_sat(a: i64, b: i64) -> i64 { a sat- b }
+
+pub fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a < b { b wrap- a } else { a wrap- b }
+}
+
+pub fn clamp_sym(v: i64, lim: i64) needs [Magic(4)] -> i64 {
+    let neg_lim = 0 wrap- lim
+    if v > lim { lim } else if v < neg_lim { neg_lim } else { v }
+}
+
+pub fn odd_sym_round(x: i64, sh: u64) -> i64 {
+    sym_shr(x, sh)
+}
+
+pub fn midpoint_i64(lo: i64, hi: i64) -> i64 {
+    lo wrap+ ashr(hi wrap- lo, 1)
+}
+
+// --- 2. Scaled<T, E> Conversions & 2-Jet Kinematic Prediction ---
+
+pub fn rescale_q24_to_q36(x: Scaled<i64, -24>) -> Scaled<i64, -36> {
+    rescale(x, -36)
+}
+
+pub fn rescale_q48_to_q36(x: Scaled<i64, -48>) -> Scaled<i64, -36> {
+    rescale(x, -36)
+}
+
+pub fn mix_scaled_q24_q36(a: Scaled<i64, -24>, b: Scaled<i64, -36>) -> Scaled<i64, -36> {
+    let a36 = rescale(a, -36)
+    a36 wrap+ b
+}
+
+pub fn predict_pos_linear(pos: Scaled<i64, -16>, vel: Scaled<i64, -16>,
+                          dt: Scaled<i64, -16>) -> Scaled<i64, -16> {
+    pos wrap+ mul_shr(vel, dt, 16)
+}
+
+pub fn predict_pos_quad(pos: Scaled<i64, -16>, vel: Scaled<i64, -16>,
+                        acc: Scaled<i64, -16>, dt: Scaled<i64, -16>) -> Scaled<i64, -16> {
+    let half: Scaled<i64, -16> = 32768
+    let v1 = mul_shr(vel, dt, 16)
+    let dt2 = mul_shr(dt, dt, 16)
+    let dt2_half = mul_shr(dt2, half, 16)
+    let v2 = mul_shr(acc, dt2_half, 16)
+    pos wrap+ v1 wrap+ v2
+}
+
+pub fn step_motion_state(mut s: MotionState64, dt: Scaled<i64, -16>) needs [Magic(4)] -> i64 {
+    let next_pos = predict_pos_quad(s.pos, s.vel, s.acc, dt)
+    let next_vel = s.vel wrap+ mul_shr(s.acc, dt, 16)
+    let clamped = if next_pos < s.min_pos { s.min_pos }
+                  else if next_pos > s.max_pos { s.max_pos }
+                  else { next_pos }
+    s.pos = clamped
+    s.vel = next_vel
+    s.epoch = s.epoch wrap+ 1
+    clamped
+}
+
+// --- 3. Exact Bounded Integer Square Root (step(32), zero float/div) ---
+
+pub fn isqrt64(x: u64) needs [Magic(64)] -> u64 {
+    let mut root: u64 = 0
+    let mut rem: u64 = 0
+    let mut n: u64 = x
+    step(32) i {
+        let top2 = (n >> 62) & 3
+        n = n << 2
+        rem = (rem << 2) | top2
+        let trial = (root << 2) | 1
+        root = root << 1
+        if rem >= trial {
+            rem = rem wrap- trial
+            root = root | 1
+        }
+    }
+    root
+}
+
+// --- 4. Certified Interval Zero & Sign-Change Checks ---
+
+pub fn interval_contains_zero(lo: i64, hi: i64) needs [Magic(4)] -> i64 {
+    if lo <= 0 && hi >= 0 { 1 } else { 0 }
+}
+
+pub fn interval_strict_sign_change(a_lo: i64, a_hi: i64, b_lo: i64, b_hi: i64)
+    needs [Magic(6)] -> i64 {
+    if (a_hi < 0 && b_lo > 0) || (b_hi < 0 && a_lo > 0) {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn interval_pad_lo(lo: Scaled<i64, -36>, err: Scaled<i64, -36>) -> Scaled<i64, -36> {
+    lo wrap- err
+}
+
+pub fn interval_pad_hi(hi: Scaled<i64, -36>, err: Scaled<i64, -36>) -> Scaled<i64, -36> {
+    hi wrap+ err
+}
+
+pub fn hysteresis_zone(x: i64, lo: i64, hi: i64) needs [Magic(4)] -> i64 {
+    if x < lo { 0 } else if x > hi { 2 } else { 1 }
+}
+
+// --- Built-in Unit Tests ---
+
+test "math_wrap_and_sat" {
+    assert_eq(add_wrap(40, 2), 42)
+    assert_eq(sub_wrap(10, 3), 7)
+    assert_eq(mul_wrap(6, 7), 42)
+    assert_eq(abs_diff_u64(3, 10), 7)
+    assert_eq(clamp_sym(150, 100), 100)
+    assert_eq(clamp_sym(-150, 100), -100)
+    assert_eq(midpoint_i64(-10, 10), 0)
+}
+
+test "math_kinematics_and_isqrt" {
+    assert_eq(predict_pos_linear(65536, 131072, 65536), 196608)
+    assert_eq(predict_pos_quad(0, 65536, 131072, 65536), 131072)
+    assert_eq(isqrt64(0), 0)
+    assert_eq(isqrt64(144), 12)
+    assert_eq(isqrt64(1000000), 1000)
+}
+
+test "math_interval_checks" {
+    assert_eq(interval_contains_zero(-5, 5), 1)
+    assert_eq(interval_contains_zero(1, 5), 0)
+    assert_eq(interval_strict_sign_change(-10, -2, 3, 9), 1)
+    assert_eq(interval_strict_sign_change(-2, 1, 3, 9), 0)
+    assert_eq(hysteresis_zone(5, 10, 20), 0)
+    assert_eq(hysteresis_zone(15, 10, 20), 1)
+    assert_eq(hysteresis_zone(25, 10, 20), 2)
+}

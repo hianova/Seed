@@ -1,0 +1,437 @@
+namespace sdag_codec
+
+// Self-hosted pure Seed binary codec for the SDGR / SDGC three-fiber format.
+// Zero heap, zero division, zero float, bounded step(MAX, limit) loops.
+
+pub struct LebRes {
+    val: u64,
+    next_pos: u64,
+    ok: u64,
+}
+
+pub struct HdrCheck {
+    magic_kind: u64,
+    skel_count: u64,
+    slot_count: u64,
+    sym_bytes: u64,
+    fn_count: u64,
+    payload_bytes: u64,
+    crc32: u64,
+    ok: u64,
+}
+
+pub cell64 SdagHdr {
+    magic: u32,
+    version: u16,
+    flags: u16,
+    skel_count: u32,
+    slot_count: u32,
+    sym_bytes: u32,
+    fn_count: u32,
+    skel_hash: u64,
+    slot_hash: u64,
+    pod_abi_hash: u64,
+    total_payload_bytes: u64,
+    checksum_crc32: u32,
+    reserved: u32,
+}
+
+pub fn sdag_zigzag_enc(u: u64) -> u64 {
+    let sign: u64 = 0 wrap- (u >> 63)
+    (u << 1) ^ sign
+}
+
+pub fn sdag_zigzag_dec(z: u64) -> u64 {
+    let half: u64 = z >> 1
+    let mask: u64 = 0 wrap- (z & 1)
+    half ^ mask
+}
+
+pub fn sdag_sext32(v: u64) -> u64 {
+    let lo: u64 = v & 0xFFFFFFFF
+    let sign: u64 = 0 wrap- ((lo >> 31) & 1)
+    lo | (sign << 32)
+}
+
+pub fn sdag_put_u16_le(mut dst: Slice<u8>, off: u64, v: u64) -> u64 {
+    let cap: u64 = slice_len(dst)
+    let end: u64 = off wrap+ 2
+    if (off <= cap) && (end >= off) && (end <= cap) {
+        dst[off] = v & 0xFF
+        dst[off wrap+ 1] = (v >> 8) & 0xFF
+        1
+    } else {
+        0
+    }
+}
+
+pub fn sdag_put_u32_le(mut dst: Slice<u8>, off: u64, v: u64) -> u64 {
+    let cap: u64 = slice_len(dst)
+    let end: u64 = off wrap+ 4
+    if (off <= cap) && (end >= off) && (end <= cap) {
+        dst[off] = v & 0xFF
+        dst[off wrap+ 1] = (v >> 8) & 0xFF
+        dst[off wrap+ 2] = (v >> 16) & 0xFF
+        dst[off wrap+ 3] = (v >> 24) & 0xFF
+        1
+    } else {
+        0
+    }
+}
+
+pub fn sdag_put_u64_le(mut dst: Slice<u8>, off: u64, v: u64) -> u64 {
+    let lo_ok: u64 = sdag_put_u32_le(dst, off, v & 0xFFFFFFFF)
+    let hi_ok: u64 = sdag_put_u32_le(dst, off wrap+ 4, v >> 32)
+    select((lo_ok == 1) && (hi_ok == 1), 1, 0)
+}
+
+pub fn sdag_get_u16_le(src: Slice<u8>, off: u64) -> u64 {
+    let cap: u64 = slice_len(src)
+    let end: u64 = off wrap+ 2
+    if (off <= cap) && (end >= off) && (end <= cap) {
+        let b0: u64 = src[off] & 0xFF
+        let b1: u64 = src[off wrap+ 1] & 0xFF
+        b0 | (b1 << 8)
+    } else {
+        0
+    }
+}
+
+pub fn sdag_get_u32_le(src: Slice<u8>, off: u64) -> u64 {
+    let cap: u64 = slice_len(src)
+    let end: u64 = off wrap+ 4
+    if (off <= cap) && (end >= off) && (end <= cap) {
+        let b0: u64 = src[off] & 0xFF
+        let b1: u64 = src[off wrap+ 1] & 0xFF
+        let b2: u64 = src[off wrap+ 2] & 0xFF
+        let b3: u64 = src[off wrap+ 3] & 0xFF
+        b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    } else {
+        0
+    }
+}
+
+pub fn sdag_get_u64_le(src: Slice<u8>, off: u64) -> u64 {
+    let lo: u64 = sdag_get_u32_le(src, off)
+    let hi: u64 = sdag_get_u32_le(src, off wrap+ 4)
+    lo | (hi << 32)
+}
+
+pub fn sdag_leb_put(mut dst: Slice<u8>, pos: u64, v: u64) -> LebRes {
+    let cap: u64 = slice_len(dst)
+    let mut x: u64 = v
+    let mut cur: u64 = pos
+    let mut done: u64 = 0
+    let mut ok: u64 = 0
+    step(10) i {
+        if done == 0 {
+            if cur >= cap {
+                done = 1
+                ok = 0
+            } else {
+                let low: u64 = x & 0x7F
+                x = x >> 7
+                let byte_val: u64 = select(x != 0, low | 0x80, low)
+                dst[cur] = byte_val
+                cur = cur wrap+ 1
+                if x == 0 {
+                    done = 1
+                    ok = 1
+                }
+            }
+        }
+    }
+    LebRes { val: v, next_pos: cur, ok: ok }
+}
+
+pub fn sdag_leb_get(src: Slice<u8>, pos: u64) -> LebRes {
+    let len: u64 = slice_len(src)
+    let mut res: u64 = 0
+    let mut shift: u64 = 0
+    let mut cur: u64 = pos
+    let mut done: u64 = 0
+    let mut ok: u64 = 0
+    step(10) i {
+        if done == 0 {
+            if cur >= len {
+                done = 1
+                ok = 0
+            } else {
+                let b: u64 = src[cur] & 0xFF
+                cur = cur wrap+ 1
+                res = res | ((b & 0x7F) << shift)
+                if (b & 0x80) == 0 {
+                    done = 1
+                    ok = 1
+                } else {
+                    shift = shift wrap+ 7
+                }
+            }
+        }
+    }
+    LebRes { val: res, next_pos: cur, ok: ok }
+}
+
+pub fn sdag_fnv1a64(data: Slice<u8>) -> u64 {
+    let len: u64 = slice_len(data)
+    let mut h: u64 = 0xCBF29CE484222325
+    let prime: u64 = 0x00000100000001B3
+    step(262144, len) i {
+        let b: u64 = data[i] & 0xFF
+        h = (h ^ b) wrap* prime
+    }
+    h
+}
+
+pub fn sdag_crc32_ieee(data: Slice<u8>) -> u64 {
+    let len: u64 = slice_len(data)
+    let mut crc: u64 = 0xFFFFFFFF
+    step(262144, len) i {
+        let b: u64 = data[i] & 0xFF
+        crc = crc ^ b
+        step(8) k {
+            let mask: u64 = 0 wrap- (crc & 1)
+            crc = (crc >> 1) ^ (0xEDB88320 & mask)
+        }
+    }
+    crc ^ 0xFFFFFFFF
+}
+
+pub fn sdag_write_hdr(mut dst: Slice<u8>, h: SdagHdr) -> u64 {
+    if slice_len(dst) < 64 {
+        0
+    } else {
+        let r0: u64 = sdag_put_u32_le(dst, 0, h.magic)
+        let r1: u64 = sdag_put_u16_le(dst, 4, h.version)
+        let r2: u64 = sdag_put_u16_le(dst, 6, h.flags)
+        let r3: u64 = sdag_put_u32_le(dst, 8, h.skel_count)
+        let r4: u64 = sdag_put_u32_le(dst, 12, h.slot_count)
+        let r5: u64 = sdag_put_u32_le(dst, 16, h.sym_bytes)
+        let r6: u64 = sdag_put_u32_le(dst, 20, h.fn_count)
+        let r7: u64 = sdag_put_u64_le(dst, 24, h.skel_hash)
+        let r8: u64 = sdag_put_u64_le(dst, 32, h.slot_hash)
+        let r9: u64 = sdag_put_u64_le(dst, 40, h.pod_abi_hash)
+        let r10: u64 = sdag_put_u64_le(dst, 48, h.total_payload_bytes)
+        let r11: u64 = sdag_put_u32_le(dst, 56, h.checksum_crc32)
+        let r12: u64 = sdag_put_u32_le(dst, 60, h.reserved)
+        r0 & r1 & r2 & r3 & r4 & r5 & r6 & r7 & r8 & r9 & r10 & r11 & r12
+    }
+}
+
+pub fn sdag_verify_hdr(src: Slice<u8>, total_len: u64) -> HdrCheck {
+    let cap: u64 = slice_len(src)
+    if (cap < 64) || (total_len < 64) || (total_len > cap) {
+        HdrCheck {
+            magic_kind: 0,
+            skel_count: 0,
+            slot_count: 0,
+            sym_bytes: 0,
+            fn_count: 0,
+            payload_bytes: 0,
+            crc32: 0,
+            ok: 0,
+        }
+    } else {
+        let magic: u64 = sdag_get_u32_le(src, 0)
+        let mk: u64 = match magic {
+            0x52474453 => 1,
+            0x43474453 => 2,
+            _ => 0,
+        }
+        let ver: u64 = sdag_get_u16_le(src, 4)
+        let skel_n: u64 = sdag_get_u32_le(src, 8)
+        let slot_n: u64 = sdag_get_u32_le(src, 12)
+        let sym_n: u64 = sdag_get_u32_le(src, 16)
+        let fn_n: u64 = sdag_get_u32_le(src, 20)
+        let pay: u64 = sdag_get_u64_le(src, 48)
+        let want_crc: u64 = sdag_get_u32_le(src, 56)
+        let reserved: u64 = sdag_get_u32_le(src, 60)
+        let end_pay: u64 = 64 wrap+ pay
+        let bounds_ok: bool = (mk != 0) && (ver == 1) && (skel_n <= 8192) &&
+            (slot_n <= 4096) && (sym_n <= 32768) && (fn_n <= 256) &&
+            (reserved == 0) && (end_pay == total_len)
+        if bounds_ok {
+            let pay_slice: Slice<u8> = subslice(src, 64, pay)
+            let got_crc: u64 = sdag_crc32_ieee(pay_slice)
+            let crc_ok: u64 = select(got_crc == want_crc, 1, 0)
+            HdrCheck {
+                magic_kind: mk,
+                skel_count: skel_n,
+                slot_count: slot_n,
+                sym_bytes: sym_n,
+                fn_count: fn_n,
+                payload_bytes: pay,
+                crc32: got_crc,
+                ok: crc_ok,
+            }
+        } else {
+            HdrCheck {
+                magic_kind: mk,
+                skel_count: skel_n,
+                slot_count: slot_n,
+                sym_bytes: sym_n,
+                fn_count: fn_n,
+                payload_bytes: pay,
+                crc32: want_crc,
+                ok: 0,
+            }
+        }
+    }
+}
+
+pub fn sdag_delta_encode_u32(vals: Slice<u32>, mut dst: Slice<u8>) -> u64 {
+    let n: u64 = slice_len(vals)
+    let mut prev: u64 = 0
+    let mut pos: u64 = 0
+    let mut failed: u64 = 0
+    step(8192, n) i {
+        if failed == 0 {
+            let v: u64 = vals[i] & 0xFFFFFFFF
+            let diff: u64 = sdag_sext32(v wrap- prev)
+            prev = v
+            let z: u64 = sdag_zigzag_enc(diff)
+            let r: LebRes = sdag_leb_put(dst, pos, z)
+            if r.ok == 1 {
+                pos = r.next_pos
+            } else {
+                failed = 1
+            }
+        }
+    }
+    select(failed == 0, pos, 0xFFFFFFFFFFFFFFFF)
+}
+
+pub fn sdag_delta_decode_u32(src: Slice<u8>, count: u64, mut out: Slice<u32>) -> u64 {
+    if count > slice_len(out) {
+        0xFFFFFFFFFFFFFFFF
+    } else {
+        let mut prev: u64 = 0
+        let mut pos: u64 = 0
+        let mut failed: u64 = 0
+        step(8192, count) i {
+            if failed == 0 {
+                let r: LebRes = sdag_leb_get(src, pos)
+                if r.ok == 1 {
+                    let d: u64 = sdag_zigzag_dec(r.val)
+                    prev = (prev wrap+ d) & 0xFFFFFFFF
+                    out[i] = prev
+                    pos = r.next_pos
+                } else {
+                    failed = 1
+                }
+            }
+        }
+        select(failed == 0, pos, 0xFFFFFFFFFFFFFFFF)
+    }
+}
+
+test "zigzag_and_leb128_roundtrip" {
+    let z0: u64 = sdag_zigzag_enc(0)
+    assert_eq(z0, 0)
+    assert_eq(sdag_zigzag_dec(z0), 0)
+    let z1: u64 = sdag_zigzag_enc(1)
+    assert_eq(z1, 2)
+    assert_eq(sdag_zigzag_dec(z1), 1)
+    let zm1: u64 = sdag_zigzag_enc(0xFFFFFFFFFFFFFFFF)
+    assert_eq(zm1, 1)
+    assert_eq(sdag_zigzag_dec(zm1), 0xFFFFFFFFFFFFFFFF)
+    let zmax: u64 = sdag_zigzag_enc(0x7FFFFFFF)
+    assert_eq(sdag_zigzag_dec(zmax), 0x7FFFFFFF)
+
+    let mut buf: Arena<64>
+    let mut s: Slice<u8> = slice_of(buf, 64)
+    let r1: LebRes = sdag_leb_put(s, 0, 127)
+    assert_eq(r1.ok, 1)
+    assert_eq(r1.next_pos, 1)
+    let g1: LebRes = sdag_leb_get(s, 0)
+    assert_eq(g1.ok, 1)
+    assert_eq(g1.val, 127)
+    assert_eq(g1.next_pos, 1)
+
+    let r2: LebRes = sdag_leb_put(s, 0, 128)
+    assert_eq(r2.ok, 1)
+    assert_eq(r2.next_pos, 2)
+    let g2: LebRes = sdag_leb_get(s, 0)
+    assert_eq(g2.ok, 1)
+    assert_eq(g2.val, 128)
+    assert_eq(g2.next_pos, 2)
+
+    let r3: LebRes = sdag_leb_put(s, 0, 16384)
+    assert_eq(r3.ok, 1)
+    assert_eq(r3.next_pos, 3)
+    let g3: LebRes = sdag_leb_get(s, 0)
+    assert_eq(g3.ok, 1)
+    assert_eq(g3.val, 16384)
+    assert_eq(g3.next_pos, 3)
+
+    let r4: LebRes = sdag_leb_put(s, 0, 0xFFFFFFFFFFFFFFFF)
+    assert_eq(r4.ok, 1)
+    assert_eq(r4.next_pos, 10)
+    let g4: LebRes = sdag_leb_get(s, 0)
+    assert_eq(g4.ok, 1)
+    assert_eq(g4.val, 0xFFFFFFFFFFFFFFFF)
+    assert_eq(g4.next_pos, 10)
+
+    let mut tiny: Slice<u8> = slice_of(buf, 1)
+    let oob: LebRes = sdag_leb_put(tiny, 0, 16384)
+    assert_eq(oob.ok, 0)
+    let goob: LebRes = sdag_leb_get(tiny, 1)
+    assert_eq(goob.ok, 0)
+}
+
+test "fnv1a64_and_crc32_kat" {
+    let mut buf: Arena<64>
+    let mut empty: Slice<u8> = slice_of(buf, 0)
+    assert_eq(sdag_crc32_ieee(empty), 0)
+    assert_eq(sdag_fnv1a64(empty), 0xCBF29CE484222325)
+
+    let mut s_sdgr: Slice<u8> = slice_of(buf, 4)
+    s_sdgr[0] = 0x53
+    s_sdgr[1] = 0x44
+    s_sdgr[2] = 0x47
+    s_sdgr[3] = 0x52
+    assert_eq(sdag_fnv1a64(s_sdgr), 0x37AB912431BEC707)
+
+    let mut s_digits: Slice<u8> = slice_of(buf, 9)
+    step(9) i {
+        s_digits[i] = 0x31 wrap+ i
+    }
+    assert_eq(sdag_crc32_ieee(s_digits), 0xCBF43926)
+}
+
+test "header_write_verify_and_corrupt" {
+    let mut buf: Arena<256>
+    let mut s: Slice<u8> = slice_of(buf, 80)
+    step(16) i {
+        s[64 wrap+ i] = (i wrap* 13) wrap+ 7
+    }
+    let pay: Slice<u8> = subslice(s, 64, 16)
+    let crc: u64 = sdag_crc32_ieee(pay)
+    let h: SdagHdr = SdagHdr {
+        magic: 0x43474453,
+        version: 1,
+        flags: 3,
+        skel_count: 1,
+        slot_count: 0,
+        sym_bytes: 0,
+        fn_count: 1,
+        skel_hash: 0x1122334455667788,
+        slot_hash: 0x99AABBCCDDEEFF00,
+        pod_abi_hash: 0xCAFEBABEDEADBEEF,
+        total_payload_bytes: 16,
+        checksum_crc32: crc,
+        reserved: 0,
+    }
+    assert_eq(sdag_write_hdr(s, h), 1)
+    let chk: HdrCheck = sdag_verify_hdr(s, 80)
+    assert_eq(chk.ok, 1)
+    assert_eq(chk.magic_kind, 2)
+    assert_eq(chk.skel_count, 1)
+    assert_eq(chk.fn_count, 1)
+    assert_eq(chk.payload_bytes, 16)
+    assert_eq(chk.crc32, crc)
+
+    s[64] = s[64] ^ 1
+    let bad: HdrCheck = sdag_verify_hdr(s, 80)
+    assert_eq(bad.ok, 0)
+}

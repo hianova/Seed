@@ -1,0 +1,69 @@
+namespace std_jet2
+
+// Pure .seed Ring-0 2-Jet manifold substrate replacing core combinators of flow.h.
+// Zero heap, zero FPU/SIMD, zero hardware division, exact Scaled<-16> algebra.
+
+pub cell64 FlowCell64 {
+    j0: Scaled<i64, -16>
+    j1: Scaled<i64, -16>
+    j2: Scaled<i64, -16>
+    phase: i64
+    bound_lo: Scaled<i64, -16>
+    bound_hi: Scaled<i64, -16>
+    epoch: u64
+    flags: u64
+}
+
+pub fn jet2_clamp_sym(v: i64, lim: i64) needs [Magic(4)] -> i64 {
+    let neg_lim = 0 wrap- lim
+    if v > lim { lim } else if v < neg_lim { neg_lim } else { v }
+}
+
+pub fn jet2_odd_sym_round(x: i64, sh: u64) -> i64 {
+    sym_shr(x, sh)
+}
+
+pub fn jet2_predict_j0(j0: Scaled<i64, -16>, j1: Scaled<i64, -16>, dt: Scaled<i64, -16>)
+    -> Scaled<i64, -16> {
+    j0 wrap+ mul_shr(j1, dt, 16)
+}
+
+pub fn jet2_predict_j0_full(j0: Scaled<i64, -16>, j1: Scaled<i64, -16>, j2: Scaled<i64, -16>,
+                            dt: Scaled<i64, -16>) -> Scaled<i64, -16> {
+    let half: Scaled<i64, -16> = 32768
+    let v1 = mul_shr(j1, dt, 16)
+    let dt2 = mul_shr(dt, dt, 16)
+    let dt2_half = mul_shr(dt2, half, 16)
+    let v2 = mul_shr(j2, dt2_half, 16)
+    j0 wrap+ v1 wrap+ v2
+}
+
+pub fn jet2_step_cell(mut c: FlowCell64, dt: Scaled<i64, -16>) needs [Magic(4)] -> i64 {
+    let next_j0 = jet2_predict_j0_full(c.j0, c.j1, c.j2, dt)
+    let next_j1 = c.j1 wrap+ mul_shr(c.j2, dt, 16)
+    let clamped = if next_j0 < c.bound_lo { c.bound_lo }
+                  else if next_j0 > c.bound_hi { c.bound_hi }
+                  else { next_j0 }
+    c.j0 = clamped
+    c.j1 = next_j1
+    c.epoch = c.epoch wrap+ 1
+    clamped
+}
+
+pub fn jet2_isqrt64(x: u64) needs [Magic(64)] -> u64 {
+    let mut root: u64 = 0
+    let mut rem: u64 = 0
+    let mut n: u64 = x
+    step(32) i {
+        let top2 = (n >> 62) & 3
+        n = n << 2
+        rem = (rem << 2) | top2
+        let trial = (root << 2) | 1
+        root = root << 1
+        if rem >= trial {
+            rem = rem wrap- trial
+            root = root | 1
+        }
+    }
+    root
+}

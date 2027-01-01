@@ -1,0 +1,32 @@
+namespace poc_luna1849
+
+// Deterministic zero-float double-entry ledger step in Seed (Luna 1849 PoC)
+// Invariant: delta_player + delta_corp == 0 (conservation of credits)
+
+pub cell64 LedgerState64 {
+    player_cash: Scaled<i64, -8>
+    corp_capital: Scaled<i64, -8>
+    amm_pool_a: Scaled<i64, -8>
+    amm_pool_b: Scaled<i64, -8>
+    day: u32
+    tx_count: u32
+    no_arb_margin: Scaled<i64, -8>
+    flags: u64
+    pad: Vector<u8, 8>
+}
+
+pub fn ledger_transfer_player(player_cash: i64, amount: i64) -> i64 {
+    player_cash wrap+ amount
+}
+
+pub fn ledger_transfer_corp(corp_capital: i64, amount: i64) -> i64 {
+    corp_capital wrap- amount
+}
+
+pub fn ledger_balance_sum(player_cash: i64, corp_capital: i64) -> i64 {
+    player_cash wrap+ corp_capital
+}
+
+pub fn ledger_no_arb_ok(pool_a: i64, pool_b: i64, min_k: i64) needs [Magic(2)] -> i64 {
+    if (pool_a wrap* pool_b) > min_k { 1 } else { 0 }
+}

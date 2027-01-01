@@ -1,0 +1,35 @@
+namespace selfhost_seed_mini
+
+// Self-hosting mini Seed compiler core (written in Seed, compiled by Seed!)
+// Computes deterministic alpha-invariant SDAG FNV-1a-64 hash step,
+// enforces banned-op gate (rejects division/null/float tokens), and
+// returns the canonicalized Ring-0 codegen tag.
+
+pub fn fnv_step(h: u64, byte: u64) -> u64 {
+    (h ^ byte) wrap* 0x00000100000001B3
+}
+
+pub fn zigzag_enc(v: i64) -> u64 {
+    (v << 1) ^ (0 wrap- (ashr(v, 63) & 1))
+}
+
+pub fn is_banned_byte(b: u64) -> u64 {
+    // Reject '/' (47), '\'' (39), '#' (35) in Layer 0/1 source
+    if b == 47 || b == 39 || b == 35 { 1 } else { 0 }
+}
+
+pub fn emit_tag_hash(op: u64, a: u64, b: u64) -> u64 {
+    fnv_step(fnv_step(fnv_step(0xCBF29CE484222325, op), a), b)
+}
+
+pub fn check_magic_ok(used: u64, cap: u64) needs [Magic(2)] -> u64 {
+    if used <= cap { 1 } else { 0 }
+}
+
+pub fn check_cell64_ok(byte_size: u64) needs [Magic(2)] -> u64 {
+    if byte_size == 64 { 1 } else { 0 }
+}
+
+pub fn mux_ct(cond: Secret<i64>, t: i64) -> Secret<i64> {
+    mux(cond, t)
+}

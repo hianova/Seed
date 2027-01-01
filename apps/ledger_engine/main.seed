@@ -1,0 +1,75 @@
+namespace ledger_engine
+
+provide "amm.seed"
+provide "receipt.seed"
+
+// Standalone multi-module Zero-Float Double-Entry Exchange & Receipt Engine.
+
+pub fn ledger_verify_leg(amount_in: i64, kind: u64, rate_q16: i64) needs [Magic(12)] -> u64 {
+    let q = amm_quote_swap(amount_in, kind, rate_q16)
+    if q.ok == 0 {
+        0
+    } else {
+        let net_in = sub_wrap(amount_in, q.fee)
+        let d_player_quote = 0 wrap- amount_in
+        let quote_ok = receipt_three_way_ok(d_player_quote, net_in, q.fee)
+        let d_vault_base = 0 wrap- q.out_amount
+        let base_ok = receipt_double_entry_ok(q.out_amount, d_vault_base)
+        let fee_ok = if q.fee >= 0 { 1 } else { 0 }
+        let out_ok = if q.out_amount >= 0 { 1 } else { 0 }
+        if (quote_ok == 1) && (base_ok == 1) && (fee_ok == 1) && (out_ok == 1) {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+pub fn main() needs [Magic(48)] -> u64 {
+    let mkt = ledger_verify_leg(1000000, 0, 65536)
+    let lim = ledger_verify_leg(1000000, 1, 65536)
+    let reb = ledger_verify_leg(1000000, 2, 65536)
+    let bad = amm_quote_ok(1000000, 9, 65536)
+    let bad_ok = if bad == 0 { 1 } else { 0 }
+    ((mkt wrap+ lim) wrap+ reb) wrap+ bad_ok
+}
+
+test "amm_order_kind_routing" {
+    assert_eq(amm_quote_ok(1000000, 0, 65536), 1)
+    assert_eq(amm_quote_ok(1000000, 1, 65536), 1)
+    assert_eq(amm_quote_ok(1000000, 2, 65536), 1)
+    assert_eq(amm_quote_ok(1000000, 9, 65536), 0)
+    assert_eq(amm_quote_fee(1000000, 2, 65536), 0)
+    assert_eq(amm_quote_out(1000000, 9, 65536), 0)
+    assert_eq(amm_quote_ok(0, 0, 65536), 0)
+    assert_eq(amm_quote_ok(1000000, 0, 0), 0)
+}
+
+test "double_entry_conservation_and_main" {
+    assert_eq(ledger_verify_leg(1000000, 0, 65536), 1)
+    assert_eq(ledger_verify_leg(1000000, 1, 65536), 1)
+    assert_eq(ledger_verify_leg(1000000, 2, 65536), 1)
+    assert_eq(receipt_double_entry_ok(500, -500), 1)
+    assert_eq(receipt_double_entry_ok(500, -499), 0)
+    assert_eq(receipt_three_way_ok(-1000, 997, 3), 1)
+    assert_eq(main(), 4)
+}
+
+property "double_entry_zero_sum" (amount_in: i64, kind_raw: u64) {
+    let amt = amount_in & 0xFFFF
+    let q = amm_quote_swap(amt, kind_raw & 3, 65536)
+    let net_in = sub_wrap(amt, q.fee)
+    let conserved = if q.ok == 1 {
+        receipt_three_way_ok(0 wrap- amt, net_in, q.fee)
+    } else {
+        1
+    }
+    assert_eq(conserved, 1)
+}
+
+property "fees_are_non_negative" (amount_in: i64, kind_raw: u64) {
+    let amt = amount_in & 0xFFFFF
+    let q = amm_quote_swap(amt, kind_raw & 3, 65536)
+    let ok_fee = if q.fee >= 0 { 1 } else { 0 }
+    assert_eq(ok_fee, 1)
+}

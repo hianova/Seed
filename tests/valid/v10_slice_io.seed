@@ -1,0 +1,55 @@
+namespace v10_slice_io
+
+pub fn store_and_load_u32(mut dst: Slice<u8>, off: u64, val: u64) -> u64 {
+    let w: u64 = slice_store_u32_le(dst, off, val)
+    let r: u64 = slice_load_u32_le(dst, off)
+    if w == 4 { r } else { 0 }
+}
+
+pub fn copy_and_load_u64(mut dst: Slice<u8>, src: Slice<u8>, len: u64) -> u64 {
+    let n: u64 = slice_copy(dst, 0, src, 0, len)
+    if n >= 8 { slice_load_u64_le(dst, 0) } else { 0 }
+}
+
+pub fn copy_clamped(mut dst: Slice<u8>, dst_off: u64, src: Slice<u8>, src_off: u64, len: u64) -> u64 {
+    slice_copy(dst, dst_off, src, src_off, len)
+}
+
+pub fn classify_mode(mode: u64) -> u64 {
+    match mode {
+        0 => 10,
+        1 => 23,
+        2 => 37,
+        3 => 41,
+        4 => 59,
+        _ => 99,
+    }
+}
+
+pub fn host_echo_len(mut buf: Slice<u8>) needs [HostIO] -> u64 {
+    let n: u64 = host_stdin_read(buf)
+    if n > 0 { host_stdout_write(subslice(buf, 0, n)) } else { 0 }
+}
+
+test "v10_slice_batch_ops_and_bounds" {
+    let mut a: Arena<16>
+    let mut b: Arena<16>
+    let mut sa: Slice<u8> = slice_of(a, 16)
+    let mut sb: Slice<u8> = slice_of(b, 16)
+
+    assert_eq(slice_store_u32_le(sa, 0, 0x04030201), 4)
+    assert_eq(slice_store_u32_le(sa, 4, 0x08070605), 4)
+    assert_eq(slice_store_u32_le(sa, 14, 0xDEADBEEF), 0)
+    assert_eq(slice_load_u32_le(sa, 0), 0x04030201)
+    assert_eq(slice_load_u32_le(sa, 13), 0)
+    assert_eq(slice_load_u64_le(sa, 0), 0x0807060504030201)
+    assert_eq(slice_load_u64_le(sa, 10), 0)
+
+    assert_eq(store_and_load_u32(sa, 8, 0xCAFEBABE), 0xCAFEBABE)
+    assert_eq(copy_and_load_u64(sb, sa, 16), 0x0807060504030201)
+    assert_eq(slice_load_u32_le(sb, 8), 0xCAFEBABE)
+    assert_eq(copy_clamped(sb, 12, sa, 0, 16), 4)
+    assert_eq(slice_load_u32_le(sb, 12), 0x04030201)
+    assert_eq(classify_mode(3), 41)
+    assert_eq(classify_mode(7), 99)
+}

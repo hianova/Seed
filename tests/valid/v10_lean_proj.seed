@@ -1,0 +1,32 @@
+namespace v10_lean_proj
+
+pub fn bounded_sum_where(lim: u64, stop_at: u64) -> u64 {
+    let mut acc: u64 = 0
+    step(64, lim) i where acc < stop_at {
+        acc = acc wrap+ i wrap+ 1
+    }
+    acc
+}
+
+pub fn slice_header_u32(src: Slice<u8>, off: u64) -> u64 {
+    let n: u64 = slice_len(src)
+    let sub: Slice<u8> = subslice(src, off, 8)
+    let b0: u64 = sub[0]
+    let w: u64 = slice_load_u32_le(sub, 0)
+    if n > off { w wrap+ b0 } else { 0 }
+}
+
+pub fn arena_slice_roundtrip(x: u64) -> u64 {
+    let mut arena: Arena<16>
+    let mut buf: Slice<u8> = slice_of(arena, 8)
+    buf[0] = x
+    buf[1] = 2
+    let first: u64 = buf[0]
+    let second: u64 = buf[1]
+    first wrap+ second
+}
+
+test "v10_lean_proj_sanity" {
+    assert_eq(bounded_sum_where(10, 6), 6)
+    assert_eq(arena_slice_roundtrip(40), 42)
+}

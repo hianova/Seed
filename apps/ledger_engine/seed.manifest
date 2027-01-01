@@ -1,0 +1,6 @@
+name=ledger_engine
+version=0.6.0
+caps=pure
+dep types types.seed 0xC6BC3CB19752C67C pure
+dep amm amm.seed 0x3C741775E641ABE1 pure
+dep receipt receipt.seed 0xCA584E119B8D9E7A pure

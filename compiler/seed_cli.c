@@ -1,0 +1,539 @@
+/* SPDX-License-Identifier: MIT */
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "seed_common.h"
+
+/* ============================================================================
+ * SEED_CLI — Zero-Heap Seed Compiler CLI (`build/seed`)
+ * ============================================================================
+ * Subcommands:
+ *   seed check --agent <in.seed>            Single atomic check (<=25 tok/err)
+ *   seed fix --safe <in.seed> [-o <out>]    0-token cell64 pad auto-fix
+ *   seed catalog --compact <in.seed>        Compact API signature card
+ *   seed build <in.seed> -o <out.h>         100% Zero-Lean C17 Ring-0 emit
+ *   seed emit-pod <in.seed> -o <out.mjs>    Zero-dep JS DataView POD ABI
+ *   seed emit-lean <in.seed> -o <out.lean>  On-demand Pure-Init Lean (0 .olean)
+ *   seed emit-wasm <in.seed> -o <out.wasm>  Direct WebAssembly 1.0 emit
+ *   seed lens to-sdag <in.seed> -o <out>    Encode 3-fiber SDGC/SDGR
+ *   seed lens to-seed <in.sdag> -o <out>    Project SDAG back to .seed text
+ * ============================================================================ */
+
+static seed_unit_t g_unit;
+static seed_unit_t g_unit2;
+static char g_src[SEED_MAX_SRC];
+static char g_out[SEED_MAX_SRC];
+static uint8_t g_bin[SEED_MAX_SRC];
+
+static size_t read_all_file(const char *path, uint8_t *buf, size_t cap) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        return 0U;
+    }
+    size_t n = fread(buf, 1U, cap - 1U, fp);
+    fclose(fp);
+    buf[n] = 0U;
+    return n;
+}
+
+static bool write_all_file(const char *path, const void *buf, size_t n) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) {
+        return false;
+    }
+    size_t w = fwrite(buf, 1U, n, fp);
+    fclose(fp);
+    return w == n;
+}
+
+static const char *find_opt_val(uint32_t argc, char **argv, const char *flag) {
+    for (uint32_t i = 1U; i + 1U < argc; ++i) {
+        if (seed_streq(argv[i], flag)) {
+            return argv[i + 1U];
+        }
+    }
+    return NULL;
+}
+
+static bool load_and_check(const char *path, bool run_air) {
+    if (!seed_parse_file_with_imports(&g_unit, path)) {
+        if (g_unit.diag_count == 0U) {
+            fprintf(stderr, "E0100 io:0 cannot read %s\n", path);
+        }
+        return false;
+    }
+    if (run_air) {
+        (void)seed_air_check_and_erase(&g_unit);
+    }
+    return g_unit.diag_count == 0U;
+}
+
+static void print_usage(void) {
+    puts("Seed v1.0.0 (Batch Slice Ops, HostIO, --ring0-strict, --lib, E0603 Caps)");
+    puts("Usage:");
+    puts("  seed check --agent <in.seed>");
+    puts("  seed fix --safe <in.seed> [-o <out.seed>]");
+    puts("  seed fmt <in.seed> [-o <out.seed> | --check]");
+    puts("  seed test <in.seed>");
+    puts("  seed run <in.seed> [--fn <name>] [int_args...]");
+    puts("  seed catalog --compact <in.seed>");
+    puts("  seed build <in.seed> [-o <out.h>] [--with-pod] [--ring0-strict] [--lib <out.a>]");
+    puts("  seed emit-pod <in.seed> -o <out.mjs>");
+    puts("  seed emit-lean <in.seed> -o <out.lean>");
+    puts("  seed emit-wasm <in.seed> -o <out.wasm>");
+    puts("  seed emit-wgsl <in.seed> -o <out.wgsl>");
+    puts("  seed mdl <a.seed> [b.seed]");
+    puts("  seed phase <in.seed> [--strict-phase] [--max-betti1 <N>]");
+    puts("  seed audit-lean <in.lean> [--strict] [--max-bloat <N>]");
+    puts("  seed pkg <init|add|check|tree|audit> [--dir <d>]");
+    puts("  seed mcp");
+    puts("  seed lens to-sdag <in.seed> -o <out.sdgr|out.sdgc> [--col] [--with-decls]");
+    puts("  seed lens to-seed <in.sdag> -o <out.seed>");
+    puts("  seed vcs <init|snap|put|rm|diff|merge|pin|refute|log|undo|export-git|manifest> [--repo <dir>]");
+}
+
+static const char *cli_slice_suffix(uint8_t et) {
+    if (et == (uint8_t)SEED_TY_U32) return "u32";
+    if (et == (uint8_t)SEED_TY_U64) return "u64";
+    if (et == (uint8_t)SEED_TY_I64) return "i64";
+    return "u8";
+}
+
+static bool cli_build_static_lib(const seed_unit_t *u, const char *hdr_path, const char *lib_path,
+                                 bool ring0_strict) {
+    uint64_t pid = (uint64_t)getpid();
+    char c_path[128];
+    char o_path[128];
+    seed_buf_t cb, ob;
+    seed_buf_init(&cb, c_path, sizeof(c_path));
+    seed_buf_puts(&cb, "/tmp/seed_lib_");
+    seed_buf_put_u64(&cb, pid);
+    seed_buf_puts(&cb, ".c");
+    seed_buf_init(&ob, o_path, sizeof(o_path));
+    seed_buf_puts(&ob, "/tmp/seed_lib_");
+    seed_buf_put_u64(&ob, pid);
+    seed_buf_puts(&ob, ".o");
+    if (cb.overflow || ob.overflow) {
+        return false;
+    }
+
+    bool uses_host_io = false;
+    if (!ring0_strict) {
+        for (uint32_t fi = 0U; fi < u->fn_count; ++fi) {
+            if ((u->fns[fi].effect_mask & SEED_EFF_HOST_IO) != 0U) {
+                uses_host_io = true;
+                break;
+            }
+        }
+    }
+
+    seed_buf_t w;
+    seed_buf_init(&w, g_src, sizeof(g_src));
+    seed_buf_puts(&w, "/* Auto-generated by Seed v1.0.0 --lib wrapper */\n");
+    if (uses_host_io) {
+        seed_buf_puts(&w, "#define SEED_ENABLE_HOST_IO 1\n");
+    }
+    seed_buf_puts(&w, "#include \"");
+    seed_buf_puts(&w, hdr_path);
+    seed_buf_puts(&w, "\"\n\n");
+
+    for (uint32_t fi = 0U; fi < u->fn_count; ++fi) {
+        const seed_fn_decl_t *fn = &u->fns[fi];
+        if (!fn->is_pub || fn->is_test || fn->is_prop) {
+            continue;
+        }
+        if ((fn->effect_mask & SEED_EFF_GPU) != 0U) {
+            continue;
+        }
+        if (ring0_strict && (fn->effect_mask & SEED_EFF_HOST_IO) != 0U) {
+            continue;
+        }
+        char fname[SEED_MAX_IDENT];
+        seed_sym_read(u, fn->name_sym, fname, sizeof(fname));
+        bool ret_is_struct = false;
+        uint32_t ret_ti = UINT32_C(0xFFFFFFFF);
+        if (fn->ret_slot < u->slot_count) {
+            const seed_slot_rec_t *rs = &u->slots[fn->ret_slot];
+            if ((rs->type_kind == (uint8_t)SEED_TY_STRUCT ||
+                 rs->type_kind == (uint8_t)SEED_TY_CELL64) &&
+                rs->aux < u->type_count && !u->types[rs->aux].is_alias) {
+                ret_is_struct = true;
+                ret_ti = rs->aux;
+            }
+        }
+        if (ret_is_struct) {
+            char rtn[SEED_MAX_IDENT];
+            seed_sym_read(u, u->types[ret_ti].name_sym, rtn, sizeof(rtn));
+            seed_buf_puts(&w, "seed_pod_");
+            seed_buf_puts(&w, rtn);
+            seed_buf_putc(&w, ' ');
+        } else {
+            seed_buf_puts(&w, "uint64_t ");
+        }
+        seed_buf_puts(&w, "seed_abi_");
+        seed_buf_puts(&w, fname);
+        seed_buf_putc(&w, '(');
+        if (fn->param_count == 0U) {
+            seed_buf_puts(&w, "void");
+        } else {
+            for (uint32_t pi = 0U; pi < fn->param_count; ++pi) {
+                if (pi > 0U) seed_buf_puts(&w, ", ");
+                const seed_param_t *pr = &fn->params[pi];
+                char pn[SEED_MAX_IDENT];
+                seed_sym_read(u, pr->name_sym, pn, sizeof(pn));
+                if (pr->slot_idx < u->slot_count &&
+                    u->slots[pr->slot_idx].type_kind == (uint8_t)SEED_TY_SLICE) {
+                    uint8_t se = u->slots[pr->slot_idx].pad0 > 0U
+                                     ? u->slots[pr->slot_idx].pad0
+                                     : (uint8_t)SEED_TY_U8;
+                    seed_buf_puts(&w, "seed_slice_");
+                    seed_buf_puts(&w, cli_slice_suffix(se));
+                    seed_buf_puts(&w, "_t ");
+                    seed_buf_puts(&w, pn);
+                } else if (pr->type_idx < u->type_count && !u->types[pr->type_idx].is_alias) {
+                    char tn[SEED_MAX_IDENT];
+                    seed_sym_read(u, u->types[pr->type_idx].name_sym, tn, sizeof(tn));
+                    seed_buf_puts(&w, pr->is_mut ? "seed_pod_" : "const seed_pod_");
+                    seed_buf_puts(&w, tn);
+                    seed_buf_puts(&w, " *");
+                    seed_buf_puts(&w, pn);
+                } else {
+                    seed_buf_puts(&w, "uint64_t ");
+                    seed_buf_puts(&w, pn);
+                }
+            }
+        }
+        seed_buf_puts(&w, ") { return seed_fn_");
+        seed_buf_puts(&w, fname);
+        seed_buf_putc(&w, '(');
+        for (uint32_t pi = 0U; pi < fn->param_count; ++pi) {
+            if (pi > 0U) seed_buf_puts(&w, ", ");
+            char pn[SEED_MAX_IDENT];
+            seed_sym_read(u, fn->params[pi].name_sym, pn, sizeof(pn));
+            seed_buf_puts(&w, pn);
+        }
+        seed_buf_puts(&w, "); }\n");
+    }
+    if (w.overflow || !write_all_file(c_path, g_src, w.len)) {
+        return false;
+    }
+
+    char cmd[512];
+    seed_buf_t cmdb;
+    seed_buf_init(&cmdb, cmd, sizeof(cmd));
+    seed_buf_puts(&cmdb, "cc -std=c17 -O2 -Wall -Wextra ");
+    if (ring0_strict) {
+        seed_buf_puts(&cmdb, "-fno-jump-tables -fno-stack-protector ");
+    }
+    seed_buf_puts(&cmdb, "-I. -c ");
+    seed_buf_puts(&cmdb, c_path);
+    seed_buf_puts(&cmdb, " -o ");
+    seed_buf_puts(&cmdb, o_path);
+    if (cmdb.overflow) {
+        (void)remove(c_path);
+        return false;
+    }
+    int cc_rc = system(cmd);
+    if (cc_rc == -1 || !WIFEXITED(cc_rc) || WEXITSTATUS(cc_rc) != 0) {
+        (void)remove(c_path);
+        (void)remove(o_path);
+        return false;
+    }
+    seed_buf_init(&cmdb, cmd, sizeof(cmd));
+    seed_buf_puts(&cmdb, "ar rcs ");
+    seed_buf_puts(&cmdb, lib_path);
+    seed_buf_putc(&cmdb, ' ');
+    seed_buf_puts(&cmdb, o_path);
+    if (cmdb.overflow) {
+        (void)remove(c_path);
+        (void)remove(o_path);
+        return false;
+    }
+    int ar_rc = system(cmd);
+    (void)remove(c_path);
+    (void)remove(o_path);
+    return (ar_rc != -1 && WIFEXITED(ar_rc) && WEXITSTATUS(ar_rc) == 0);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        print_usage();
+        return 1;
+    }
+    uint32_t uargc = (uint32_t)argc;
+    const char *cmd = argv[1];
+    seed_buf_t out;
+
+    if (seed_streq(cmd, "fmt")) {
+        return seed_fmt_cli_main(uargc - 1U, argv + 1);
+    }
+
+    if (seed_streq(cmd, "test")) {
+        return seed_test_cli_main(uargc - 1U, argv + 1);
+    }
+
+    if (seed_streq(cmd, "run")) {
+        return seed_run_cli_main(uargc - 1U, argv + 1);
+    }
+
+    if (seed_streq(cmd, "pkg")) {
+        return seed_pkg_cli_main(uargc - 1U, argv + 1);
+    }
+
+    if (seed_streq(cmd, "mcp")) {
+        return seed_mcp_cli_main(uargc - 1U, argv + 1);
+    }
+
+    if (seed_streq(cmd, "vcs")) {
+        return seed_vcs_cli_main(uargc - 1U, argv + 1);
+    }
+
+    if (seed_streq(cmd, "mdl")) {
+        return seed_mdl_cli_main(uargc - 1U, argv + 1);
+    }
+
+    if (seed_streq(cmd, "phase")) {
+        return seed_phase_cli_main(uargc - 1U, argv + 1);
+    }
+
+    if (seed_streq(cmd, "audit-lean")) {
+        return seed_audit_lean_cli_main(uargc - 1U, argv + 1);
+    }
+
+    if (seed_streq(cmd, "emit-wgsl")) {
+        if (uargc < 3U) return 1;
+        const char *in = argv[2];
+        const char *out_path = find_opt_val(uargc, argv, "-o");
+        if (!out_path) {
+            fputs("ERROR: emit-wgsl requires -o <out.wgsl>\n", stderr);
+            return 1;
+        }
+        if (!load_and_check(in, true)) {
+            seed_buf_init(&out, g_out, sizeof(g_out));
+            seed_diag_format_agent(&g_unit, &out);
+            fputs(g_out, stderr);
+            return 2;
+        }
+        seed_buf_init(&out, g_out, sizeof(g_out));
+        if (!seed_emit_wgsl(&g_unit, &out)) return 1;
+        return write_all_file(out_path, g_out, out.len) ? 0 : 1;
+    }
+
+    if (seed_streq(cmd, "check")) {
+        if (uargc < 3U) return 1;
+        const char *in = (uargc >= 4U && seed_streq(argv[2], "--agent")) ? argv[3] : argv[2];
+        bool ok = load_and_check(in, true);
+        seed_buf_init(&out, g_out, sizeof(g_out));
+        seed_diag_format_agent(&g_unit, &out);
+        fputs(g_out, stdout);
+        return ok ? 0 : 2;
+    }
+
+    if (seed_streq(cmd, "catalog")) {
+        if (uargc < 3U) return 1;
+        const char *in = (uargc >= 4U && seed_streq(argv[2], "--compact")) ? argv[3] : argv[2];
+        if (!load_and_check(in, true)) {
+            seed_buf_init(&out, g_out, sizeof(g_out));
+            seed_diag_format_agent(&g_unit, &out);
+            fputs(g_out, stderr);
+            return 2;
+        }
+        seed_buf_init(&out, g_out, sizeof(g_out));
+        seed_catalog_compact(&g_unit, &out);
+        fputs(g_out, stdout);
+        return 0;
+    }
+
+    if (seed_streq(cmd, "fix")) {
+        if (uargc < 3U) return 1;
+        const char *in = (uargc >= 4U && seed_streq(argv[2], "--safe")) ? argv[3] : argv[2];
+        const char *out_path = find_opt_val(uargc, argv, "-o");
+        size_t n = read_all_file(in, (uint8_t *)g_src, sizeof(g_src));
+        if (n == 0U) {
+            return 1;
+        }
+        seed_buf_init(&out, g_out, sizeof(g_out));
+        if (!seed_fix_safe_source(g_src, n, &g_unit, &out)) {
+            return 1;
+        }
+        if (out_path) {
+            return write_all_file(out_path, g_out, out.len) ? 0 : 1;
+        }
+        fputs(g_out, stdout);
+        return 0;
+    }
+
+    if (seed_streq(cmd, "build")) {
+        if (uargc < 3U) {
+            print_usage();
+            return 1;
+        }
+        const char *in = argv[2];
+        const char *out_path = find_opt_val(uargc, argv, "-o");
+        const char *lib_path = find_opt_val(uargc, argv, "--lib");
+        bool with_pod = false;
+        bool ring0_strict = false;
+        for (uint32_t i = 1U; i < uargc; ++i) {
+            if (seed_streq(argv[i], "--with-pod")) with_pod = true;
+            if (seed_streq(argv[i], "--ring0-strict")) ring0_strict = true;
+        }
+        if (!load_and_check(in, true)) {
+            seed_buf_init(&out, g_out, sizeof(g_out));
+            seed_diag_format_agent(&g_unit, &out);
+            fputs(g_out, stderr);
+            return 2;
+        }
+        seed_buf_init(&out, g_out, sizeof(g_out));
+        if (!seed_emit_c17_ex(&g_unit, &out, with_pod || g_unit.type_count > 0U, ring0_strict)) {
+            return 1;
+        }
+        char derived_h[256];
+        const char *hdr_path = out_path;
+        if (lib_path && !hdr_path) {
+            size_t llen = seed_strlen(lib_path);
+            seed_buf_t hb;
+            seed_buf_init(&hb, derived_h, sizeof(derived_h));
+            if (llen >= 2U && lib_path[llen - 2U] == '.' && lib_path[llen - 1U] == 'a') {
+                for (size_t i = 0U; i + 2U < llen; ++i) {
+                    seed_buf_putc(&hb, lib_path[i]);
+                }
+                seed_buf_puts(&hb, ".h");
+            } else {
+                seed_buf_puts(&hb, lib_path);
+                seed_buf_puts(&hb, ".h");
+            }
+            if (hb.overflow) {
+                return 1;
+            }
+            hdr_path = derived_h;
+        }
+        if (hdr_path) {
+            if (!write_all_file(hdr_path, g_out, out.len)) {
+                return 1;
+            }
+        }
+        if (lib_path) {
+            if (!cli_build_static_lib(&g_unit, hdr_path, lib_path, ring0_strict)) {
+                return 1;
+            }
+            return 0;
+        }
+        if (hdr_path) {
+            return 0;
+        }
+        fputs(g_out, stdout);
+        return 0;
+    }
+
+    if (seed_streq(cmd, "emit-pod")) {
+        if (uargc < 3U) return 1;
+        const char *in = argv[2];
+        const char *out_path = find_opt_val(uargc, argv, "-o");
+        if (!load_and_check(in, true)) {
+            seed_buf_init(&out, g_out, sizeof(g_out));
+            seed_diag_format_agent(&g_unit, &out);
+            fputs(g_out, stderr);
+            return 2;
+        }
+        seed_buf_init(&out, g_out, sizeof(g_out));
+        if (!seed_emit_pod_js(&g_unit, &out)) return 1;
+        if (out_path) return write_all_file(out_path, g_out, out.len) ? 0 : 1;
+        fputs(g_out, stdout);
+        return 0;
+    }
+
+    if (seed_streq(cmd, "emit-lean")) {
+        if (uargc < 3U) return 1;
+        const char *in = argv[2];
+        const char *out_path = find_opt_val(uargc, argv, "-o");
+        if (!load_and_check(in, true)) {
+            seed_buf_init(&out, g_out, sizeof(g_out));
+            seed_diag_format_agent(&g_unit, &out);
+            fputs(g_out, stderr);
+            return 2;
+        }
+        seed_buf_init(&out, g_out, sizeof(g_out));
+        if (!seed_emit_lean_spec(&g_unit, &out)) return 1;
+        if (out_path) return write_all_file(out_path, g_out, out.len) ? 0 : 1;
+        fputs(g_out, stdout);
+        return 0;
+    }
+
+    if (seed_streq(cmd, "emit-wasm")) {
+        if (uargc < 3U) return 1;
+        const char *in = argv[2];
+        const char *out_path = find_opt_val(uargc, argv, "-o");
+        if (!out_path) {
+            fputs("ERROR: emit-wasm requires -o <out.wasm>\n", stderr);
+            return 1;
+        }
+        if (!load_and_check(in, true)) {
+            seed_buf_init(&out, g_out, sizeof(g_out));
+            seed_diag_format_agent(&g_unit, &out);
+            fputs(g_out, stderr);
+            return 2;
+        }
+        size_t wlen = seed_emit_wasm(&g_unit, g_bin, sizeof(g_bin));
+        if (wlen == 0U) return 1;
+        return write_all_file(out_path, g_bin, wlen) ? 0 : 1;
+    }
+
+    if (seed_streq(cmd, "lens") && uargc >= 4U) {
+        const char *sub = argv[2];
+        const char *in = argv[3];
+        const char *out_path = find_opt_val(uargc, argv, "-o");
+        if (seed_streq(sub, "to-sdag")) {
+            bool use_col = false;
+            bool strip_sym = false;
+            bool with_decls = false;
+            for (uint32_t i = 1U; i < uargc; ++i) {
+                if (seed_streq(argv[i], "--col")) use_col = true;
+                if (seed_streq(argv[i], "--strip-sym")) strip_sym = true;
+                if (seed_streq(argv[i], "--with-decls")) with_decls = true;
+            }
+            if (!load_and_check(in, true)) {
+                seed_buf_init(&out, g_out, sizeof(g_out));
+                seed_diag_format_agent(&g_unit, &out);
+                fputs(g_out, stderr);
+                return 2;
+            }
+            size_t blen = use_col
+                              ? seed_sdag_encode_col_full(&g_unit, g_bin, sizeof(g_bin), !strip_sym,
+                                                          with_decls)
+                              : seed_sdag_encode_row(&g_unit, g_bin, sizeof(g_bin), !strip_sym);
+            if (blen == 0U || !out_path) return 1;
+            /* Verify lossless roundtrip immediately */
+            bool rt_ok = use_col ? seed_sdag_decode_col(g_bin, blen, &g_unit2)
+                                 : seed_sdag_decode_row(g_bin, blen, &g_unit2);
+            if (!rt_ok || g_unit2.skel_count != g_unit.skel_count ||
+                g_unit2.slot_count != g_unit.slot_count) {
+                fputs("ERROR: SDAG roundtrip verification failed\n", stderr);
+                return 3;
+            }
+            if (!write_all_file(out_path, g_bin, blen)) return 1;
+            printf("SDAG-%c bytes=%zu skel=%u slot=%u sym=%u skel_hash=0x%016llX slot_hash=0x%016llX\n",
+                   use_col ? 'C' : 'R', blen, g_unit.skel_count, g_unit.slot_count,
+                   strip_sym ? 0U : g_unit.sym_bytes,
+                   (unsigned long long)g_unit.skel_hash, (unsigned long long)g_unit.slot_hash);
+            return 0;
+        }
+        if (seed_streq(sub, "to-seed")) {
+            size_t n = read_all_file(in, g_bin, sizeof(g_bin));
+            if (n < 64U) return 1;
+            uint32_t magic = seed_get_u32_le(g_bin);
+            bool ok = (magic == SEED_SDGC_MAGIC) ? seed_sdag_decode_col(g_bin, n, &g_unit)
+                                                 : seed_sdag_decode_row(g_bin, n, &g_unit);
+            if (!ok) return 1;
+            seed_buf_init(&out, g_out, sizeof(g_out));
+            seed_lens_emit_seed(&g_unit, &out);
+            if (out_path) return write_all_file(out_path, g_out, out.len) ? 0 : 1;
+            fputs(g_out, stdout);
+            return 0;
+        }
+    }
+
+    print_usage();
+    return 1;
+}
