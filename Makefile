@@ -11,10 +11,11 @@ SEED_SRCS := compiler/seed_sdag.c compiler/seed_lens.c compiler/seed_air.c \
              compiler/seed_diag.c compiler/seed_emit_c17.c compiler/seed_emit_lean.c \
              compiler/seed_emit_wasm.c compiler/seed_emit_wgsl.c compiler/seed_mdl.c \
              compiler/seed_audit_lean.c compiler/seed_vcs.c compiler/seed_runner.c \
-             compiler/seed_pkg.c compiler/seed_mcp.c compiler/seed_cli.c
+             compiler/seed_pkg.c compiler/seed_mcp.c compiler/seed_synth.c \
+             compiler/seed_egraph.c compiler/seed_cli.c
 
 PREFIX ?= /usr/local
-.PHONY: all test test-vcs verify verify-v02 verify-v05 verify-v06 verify-v07 verify-v08 verify-v10 install poc selfhost selfhost-sdag clean
+.PHONY: all test test-vcs verify verify-v02 verify-v05 verify-v06 verify-v07 verify-v08 verify-v10 verify-v20 install poc selfhost selfhost-sdag clean
 
 all: $(BUILD)/seed $(BUILD)/gen_rs_tables $(BUILD)/riemann_verifier $(BUILD)/poc2_unified_sdag $(BUILD)/sound_epistemic_gen.h $(BUILD)/bloom_spatial_gen.h $(BUILD)/sdag_codec_gen.h
 
@@ -232,6 +233,35 @@ verify-v10: all test
 	$(LEAN) -DwarningAsError=true $(BUILD)/v10_lean_proj.lean
 	$(AUDITOR) lean --pure-init --no-olean --strict $(BUILD)/v10_lean_proj.lean
 	./$(BUILD)/seed audit-lean $(BUILD)/v10_lean_proj.lean --strict
+
+verify-v20: all test
+	@echo "=== v2.0 Pillar 1: seed synth + Auto-Synthesized Riemann-Siegel PoC-3 ==="
+	./$(BUILD)/seed synth poc/riemann_synth.smath -o $(BUILD)/riemann_synth.seed --lean-cert $(BUILD)/riemann_synth_cert.lean
+	./$(BUILD)/seed check --agent $(BUILD)/riemann_synth.seed
+	./$(BUILD)/seed test $(BUILD)/riemann_synth.seed
+	$(LEAN) -DwarningAsError=true $(BUILD)/riemann_synth_cert.lean
+	$(AUDITOR) lean --pure-init --no-olean --strict $(BUILD)/riemann_synth_cert.lean
+	./$(BUILD)/seed audit-lean $(BUILD)/riemann_synth_cert.lean --strict
+	./$(BUILD)/seed build poc/riemann_synth_bridge.seed -o $(BUILD)/riemann_synth_gen.h --with-pod
+	$(CC) $(CFLAGS) -DSEED_RIEMANN_GEN_HDR='"../build/riemann_synth_gen.h"' -ffreestanding -fno-builtin -mgeneral-regs-only -c poc/riemann_ring0.c -o $(BUILD)/riemann_synth_ring0.o
+	$(AUDITOR) asm --ring0-gate --no-path-leaks --strict $(BUILD)/riemann_synth_ring0.o
+	$(CC) $(CFLAGS) poc/riemann_host.c $(BUILD)/riemann_synth_ring0.o -o $(BUILD)/riemann_synth_verifier
+	./$(BUILD)/riemann_synth_verifier 10000
+	@echo "=== v2.0 Pillar 2: Zero-Heap SDAG E-Graph (MDL x Phase) ==="
+	./$(BUILD)/seed opt tests/valid/v20_egraph_opt.seed -o $(BUILD)/v20_egraph_out.seed --egraph --stats --lean-cert $(BUILD)/v20_egraph_cert.lean
+	./$(BUILD)/seed check --agent $(BUILD)/v20_egraph_out.seed
+	./$(BUILD)/seed test $(BUILD)/v20_egraph_out.seed
+	./$(BUILD)/seed phase $(BUILD)/v20_egraph_out.seed --strict-phase
+	$(LEAN) -DwarningAsError=true $(BUILD)/v20_egraph_cert.lean
+	$(AUDITOR) lean --pure-init --no-olean --strict $(BUILD)/v20_egraph_cert.lean
+	./$(BUILD)/seed audit-lean $(BUILD)/v20_egraph_cert.lean --strict
+	@echo "=== v2.0 Pillar 3: Finite Adelic CRT / RNS Arithmetic ==="
+	./$(BUILD)/seed check --agent std/core/adelic_crt.seed
+	./$(BUILD)/seed test std/core/adelic_crt.seed
+	./$(BUILD)/seed emit-wasm std/core/adelic_crt.seed -o $(BUILD)/adelic_crt.wasm
+	$(AUDITOR) wasm $(BUILD)/adelic_crt.wasm --ring0 --no-path-leaks --strict
+	./$(BUILD)/seed emit-wgsl std/core/adelic_crt.seed -o $(BUILD)/adelic_crt.wgsl
+	$(AUDITOR) gpu $(BUILD)/adelic_crt.wgsl --strict
 
 install: $(BUILD)/seed
 	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/seed/spec $(DESTDIR)$(PREFIX)/share/seed/std

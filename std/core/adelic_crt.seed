@@ -1,0 +1,201 @@
+namespace std_core_adelic_crt
+
+// Finite Adelic CRT / RNS Carry-Free Exact Arithmetic (~124-bit dynamic range).
+// Four pairwise-coprime shift-reducible prime slices:
+//   p0 = 2^31 - 1  = 2147483647  (c0 = 1)
+//   p1 = 2^31 - 19 = 2147483629  (c1 = 19)
+//   p2 = 2^31 - 61 = 2147483587  (c2 = 61)
+//   p3 = 2^31 - 69 = 2147483579  (c3 = 69)
+// Zero hardware division, zero carry chains across slices, explicit needs [Observe]
+// Garner reconstruction back to the Archimedean integer axis.
+
+pub cell64 AdelicVal64 {
+    r0: u64
+    r1: u64
+    r2: u64
+    r3: u64
+    flags: u64
+    pad: Vector<u8, 24>
+}
+
+pub fn crt_reduce_p(x: u64, p: u64, c: u64) -> u64 {
+    let m: u64 = 0x7FFFFFFF
+    let s0 = (x & m) wrap+ ((x >> 31) wrap* c)
+    let s1 = (s0 & m) wrap+ ((s0 >> 31) wrap* c)
+    let s2 = select(s1 >= p, s1 wrap- p, s1)
+    select(s2 >= p, s2 wrap- p, s2)
+}
+
+pub fn crt_mod_u64(x: u64, p: u64, c: u64) -> u64 {
+    let lo = x & 0x7FFFFFFF
+    let mid = (x >> 31) & 0x7FFFFFFF
+    let hi = x >> 62
+    let t0 = lo wrap+ (mid wrap* c)
+    let c2 = c wrap* c
+    let t1 = t0 wrap+ (hi wrap* c2)
+    crt_reduce_p(t1, p, c)
+}
+
+pub fn crt_from_u64(x: u64) -> AdelicVal64 {
+    AdelicVal64 {
+        r0: crt_mod_u64(x, 2147483647, 1),
+        r1: crt_mod_u64(x, 2147483629, 19),
+        r2: crt_mod_u64(x, 2147483587, 61),
+        r3: crt_mod_u64(x, 2147483579, 69),
+        flags: 0,
+        pad: [0; 24],
+    }
+}
+
+pub fn crt_add_mod(a: u64, b: u64, p: u64) -> u64 {
+    let s = a wrap+ b
+    select(s >= p, s wrap- p, s)
+}
+
+pub fn crt_sub_mod(a: u64, b: u64, p: u64) -> u64 {
+    select(a >= b, a wrap- b, (a wrap+ p) wrap- b)
+}
+
+pub fn crt_mul_mod(a: u64, b: u64, p: u64, c: u64) -> u64 {
+    crt_reduce_p(a wrap* b, p, c)
+}
+
+pub fn crt_add(a: AdelicVal64, b: AdelicVal64) -> AdelicVal64 {
+    AdelicVal64 {
+        r0: crt_add_mod(a.r0, b.r0, 2147483647),
+        r1: crt_add_mod(a.r1, b.r1, 2147483629),
+        r2: crt_add_mod(a.r2, b.r2, 2147483587),
+        r3: crt_add_mod(a.r3, b.r3, 2147483579),
+        flags: 0,
+        pad: [0; 24],
+    }
+}
+
+pub fn crt_sub(a: AdelicVal64, b: AdelicVal64) -> AdelicVal64 {
+    AdelicVal64 {
+        r0: crt_sub_mod(a.r0, b.r0, 2147483647),
+        r1: crt_sub_mod(a.r1, b.r1, 2147483629),
+        r2: crt_sub_mod(a.r2, b.r2, 2147483587),
+        r3: crt_sub_mod(a.r3, b.r3, 2147483579),
+        flags: 0,
+        pad: [0; 24],
+    }
+}
+
+pub fn crt_mul(a: AdelicVal64, b: AdelicVal64) -> AdelicVal64 {
+    AdelicVal64 {
+        r0: crt_mul_mod(a.r0, b.r0, 2147483647, 1),
+        r1: crt_mul_mod(a.r1, b.r1, 2147483629, 19),
+        r2: crt_mul_mod(a.r2, b.r2, 2147483587, 61),
+        r3: crt_mul_mod(a.r3, b.r3, 2147483579, 69),
+        flags: 0,
+        pad: [0; 24],
+    }
+}
+
+pub fn crt_mac(acc: AdelicVal64, a: AdelicVal64, b: AdelicVal64) -> AdelicVal64 {
+    AdelicVal64 {
+        r0: crt_add_mod(acc.r0, crt_mul_mod(a.r0, b.r0, 2147483647, 1), 2147483647),
+        r1: crt_add_mod(acc.r1, crt_mul_mod(a.r1, b.r1, 2147483629, 19), 2147483629),
+        r2: crt_add_mod(acc.r2, crt_mul_mod(a.r2, b.r2, 2147483587, 61), 2147483587),
+        r3: crt_add_mod(acc.r3, crt_mul_mod(a.r3, b.r3, 2147483579, 69), 2147483579),
+        flags: 0,
+        pad: [0; 24],
+    }
+}
+
+// Pure-GPR 64x64 -> high 64 bits helper (zero __int128, zero division)
+pub fn u64_mul_hi(a: u64, b: u64) -> u64 {
+    let a0 = a & 0xFFFFFFFF
+    let a1 = a >> 32
+    let b0 = b & 0xFFFFFFFF
+    let b1 = b >> 32
+    let p00 = a0 wrap* b0
+    let p01 = a0 wrap* b1
+    let p10 = a1 wrap* b0
+    let p11 = a1 wrap* b1
+    let mid1 = (p00 >> 32) wrap+ (p01 & 0xFFFFFFFF)
+    let mid2 = mid1 wrap+ (p10 & 0xFFFFFFFF)
+    let c_mid = select(mid2 < mid1, 1, 0)
+    (((p11 wrap+ (p01 >> 32)) wrap+ (p10 >> 32)) wrap+ (mid2 >> 32)) wrap+ (c_mid << 32)
+}
+
+// Garner mixed-radix reconstruction (explicit needs [Observe] collapse)
+pub fn crt_observe_lo64(v: AdelicVal64) needs [Observe] -> u64 {
+    let p0: u64 = 2147483647
+    let p1: u64 = 2147483629
+    let p2: u64 = 2147483587
+    let p3: u64 = 2147483579
+    let t0 = v.r0
+    let d1 = crt_sub_mod(v.r1, crt_mod_u64(t0, p1, 19), p1)
+    let t1 = crt_mul_mod(d1, 2028178983, p1, 19)
+    let x01 = t0 wrap+ (p0 wrap* t1)
+    let d2 = crt_sub_mod(v.r2, crt_mod_u64(x01, p2, 61), p2)
+    let t2 = crt_mul_mod(d2, 576923170, p2, 61)
+    let p01: u64 = 4611685975477714963
+    let x012_lo = x01 wrap+ (p01 wrap* t2)
+    let x012_hi = u64_mul_hi(p01, t2) wrap+ select(x012_lo < x01, 1, 0)
+    let x012_m3 = crt_add_mod(crt_mod_u64(x012_lo, p3, 69),
+                              crt_mul_mod(crt_mod_u64(x012_hi, p3, 69), 19044, p3, 69), p3)
+    let d3 = crt_sub_mod(v.r3, x012_m3, p3)
+    let t3 = crt_mul_mod(d3, 1324886836, p3, 69)
+    let p012_lo: u64 = 13835060716014402425
+    x012_lo wrap+ (p012_lo wrap* t3)
+}
+
+pub fn crt_observe_hi64(v: AdelicVal64) needs [Observe] -> u64 {
+    let p0: u64 = 2147483647
+    let p1: u64 = 2147483629
+    let p2: u64 = 2147483587
+    let p3: u64 = 2147483579
+    let t0 = v.r0
+    let d1 = crt_sub_mod(v.r1, crt_mod_u64(t0, p1, 19), p1)
+    let t1 = crt_mul_mod(d1, 2028178983, p1, 19)
+    let x01 = t0 wrap+ (p0 wrap* t1)
+    let d2 = crt_sub_mod(v.r2, crt_mod_u64(x01, p2, 61), p2)
+    let t2 = crt_mul_mod(d2, 576923170, p2, 61)
+    let p01: u64 = 4611685975477714963
+    let term2_lo = p01 wrap* t2
+    let x012_lo = x01 wrap+ term2_lo
+    let x012_hi = u64_mul_hi(p01, t2) wrap+ select(x012_lo < x01, 1, 0)
+    let x012_m3 = crt_add_mod(crt_mod_u64(x012_lo, p3, 69),
+                              crt_mul_mod(crt_mod_u64(x012_hi, p3, 69), 19044, p3, 69), p3)
+    let d3 = crt_sub_mod(v.r3, x012_m3, p3)
+    let t3 = crt_mul_mod(d3, 1324886836, p3, 69)
+    let p012_lo: u64 = 13835060716014402425
+    let p012_hi: u64 = 536870891
+    let term3_lo = p012_lo wrap* t3
+    let term3_hi = u64_mul_hi(p012_lo, t3) wrap+ (p012_hi wrap* t3)
+    let sum_lo = x012_lo wrap+ term3_lo
+    let carry = select(sum_lo < x012_lo, 1, 0)
+    (x012_hi wrap+ term3_hi) wrap+ carry
+}
+
+// Parallel carry-free Mersenne p0 = 2^31 - 1 GPU lane kernel
+pub fn crt_gpu_mul_lane(a: u64, b: u64) needs [Gpu] -> u64 {
+    let m: u64 = 0x7FFFFFFF
+    let prod = (a & m) wrap* (b & m)
+    let s0 = (prod & m) wrap+ (prod >> 31)
+    let s1 = (s0 & m) wrap+ (s0 >> 31)
+    select(s1 >= m, s1 wrap- m, s1)
+}
+
+test "adelic_crt_120bit" {
+    let a = crt_from_u64(1099511640121)
+    let b = crt_from_u64(1125899906910515)
+    let p = crt_mul(a, b)
+    assert_eq(crt_observe_lo64(p), 13973881294731648091)
+    assert_eq(crt_observe_hi64(p), 67108864)
+
+    let c = crt_from_u64(987654321)
+    let ab = crt_add(a, b)
+    let lhs = crt_mul(ab, c)
+    let ac = crt_mul(a, c)
+    let bc = crt_mul(b, c)
+    let rhs = crt_add(ac, bc)
+    assert_eq(crt_observe_lo64(lhs), crt_observe_lo64(rhs))
+    assert_eq(crt_observe_hi64(lhs), crt_observe_hi64(rhs))
+    let a_plus_c = crt_add(a, c)
+    let a_back = crt_sub(a_plus_c, c)
+    assert_eq(crt_observe_lo64(a_back), 1099511640121)
+}

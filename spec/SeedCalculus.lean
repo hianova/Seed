@@ -729,4 +729,44 @@ theorem arena_frame_disjoint (sp1 sz1 sp2 sz2 i j : Nat)
     sp1 + i ≠ sp2 + j ∧ sp2 + j < sp2 + sz2 := by
   omega
 
+/-! ### v2.0 Proof-Carrying Synthesis, E-Graph & Adelic CRT (6 theorems) -/
+
+/-- Total Horner synthesis error bounded by sum of truncation, coeff quantization, and rounding. -/
+theorem synth_horner_err_le (truncErr coeffErr roundErr tol : Nat)
+    (h : truncErr + coeffErr + roundErr ≤ tol) :
+    truncErr ≤ tol ∧ coeffErr ≤ tol ∧ roundErr ≤ tol ∧
+      truncErr + coeffErr + roundErr ≤ tol := by
+  omega
+
+/-- Affine stage magnitude strictly below `2^61` guarantees safe signed 64-bit arithmetic. -/
+theorem synth_shift_no_overflow (maxAbs : Nat) (h : maxAbs < 2305843009213693952) :
+    maxAbs + maxAbs < 9223372036854775808 := by
+  omega
+
+/-- E-Graph strength reduction: multiplying by `2^k` equals logical left shift by `k` in `UInt64`. -/
+theorem egraph_mul_pow2_shl (x k : UInt64) :
+    x * ((1 : UInt64) <<< k) = x <<< k := by
+  apply UInt64.eq_of_toBitVec_eq
+  rw [UInt64.toBitVec_mul, UInt64.toBitVec_shiftLeft, UInt64.toBitVec_shiftLeft]
+  change x.toBitVec * (BitVec.twoPow 64 0 <<< (k.toBitVec % 64)) = x.toBitVec <<< (k.toBitVec % 64)
+  rw [BitVec.shiftLeft_eq', BitVec.shiftLeft_eq']
+  rw [← BitVec.mul_twoPow_eq_shiftLeft (BitVec.twoPow 64 0)]
+  rw [BitVec.twoPow_zero, BitVec.one_mul, BitVec.mul_twoPow_eq_shiftLeft]
+
+/-- E-Graph involution: `(y ^^^ x) ^^^ x = y` for all 64-bit words. -/
+theorem egraph_xor_cancel (x y : UInt64) :
+    (y ^^^ x) ^^^ x = y :=
+  UInt64.eq_of_toBitVec_eq (by
+    simp only [UInt64.toBitVec_xor, BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero])
+
+/-- Adelic CRT addition homomorphism modulo each prime slice `p`. -/
+theorem crt_add_hom (a b p : Nat) :
+    (a % p + b % p) % p = (a + b) % p := by
+  rw [← Nat.add_mod]
+
+/-- Adelic CRT multiplication homomorphism modulo each prime slice `p`. -/
+theorem crt_mul_hom (a b p : Nat) :
+    ((a % p) * (b % p)) % p = (a * b) % p := by
+  rw [← Nat.mul_mod]
+
 end SeedCalculus

@@ -1,17 +1,22 @@
-# Seed (v1.0.0)
+# Seed (v2.0.0)
 
-**Seed** is a representation-erased, superposition-first, zero-heap, zero-float (Layer 0/1) systems programming language with a three-fiber binary SSOT (`SDAG`), **built-in function-level semantic version control (`SDAG-V` / `seed vcs`)**, **standalone package/tooling ecosystem (`fmt`, `test`, `run`, `pkg` Capability Firewall, 11-tool stdio JSON-RPC `mcp`)**, daily Zero-Lean builds, on-demand zero-`.olean` Pure-`Init` Lean 4 verification, compile-time `Scaled<T, E>` exponent checking & `Superpos` algebraic fusion, and Auditor-internalized constraints for zero-thrash AI agent workflows.
+**Seed** is a representation-erased, superposition-first, zero-heap, zero-float (Layer 0/1) **proof-carrying mathematical projection compiler** with a three-fiber binary SSOT (`SDAG`), **zero-float automatic fixed-point & shift synthesis (`seed synth`)**, **bounded zero-heap `SDAG` E-Graph optimization (`seed opt --egraph`, `MDL × Phase`)**, **finite Adelic CRT/RNS carry-free arithmetic (`std/core/adelic_crt.seed`)**, **built-in function-level semantic version control (`SDAG-V` / `seed vcs`)**, **standalone package/tooling ecosystem (`fmt`, `test`, `run`, `pkg` Capability Firewall, 13-tool stdio JSON-RPC `mcp`)**, daily Zero-Lean builds, and on-demand zero-`.olean` Pure-`Init` Lean 4 verification.
 
 ## Architecture
 
 - [`spec/`](spec/) — Frozen specs (**22 reserved keywords**, unchanged since v0.1):
   - [`spec/seed_grammar.ebnf`](spec/seed_grammar.ebnf) (`Seed v1.0.0`, LL(1)/PEG, constrained-decoding ready)
-  - [`spec/agent_card.md`](spec/agent_card.md) (`4,759 B` / `633 words` / `58 lines`, **`< 1,500 tokens`** fixed KV-cache prefix, v1.0.0 batch slice ops, `HostIO`, `E0603`, 11 MCP tools, `--ring0-strict --lib`)
-  - [`spec/sdag_format.md`](spec/sdag_format.md) (`SDGR` / `SDGC` three-fiber DAG, `76` opcodes in 16 B `seed_skel_node_t`, v0.4 zero-text `SDAT`/`SDNS`/`SDOP`/`SDTB`/`SDMF`, v0.5–v0.8 extensions, and `## v1.0`)
-  - [`spec/v1_api_freeze.md`](spec/v1_api_freeze.md) — Frozen Seed v1.0.0 API/ABI contracts (22 keywords, `std/core/*`, CLI, C17 ABI, 3-region WASM 1.0 ABI, Lean 4, 11 MCP tools, `E0101..E0803`)
-  - [`spec/SeedCalculus.lean`](spec/SeedCalculus.lean) (**54** Pure-`Init` Lean 4 theorems/declarations, `28,995 B`, `536 B/thm`, `0 .olean`, passes `lean -DwarningAsError=true`, `auditor lean --pure-init --no-olean --strict`, and `seed audit-lean --strict`)
-- [`compiler/`](compiler/) — Zero-heap Pure-C17 compiler (`build/seed`: **`577,016 B`**, `build/seed_dogfood`: **`577,024 B`**, `15 .c + 1 .h = 17,861 lines`, **`0` NSW findings across `253` functions**, `0 .olean`):
-  - `seed_common.h`, `seed_sdag.c`, `seed_lens.c`, `seed_air.c`, `seed_diag.c`, `seed_emit_c17.c`, `seed_emit_lean.c`, `seed_emit_wasm.c`, `seed_emit_wgsl.c`, `seed_mdl.c`, `seed_audit_lean.c`, `seed_vcs.c`, `seed_runner.c`, `seed_pkg.c`, `seed_mcp.c`, `seed_cli.c`
+  - [`spec/agent_card.md`](spec/agent_card.md) (`4,798 B` / `634 words` / `58 lines`, **`< 1,500 tokens`** fixed KV-cache prefix, v2.0.0 `synth`, `opt --egraph`, `adelic_crt`, 13 MCP tools)
+  - [`spec/sdag_format.md`](spec/sdag_format.md) (`SDGR` / `SDGC` three-fiber DAG, `76` opcodes in 16 B `seed_skel_node_t`, v0.4–v1.0 extensions, and `## v2.0`)
+  - [`spec/v1_api_freeze.md`](spec/v1_api_freeze.md) — Frozen Seed v1.0.0 API/ABI contracts + v2.0.0 additive extensions
+  - [`spec/SeedCalculus.lean`](spec/SeedCalculus.lean) (**60** Pure-`Init` Lean 4 theorems/declarations, `30,864 B`, `514 B/thm`, `0 .olean`, passes `lean -DwarningAsError=true`, `auditor lean --pure-init --no-olean --strict`, and `seed audit-lean --strict`)
+- [`compiler/`](compiler/) — Zero-heap Pure-C17 compiler (`build/seed`: **`644,824 B`**, `build/seed_dogfood`: **`644,832 B`**, `17 .c + 1 .h = 20,091 lines`, **`0` NSW findings across `276` functions**, `0 .olean`):
+  - `seed_common.h`, `seed_sdag.c`, `seed_lens.c`, `seed_air.c`, `seed_diag.c`, `seed_emit_c17.c`, `seed_emit_lean.c`, `seed_emit_wasm.c`, `seed_emit_wgsl.c`, `seed_mdl.c`, `seed_audit_lean.c`, `seed_vcs.c`, `seed_runner.c`, `seed_pkg.c`, `seed_mcp.c`, `seed_synth.c`, `seed_egraph.c`, `seed_cli.c`
+  - **v2.0.0 Proof-Carrying Mathematical Projection** (0 new keywords, 16 B `seed_skel_node_t` unchanged, 0 heap):
+    - **Pillar 1 — `seed synth` ([`seed_synth.c`](compiler/seed_synth.c))**: zero-float 256-bit dyadic ($Q_{96}$) affine error + overflow solver mapping declarative `.smath` specs ([`poc/riemann_synth.smath`](poc/riemann_synth.smath)) to Ring-0 `.seed` Horner/shift kernels and Pure-`Init` Lean 4 error/overflow certs (`by omega`). **PoC-3** auto-synthesizes all 4 Riemann-Siegel kernels (`C0`, `atanh`, `cos`, `sin` + auto-scale `Q36` `exp`), passes `auditor asm --ring0-gate` (`1,784 insns`, `max_stack=176 B`, `fp_simd=0`, `div=0`, `indirect_br=0`, `ok=true`), `build/riemann_synth_cert.lean` (`theorems=10`, `3,486 B`, `violations=0`), and certifies **`10,000 / 10,000`** zeros (`DIFF=1`, `0 missed, 0 spurious`).
+    - **Pillar 2 — `seed opt --egraph` ([`seed_egraph.c`](compiler/seed_egraph.c))**: bounded zero-heap static E-Graph (`4096` nodes / `2048` classes) over pure SDAG subexpressions with joint `INFO × Phase` cost extraction, `pod_abi_hash` invariance, and Pure-`Init` Lean 4 equivalence certificates (`build/v20_egraph_cert.lean`: `theorems=6`, `2,041 B`, `violations=0`). On [`tests/valid/v20_egraph_opt.seed`](tests/valid/v20_egraph_opt.seed): `EGRAPH_OK rewrites=5 sdgc=1160->1105 nl=6->4 abi_preserved=1` (`LINEAR_POD=3`).
+    - **Pillar 3 — Finite Adelic CRT ([`std/core/adelic_crt.seed`](std/core/adelic_crt.seed))**: 4 pairwise-coprime shift-reducible prime slices ($p_0=2^{31}-1, p_1=2^{31}-19, p_2=2^{31}-61, p_3=2^{31}-69$, ~124-bit carry-free ring ops in `cell64 AdelicVal64`), zero-division Garner reconstruction (`needs [Observe]`), **`build/adelic_crt.wasm`** (`2,652 B`, `imp=0`, `pages=4/4`, Bun verified 120-bit multiply), and `needs [Gpu]` WGSL (`auditor gpu --strict`: `vetos=0 warns=0`).
+    - **13 MCP Tools**: `seed mcp` (`serverInfo.version = "2.0.0"`) adds `seed_synth` and `seed_opt` (`ALL_MCP_ASSERTIONS_OK (13 tools)`).
   - **v1.0.0 Release Hardening** (0 new keywords, 16 B `seed_skel_node_t` unchanged, `72 → 76` opcodes):
     - **Batch Slice Ops & `HostIO`**: `slice_copy`, `slice_load_u32_le`, `slice_load_u64_le`, `slice_store_u32_le` (bounds-checked pure GPR, `E0304`/`E0203`), plus Layer-2 `host_stdin_read` / `host_stdout_write` (`SEED_EFF_HOST_IO`, guarded by `#ifdef SEED_ENABLE_HOST_IO`, `E0403` outside `needs [HostIO]`).
     - **Static Caps & `E0603`**: `SEED_MAX_TOKS=32768`, `SEED_MAX_SKEL=16384`, `SEED_MAX_SLOTS=8192`, `SEED_MAX_SYMS=65536`, `SEED_MAX_FNS=512`, `SEED_MAX_TYPES=256`, `locals <= 64` (hard diagnostic `E0603` on overflow, zero silent truncation).
@@ -35,7 +40,7 @@
 ## Quickstart & Install
 
 ```sh
-make all test verify verify-v02 verify-v05 verify-v06 verify-v07 verify-v08 verify-v10 poc selfhost selfhost-sdag
+make all test verify verify-v02 verify-v05 verify-v06 verify-v07 verify-v08 verify-v10 verify-v20 poc selfhost selfhost-sdag
 make install PREFIX=/usr/local
 ```
 

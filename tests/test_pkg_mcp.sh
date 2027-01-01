@@ -138,6 +138,8 @@ cat <<EOF | "$SEED" mcp > "$MCP_OUT"
 {"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"seed_vcs_put","arguments":{"path":"$TMP_DIR/vcs_a.seed","agent":"agentA","change":"c_a","repo":"$VCS_REPO"}}}
 {"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"seed_vcs_put","arguments":{"path":"$TMP_DIR/vcs_b.seed","agent":"agentB","change":"c_b","repo":"$VCS_REPO"}}}
 {"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"seed_vcs_merge","arguments":{"a":"c_a","b":"c_b","strict":true,"repo":"$VCS_REPO"}}}
+{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"seed_synth","arguments":{"path":"poc/riemann_synth.smath","out":"$TMP_DIR/mcp_synth.seed","lean_cert":"$TMP_DIR/mcp_synth_cert.lean"}}}
+{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"seed_opt","arguments":{"path":"tests/valid/v20_egraph_opt.seed","out":"$TMP_DIR/mcp_opt.seed","lean_cert":"$TMP_DIR/mcp_opt_cert.lean"}}}
 EOF
 
 # Validate every line is valid JSON with python3 -m json.tool
@@ -147,8 +149,8 @@ while IFS= read -r line; do
     echo "$line" | python3 -m json.tool > /dev/null
 done < "$MCP_OUT"
 
-if [[ "$LINE_NO" -ne 13 ]]; then
-    echo "FAIL: expected 13 JSON-RPC responses (notification skipped), got $LINE_NO" >&2
+if [[ "$LINE_NO" -ne 15 ]]; then
+    echo "FAIL: expected 15 JSON-RPC responses (notification skipped), got $LINE_NO" >&2
     cat "$MCP_OUT" >&2
     exit 1
 fi
@@ -161,15 +163,16 @@ with open(sys.argv[1], "r", encoding="utf-8") as f:
     resps = {json.loads(line)["id"]: json.loads(line) for line in f}
 
 assert resps[1]["result"]["serverInfo"]["name"] == "seed-mcp", resps[1]
-assert resps[1]["result"]["serverInfo"]["version"] == "1.0.0", resps[1]
+assert resps[1]["result"]["serverInfo"]["version"] == "2.0.0", resps[1]
 tools = {t["name"] for t in resps[2]["result"]["tools"]}
 expected = {
     "seed_check", "seed_catalog", "seed_mdl", "seed_audit_lean",
     "seed_fmt", "seed_pkg_check", "seed_phase",
     "seed_test", "seed_fix", "seed_vcs_put", "seed_vcs_merge",
+    "seed_synth", "seed_opt",
 }
 assert tools == expected, f"tools mismatch: {tools}"
-assert len(resps[2]["result"]["tools"]) == 11, f"expected 11 tools, got {len(resps[2]['result']['tools'])}"
+assert len(resps[2]["result"]["tools"]) == 13, f"expected 13 tools, got {len(resps[2]['result']['tools'])}"
 
 t3 = resps[3]["result"]["content"][0]["text"]
 assert not resps[3]["result"]["isError"] and t3.startswith("OK "), resps[3]
@@ -204,7 +207,13 @@ assert not resps[12]["result"]["isError"] and t12.startswith("PUT "), resps[12]
 t13 = resps[13]["result"]["content"][0]["text"]
 assert not resps[13]["result"]["isError"] and t13.startswith("MERGE ") and "conflicts=0" in t13, resps[13]
 
-print("ALL_MCP_ASSERTIONS_OK (11 tools)")
+t14 = resps[14]["result"]["content"][0]["text"]
+assert not resps[14]["result"]["isError"] and "SYNTH_OK" in t14, resps[14]
+
+t15 = resps[15]["result"]["content"][0]["text"]
+assert not resps[15]["result"]["isError"] and "EGRAPH_OK" in t15, resps[15]
+
+print("ALL_MCP_ASSERTIONS_OK (13 tools)")
 PY
 
 echo "TEST_PKG_MCP_PASS"

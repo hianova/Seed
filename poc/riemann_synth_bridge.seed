@@ -1,0 +1,33 @@
+namespace poc_riemann_synth_bridge
+
+// PoC-3: Auto-synthesized Riemann-Siegel bridge (0 hardcoded Q48 polynomial tables).
+// All analytical series (C0, atanh, cos, sin) come from `seed synth poc/riemann_synth.smath`.
+provide "../build/riemann_synth.seed"
+
+pub fn rs_mid_q24(lo: i64, hi: i64) -> i64 {
+    lo wrap+ ashr(hi wrap- lo, 1)
+}
+
+pub fn rs_mask_turn56(u: u64) -> u64 {
+    u & 0x00FFFFFFFFFFFFFF
+}
+
+pub fn rs_mul_shr_gen(a: i64, b: i64, sh: u64) -> i64 {
+    mul_shr(a, b, sh)
+}
+
+pub fn rs_iv_pad_lo(lo: Scaled<i64, -36>, err: Scaled<i64, -36>) -> Scaled<i64, -36> {
+    lo wrap- err
+}
+
+pub fn rs_iv_pad_hi(hi: Scaled<i64, -36>, err: Scaled<i64, -36>) -> Scaled<i64, -36> {
+    hi wrap+ err
+}
+
+pub fn rs_rot_cos_q48(c0: i64, s0: i64, cd: i64, sd: i64) -> i64 {
+    mul_shr(c0, cd, 48) wrap- mul_shr(s0, sd, 48)
+}
+
+pub fn rs_rot_sin_q48(c0: i64, s0: i64, cd: i64, sd: i64) -> i64 {
+    mul_shr(s0, cd, 48) wrap+ mul_shr(c0, sd, 48)
+}

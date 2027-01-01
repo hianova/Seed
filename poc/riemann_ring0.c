@@ -2,7 +2,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#include "../build/riemann_seed_gen.h"
+#ifndef SEED_RIEMANN_GEN_HDR
+#define SEED_RIEMANN_GEN_HDR "../build/riemann_seed_gen.h"
+#endif
+#include SEED_RIEMANN_GEN_HDR
 #include "../std/seed_ring0_stdlib.h"
 #include "riemann_tables.h"
 

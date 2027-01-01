@@ -138,3 +138,11 @@ All multi-agent VCS objects are content-addressed using pure-C17 zero-heap SHA-2
   - `seed build --lib <out.a>` archives non-static `seed_abi_<fn>` wrappers (excluding tests, `Gpu`, and `HostIO` under `--ring0-strict`).
   - `seed_emit_lean.c` emits Pure-`Init` Lean 4 for `step ... where`, `Slice`/`Arena`, and all 4 batch slice opcodes (`spec/SeedCalculus.lean`: **54** theorems).
   - `seed mcp` exposes **11** zero-heap stdio JSON-RPC 2.0 tools (`serverInfo.version = "1.0.0"`).
+
+## v2.0 Proof-Carrying Mathematical Projection Compiler
+- **No new keywords (22 total), 16B `seed_skel_node_t` unchanged, 0 heap**.
+- **`seed synth` (`compiler/seed_synth.c`)**: zero-float 256-bit dyadic ($Q_{96}$) affine error + overflow solver mapping declarative `.smath` specs (`cos`, `sin`, `atanh`, `ln1p`, `exp`, `rs_c0`, `poly`) to minimal-MDL Ring-0 `.seed` Horner/shift kernels and Pure-`Init` Lean 4 error/overflow certificates (`by omega`).
+- **`seed opt --egraph` (`compiler/seed_egraph.c`)**: bounded zero-heap static E-Graph (`4096` nodes / `2048` classes) over pure SDAG subexpressions with joint `INFO × Phase` cost extraction (converting `mul_wrap(x, 2^k)` → `shl`, cancelling `fwht`, `lift3`, `rotl/rotr`, `xor`, `select`), `pod_abi_hash` invariance, and Pure-`Init` Lean 4 equivalence certificates.
+- **Finite Adelic CRT (`std/core/adelic_crt.seed`)**: 4 pairwise-coprime shift-reducible prime slices (`p0=2^31-1`, `p1=2^31-19`, `p2=2^31-61`, `p3=2^31-69`, ~124-bit carry-free ring ops in `cell64 AdelicVal64`), `needs [Gpu]` Mersenne lane kernel, and `needs [Observe]` Garner reconstruction (0 runtime division).
+- **`seed mcp`**: **13** zero-heap stdio JSON-RPC 2.0 tools (`serverInfo.version = "2.0.0"`, adding `seed_synth`, `seed_opt`).
+- **`spec/SeedCalculus.lean`**: **60** Pure-`Init` declarations (`0 .olean`).

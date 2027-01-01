@@ -8,15 +8,15 @@
 #include "seed_common.h"
 
 /* ============================================================================
- * SEED_MCP — Zero-Heap Stdio JSON-RPC 2.0 MCP Server (v1.0.0)
+ * SEED_MCP — Zero-Heap Stdio JSON-RPC 2.0 MCP Server (v2.0.0)
  * ============================================================================
  * Protocol: newline-delimited JSON-RPC 2.0 over stdin/stdout (flushed cleanly).
  * Methods:
  *   initialize, notifications/initialized, ping, tools/list, tools/call
- * Native zero-heap tools (11 total):
+ * Native zero-heap tools (13 total):
  *   seed_check, seed_catalog, seed_mdl, seed_audit_lean, seed_fmt,
  *   seed_pkg_check, seed_phase, seed_test, seed_fix, seed_vcs_put,
- *   seed_vcs_merge
+ *   seed_vcs_merge, seed_synth, seed_opt
  * ============================================================================ */
 
 extern int seed_pkg_check_to_buf(const char *dir, seed_buf_t *out);
@@ -1098,6 +1098,74 @@ static bool mcp_tool_seed_vcs_put(const char *args, size_t alen, seed_buf_t *out
     return true;
 }
 
+static bool mcp_tool_seed_synth(const char *args, size_t alen, seed_buf_t *out, bool *is_err) {
+    size_t lp = 0U, lo = 0U, lc = 0U;
+    if (!mcp_json_get_str(args, alen, "path", g_mcp_arg_path, sizeof(g_mcp_arg_path), &lp) ||
+        !mcp_valid_path(g_mcp_arg_path, lp)) {
+        seed_buf_puts(out, "E0100 synth:0 missing or invalid `path`\n");
+        *is_err = true;
+        return true;
+    }
+    if (!mcp_json_get_str(args, alen, "out", g_mcp_arg_dir, sizeof(g_mcp_arg_dir), &lo) ||
+        !mcp_valid_path(g_mcp_arg_dir, lo)) {
+        seed_buf_puts(out, "E0100 synth:0 missing or invalid `out`\n");
+        *is_err = true;
+        return true;
+    }
+    bool has_cert = mcp_json_get_str(args, alen, "lean_cert", g_mcp_arg_path_b,
+                                     sizeof(g_mcp_arg_path_b), &lc) &&
+                    mcp_valid_path(g_mcp_arg_path_b, lc);
+    char *argv[7];
+    uint32_t argc = 0U;
+    argv[argc++] = "synth";
+    argv[argc++] = g_mcp_arg_path;
+    argv[argc++] = "-o";
+    argv[argc++] = g_mcp_arg_dir;
+    if (has_cert) {
+        argv[argc++] = "--lean-cert";
+        argv[argc++] = g_mcp_arg_path_b;
+    }
+    int rc = 0;
+    (void)mcp_run_captured(seed_synth_cli_main, argc, argv, out, &rc);
+    *is_err = (rc != 0);
+    return true;
+}
+
+static bool mcp_tool_seed_opt(const char *args, size_t alen, seed_buf_t *out, bool *is_err) {
+    size_t lp = 0U, lo = 0U, lc = 0U;
+    if (!mcp_json_get_str(args, alen, "path", g_mcp_arg_path, sizeof(g_mcp_arg_path), &lp) ||
+        !mcp_valid_path(g_mcp_arg_path, lp)) {
+        seed_buf_puts(out, "E0100 opt:0 missing or invalid `path`\n");
+        *is_err = true;
+        return true;
+    }
+    if (!mcp_json_get_str(args, alen, "out", g_mcp_arg_dir, sizeof(g_mcp_arg_dir), &lo) ||
+        !mcp_valid_path(g_mcp_arg_dir, lo)) {
+        seed_buf_puts(out, "E0100 opt:0 missing or invalid `out`\n");
+        *is_err = true;
+        return true;
+    }
+    bool has_cert = mcp_json_get_str(args, alen, "lean_cert", g_mcp_arg_path_b,
+                                     sizeof(g_mcp_arg_path_b), &lc) &&
+                    mcp_valid_path(g_mcp_arg_path_b, lc);
+    char *argv[9];
+    uint32_t argc = 0U;
+    argv[argc++] = "opt";
+    argv[argc++] = g_mcp_arg_path;
+    argv[argc++] = "-o";
+    argv[argc++] = g_mcp_arg_dir;
+    argv[argc++] = "--egraph";
+    argv[argc++] = "--stats";
+    if (has_cert) {
+        argv[argc++] = "--lean-cert";
+        argv[argc++] = g_mcp_arg_path_b;
+    }
+    int rc = 0;
+    (void)mcp_run_captured(seed_opt_cli_main, argc, argv, out, &rc);
+    *is_err = (rc != 0);
+    return true;
+}
+
 static bool mcp_tool_seed_vcs_merge(const char *args, size_t alen, seed_buf_t *out, bool *is_err) {
     size_t la = 0U;
     size_t lb = 0U;
@@ -1227,7 +1295,19 @@ static void mcp_emit_tools_list(seed_buf_t *resp, const char *id_raw) {
         "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
         "\"a\":{\"type\":\"string\"},\"b\":{\"type\":\"string\"},"
         "\"resolve_mdl\":{\"type\":\"boolean\"},\"strict\":{\"type\":\"boolean\"},"
-        "\"repo\":{\"type\":\"string\"}},\"required\":[\"a\",\"b\"]}}");
+        "\"repo\":{\"type\":\"string\"}},\"required\":[\"a\",\"b\"]}},");
+    seed_buf_puts(resp,
+        "{\"name\":\"seed_synth\","
+        "\"description\":\"Synthesize zero-float Ring-0 fixed-point/shift .seed kernels and Lean 4 error cert from .smath\","
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+        "\"path\":{\"type\":\"string\"},\"out\":{\"type\":\"string\"},"
+        "\"lean_cert\":{\"type\":\"string\"}},\"required\":[\"path\",\"out\"]}},");
+    seed_buf_puts(resp,
+        "{\"name\":\"seed_opt\","
+        "\"description\":\"Optimize a Seed program via bounded zero-heap SDAG E-Graph (MDL x Phase) and emit Lean 4 equiv cert\","
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+        "\"path\":{\"type\":\"string\"},\"out\":{\"type\":\"string\"},"
+        "\"lean_cert\":{\"type\":\"string\"}},\"required\":[\"path\",\"out\"]}}");
     seed_buf_puts(resp, "]}}\n");
 }
 
@@ -1276,7 +1356,7 @@ static void mcp_handle_line(const char *line, size_t len) {
         seed_buf_puts(&resp,
             ",\"result\":{\"protocolVersion\":\"2024-11-05\","
             "\"capabilities\":{\"tools\":{}},"
-            "\"serverInfo\":{\"name\":\"seed-mcp\",\"version\":\"1.0.0\"}}}\n");
+            "\"serverInfo\":{\"name\":\"seed-mcp\",\"version\":\"2.0.0\"}}}\n");
         fputs(g_mcp_resp, stdout);
         fflush(stdout);
         return;
@@ -1351,6 +1431,10 @@ static void mcp_handle_line(const char *line, size_t len) {
             (void)mcp_tool_seed_vcs_put(args, alen, &txt, &is_err);
         } else if (seed_streq(g_mcp_tool, "seed_vcs_merge")) {
             (void)mcp_tool_seed_vcs_merge(args, alen, &txt, &is_err);
+        } else if (seed_streq(g_mcp_tool, "seed_synth")) {
+            (void)mcp_tool_seed_synth(args, alen, &txt, &is_err);
+        } else if (seed_streq(g_mcp_tool, "seed_opt")) {
+            (void)mcp_tool_seed_opt(args, alen, &txt, &is_err);
         } else {
             known = false;
         }

@@ -1,0 +1,8 @@
+// Declarative Seed v2.0.0 Mathematical Kernel Specification (0 manual Q48 tables)
+namespace poc_riemann_synth
+
+kernel rs_c0_horner_q48 family=rs_c0 dom_lo=0 dom_hi=1/4 tol_bits=32 scale=48
+kernel rs_atanh_series_q48 family=atanh dom_lo=0 dom_hi=1/3 tol_bits=40 scale=48
+kernel rs_taylor_cos_q48 family=cos dom_lo=0 dom_hi=1/128 tol_bits=40 scale=48
+kernel rs_taylor_sin_q48 family=sin dom_lo=0 dom_hi=1/128 tol_bits=40 scale=48
+kernel synth_exp_auto family=exp dom_lo=0 dom_hi=1/2 tol_bits=32

@@ -871,4 +871,22 @@ bool seed_phase_format_to_buf(const seed_unit_t *u, const char *path, uint32_t m
                               bool strict_phase, seed_buf_t *out, uint32_t *out_violations);
 int seed_phase_cli_main(uint32_t argc, char **argv);
 
+/* v2.0 Proof-Carrying Synthesizer (seed synth) & Zero-Heap SDAG E-Graph (seed opt) */
+typedef struct {
+    uint32_t classes;
+    uint32_t nodes;
+    uint32_t rewrites;
+    uint32_t sdgc_before;
+    uint32_t sdgc_after;
+    uint32_t nl_before;
+    uint32_t nl_after;
+    uint8_t abi_preserved;
+    uint8_t pad[3];
+} seed_egraph_stats_t;
+
+int seed_synth_cli_main(uint32_t argc, char **argv);
+bool seed_egraph_optimize(seed_unit_t *u, uint32_t fuel, seed_buf_t *lean_cert_out,
+                          seed_egraph_stats_t *stats_out);
+int seed_opt_cli_main(uint32_t argc, char **argv);
+
 #endif /* SEED_COMMON_H */

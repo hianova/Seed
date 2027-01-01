@@ -1,0 +1,30 @@
+namespace v20_egraph_opt
+
+// Before `seed opt --egraph`, optimize_me contains nonlinear MUL_WRAP,
+// redundant XOR cancellation, reversible rotl/rotr, and branchless select(c, v, v).
+// After `seed opt --egraph`, optimize_me collapses to LINEAR_POD (nl_ops == 0).
+pub fn optimize_me(x: u64, y: u64, c: u64) -> u64 {
+    let a = x wrap* 8
+    let b = (y ^ x) ^ x
+    let d = rotl(rotr(x, 7), 7)
+    let e = select(c, 5, 5)
+    ((a wrap+ b) wrap+ d) wrap+ e
+}
+
+pub fn fwht_cancel(x: u64) -> u64 {
+    let h1 = x.fwht(4)
+    h1.fwht(4)
+}
+
+pub fn lift_cancel(x: u64, p: u64) -> u64 {
+    let t = x.to_lifting(p)
+    t.inv_lifting(p)
+}
+
+test "v20_egraph_equiv" {
+    assert_eq(optimize_me(10, 3, 0), 98)
+    assert_eq(optimize_me(10, 3, 1), 98)
+    assert_eq(optimize_me(0, 7, 1), 12)
+    assert_eq(fwht_cancel(7), 28)
+    assert_eq(lift_cancel(42, 13), 42)
+}

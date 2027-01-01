@@ -71,15 +71,17 @@ static bool load_and_check(const char *path, bool run_air) {
 }
 
 static void print_usage(void) {
-    puts("Seed v1.0.0 (Batch Slice Ops, HostIO, --ring0-strict, --lib, E0603 Caps)");
+    puts("Seed v2.0.0 (Proof-Carrying Synth, SDAG E-Graph, Adelic CRT)");
     puts("Usage:");
     puts("  seed check --agent <in.seed>");
     puts("  seed fix --safe <in.seed> [-o <out.seed>]");
     puts("  seed fmt <in.seed> [-o <out.seed> | --check]");
     puts("  seed test <in.seed>");
     puts("  seed run <in.seed> [--fn <name>] [int_args...]");
+    puts("  seed synth <spec.smath> -o <out.seed> [--lean-cert <cert.lean>]");
+    puts("  seed opt <in.seed> -o <out.seed> [--egraph] [--fuel N] [--lean-cert <cert.lean>] [--stats]");
     puts("  seed catalog --compact <in.seed>");
-    puts("  seed build <in.seed> [-o <out.h>] [--with-pod] [--ring0-strict] [--lib <out.a>]");
+    puts("  seed build <in.seed> [-o <out.h>] [--with-pod] [--ring0-strict] [--egraph] [--lib <out.a>]");
     puts("  seed emit-pod <in.seed> -o <out.mjs>");
     puts("  seed emit-lean <in.seed> -o <out.lean>");
     puts("  seed emit-wasm <in.seed> -o <out.wasm>");
@@ -282,6 +284,14 @@ int main(int argc, char **argv) {
         return seed_pkg_cli_main(uargc - 1U, argv + 1);
     }
 
+    if (seed_streq(cmd, "synth")) {
+        return seed_synth_cli_main(uargc - 1U, argv + 1);
+    }
+
+    if (seed_streq(cmd, "opt")) {
+        return seed_opt_cli_main(uargc - 1U, argv + 1);
+    }
+
     if (seed_streq(cmd, "mcp")) {
         return seed_mcp_cli_main(uargc - 1U, argv + 1);
     }
@@ -375,15 +385,20 @@ int main(int argc, char **argv) {
         const char *lib_path = find_opt_val(uargc, argv, "--lib");
         bool with_pod = false;
         bool ring0_strict = false;
+        bool use_egraph = false;
         for (uint32_t i = 1U; i < uargc; ++i) {
             if (seed_streq(argv[i], "--with-pod")) with_pod = true;
             if (seed_streq(argv[i], "--ring0-strict")) ring0_strict = true;
+            if (seed_streq(argv[i], "--egraph")) use_egraph = true;
         }
         if (!load_and_check(in, true)) {
             seed_buf_init(&out, g_out, sizeof(g_out));
             seed_diag_format_agent(&g_unit, &out);
             fputs(g_out, stderr);
             return 2;
+        }
+        if (use_egraph) {
+            (void)seed_egraph_optimize(&g_unit, 8U, NULL, NULL);
         }
         seed_buf_init(&out, g_out, sizeof(g_out));
         if (!seed_emit_c17_ex(&g_unit, &out, with_pod || g_unit.type_count > 0U, ring0_strict)) {

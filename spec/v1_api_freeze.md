@@ -198,6 +198,14 @@ Format: `CODE subj:line msg | fix: ...` (`<= 25` tokens/line in `seed check --ag
 | `E0601` | Unbounded loop/recursion or stack `Arena` > 8,192 B |
 | `E0602` | Block depth > 200 |
 | `E0603` | Static compiler capacity exceeded (`locals > 64`, `skels`/`slots`/`toks`/`syms`/`fns`/`types`) |
+
+## v2.0.0 Additive Extensions (Zero Breaking Changes)
+
+- **22 reserved keywords** and **16 B `seed_skel_node_t`** remain frozen.
+- **New CLI subcommands**: `seed synth <spec.smath> -o <out.seed> [--lean-cert <cert.lean>]`, `seed opt <in.seed> -o <out.seed> [--egraph] [--fuel N] [--lean-cert <cert.lean>] [--stats]`, and optional `--egraph` flag on `seed build`.
+- **New stdlib module**: `std/core/adelic_crt.seed` (`AdelicVal64` 64 B POD, 4 pairwise-coprime shift-reducible prime slices, ~124-bit carry-free ring ops, `needs [Observe]` Garner reconstruction, `needs [Gpu]` Mersenne lane kernel).
+- **MCP Tool Surface**: expanded from `11` → **`13`** tools (`serverInfo.version = "2.0.0"`, adding `seed_synth` and `seed_opt`).
+- **Formal Kernel**: `spec/SeedCalculus.lean` expanded from `54` → **`60`** Pure-`Init` declarations (`0 .olean`).
 | `E0701` | Kan-Pin ABI violation |
 | `E0702` | Tombstone refuted structure |
 | `E0703` | Unresolved `SUPERPOS` candidate |

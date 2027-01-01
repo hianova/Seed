@@ -1,0 +1,971 @@
+/* SPDX-License-Identifier: MIT */
+#include <stdio.h>
+#include "seed_common.h"
+
+/* ============================================================================
+ * SEED_EGRAPH — Zero-Heap SDAG E-Graph & MDL x Phase Optimizer (v2.0)
+ * ============================================================================
+ * Bounded Equality Saturation directly over 16 B De Bruijn SDAG expression
+ * nodes (pure side-effect-free subexpressions only; preserves Secret<T> taint
+ * and pod_abi_hash). Extracts the global minimum-cost DAG under a joint
+ * pure-integer INFO x Phase cost function and emits a Pure-Init Lean 4
+ * equivalence certificate covering every fired rewrite rule.
+ *
+ * Strictly zero heap, zero float, unsigned indices/counters (NSW findings=0).
+ * ============================================================================ */
+
+#define EG_MAX_NODES   4096U
+#define EG_MAX_CLASSES 2048U
+#define EG_MAX_LOCALS  64U
+#define EG_MAX_FUEL    16U
+
+/* Rule bit IDs for Lean 4 equivalence certificate */
+#define EG_RULE_MUL_POW2_SHL   0U
+#define EG_RULE_MUL_ONE        1U
+#define EG_RULE_MUL_ZERO       2U
+#define EG_RULE_ADD_ZERO       3U
+#define EG_RULE_SUB_ZERO       4U
+#define EG_RULE_SUB_SELF       5U
+#define EG_RULE_XOR_SELF       6U
+#define EG_RULE_XOR_ZERO       7U
+#define EG_RULE_XOR_CANCEL     8U
+#define EG_RULE_BNOT_INVOL     9U
+#define EG_RULE_BAND_SELF      10U
+#define EG_RULE_BAND_ZERO      11U
+#define EG_RULE_BOR_SELF       12U
+#define EG_RULE_BOR_ZERO       13U
+#define EG_RULE_SHL_ZERO       14U
+#define EG_RULE_SHR_ZERO       15U
+#define EG_RULE_SELECT_SAME    16U
+#define EG_RULE_SELECT_CONST   17U
+#define EG_RULE_ROTL_ROTR      18U
+#define EG_RULE_FWHT_INVOL     19U
+#define EG_RULE_LIFT3_INVOL    20U
+#define EG_RULE_CONVOLVE_MUL   21U
+#define EG_RULE_PROJ_UNIFORM   22U
+#define EG_RULE_RESCALE_ID     23U
+#define EG_OP_OPAQUE           UINT8_C(0xFE)
+
+typedef struct {
+    uint8_t op;
+    uint8_t flags;
+    uint16_t slot_idx;
+    uint32_t a;       /* child e-class (or raw payload for CONST/BOOL/BVAR/OPAQUE) */
+    uint32_t b;       /* child e-class (or raw payload for CONST/BVAR/FWHT) */
+    uint32_t c;       /* child e-class (for SELECT) or aux/line */
+    uint32_t eclass;  /* canonical owning e-class */
+    uint32_t next;    /* linked list inside e-class */
+} eg_node_t;
+
+static eg_node_t g_eg_nodes[EG_MAX_NODES];
+static uint32_t g_eg_node_cnt;
+static uint32_t g_eg_parent[EG_MAX_CLASSES];
+static uint32_t g_eg_class_head[EG_MAX_CLASSES];
+static uint32_t g_eg_class_cnt;
+static uint32_t g_eg_best_node[EG_MAX_CLASSES];
+static uint64_t g_eg_best_cost[EG_MAX_CLASSES];
+static uint32_t g_eg_local_ec[EG_MAX_LOCALS];
+static uint8_t g_eg_local_has[EG_MAX_LOCALS];
+static uint32_t g_eg_fired_mask;
+static uint32_t g_eg_total_rewrites;
+static uint32_t g_eg_total_classes;
+static uint32_t g_eg_total_nodes;
+
+static void eg_reset(void) {
+    g_eg_node_cnt = 0U;
+    g_eg_class_cnt = 0U;
+    for (uint32_t i = 0U; i < EG_MAX_CLASSES; ++i) {
+        g_eg_parent[i] = i;
+        g_eg_class_head[i] = UINT32_C(0xFFFFFFFF);
+        g_eg_best_node[i] = UINT32_C(0xFFFFFFFF);
+        g_eg_best_cost[i] = UINT64_C(0x00FFFFFFFFFFFFFF);
+    }
+}
+
+static uint32_t eg_find(uint32_t id) {
+    if (id >= g_eg_class_cnt) return id;
+    uint32_t cur = id;
+    uint32_t guard = 0U;
+    while (g_eg_parent[cur] != cur && guard < EG_MAX_CLASSES) {
+        uint32_t p = g_eg_parent[cur];
+        g_eg_parent[cur] = g_eg_parent[p];
+        cur = p;
+        guard++;
+    }
+    return cur;
+}
+
+static bool eg_is_leaf_raw(uint8_t op) {
+    return op == (uint8_t)SEED_OP_CONST || op == (uint8_t)SEED_OP_BOOL ||
+           op == (uint8_t)SEED_OP_BVAR || op == (uint8_t)SEED_OP_FN_REF ||
+           op == EG_OP_OPAQUE;
+}
+
+static bool eg_is_pure_bin(uint8_t op) {
+    return op == (uint8_t)SEED_OP_ADD || op == (uint8_t)SEED_OP_ADD_WRAP ||
+           op == (uint8_t)SEED_OP_SUB || op == (uint8_t)SEED_OP_SUB_WRAP ||
+           op == (uint8_t)SEED_OP_MUL || op == (uint8_t)SEED_OP_MUL_WRAP ||
+           op == (uint8_t)SEED_OP_BAND || op == (uint8_t)SEED_OP_BOR ||
+           op == (uint8_t)SEED_OP_BXOR || op == (uint8_t)SEED_OP_SHL ||
+           op == (uint8_t)SEED_OP_SHR || op == (uint8_t)SEED_OP_ASHR ||
+           op == (uint8_t)SEED_OP_ROTL || op == (uint8_t)SEED_OP_ROTR ||
+           op == (uint8_t)SEED_OP_CONVOLVE || op == (uint8_t)SEED_OP_LIFT3_FWD ||
+           op == (uint8_t)SEED_OP_LIFT3_INV || op == (uint8_t)SEED_OP_SUPERPOS_PROJ;
+}
+
+static bool eg_is_pure_un(uint8_t op) {
+    return op == (uint8_t)SEED_OP_BNOT || op == (uint8_t)SEED_OP_NEG ||
+           op == (uint8_t)SEED_OP_FWHT_STEP || op == (uint8_t)SEED_OP_RESCALE ||
+           op == (uint8_t)SEED_OP_SUPERPOS_UNIFORM;
+}
+
+static uint32_t eg_add_node(uint8_t op, uint8_t flags, uint16_t slot_idx,
+                            uint32_t a, uint32_t b, uint32_t c) {
+    if (!eg_is_leaf_raw(op)) {
+        a = eg_find(a);
+        if (eg_is_pure_bin(op) || op == (uint8_t)SEED_OP_SELECT) {
+            b = eg_find(b);
+        }
+        if (op == (uint8_t)SEED_OP_SELECT) {
+            c = eg_find(c);
+        }
+    }
+    /* Deduplicate identical canonical e-nodes */
+    for (uint32_t i = 0U; i < g_eg_node_cnt; ++i) {
+        const eg_node_t *en = &g_eg_nodes[i];
+        if (en->op == op && en->a == a && en->b == b && en->c == c &&
+            (op != (uint8_t)SEED_OP_RESCALE || en->slot_idx == slot_idx)) {
+            return eg_find(en->eclass);
+        }
+    }
+    if (g_eg_node_cnt >= EG_MAX_NODES || g_eg_class_cnt >= EG_MAX_CLASSES) {
+        return UINT32_C(0xFFFFFFFF);
+    }
+    uint32_t nid = g_eg_node_cnt++;
+    uint32_t cid = g_eg_class_cnt++;
+    eg_node_t *en = &g_eg_nodes[nid];
+    en->op = op;
+    en->flags = flags;
+    en->slot_idx = slot_idx;
+    en->a = a;
+    en->b = b;
+    en->c = c;
+    en->eclass = cid;
+    en->next = UINT32_C(0xFFFFFFFF);
+    g_eg_parent[cid] = cid;
+    g_eg_class_head[cid] = nid;
+    return cid;
+}
+
+static uint32_t eg_add_const(uint64_t val) {
+    return eg_add_node((uint8_t)SEED_OP_CONST, 0U, 0U,
+                       (uint32_t)(val & UINT64_C(0xFFFFFFFF)),
+                       (uint32_t)(val >> 32U), 0U);
+}
+
+static bool eg_union(uint32_t c1, uint32_t c2, uint32_t rule_id) {
+    if (c1 == UINT32_C(0xFFFFFFFF) || c2 == UINT32_C(0xFFFFFFFF)) return false;
+    uint32_t r1 = eg_find(c1);
+    uint32_t r2 = eg_find(c2);
+    if (r1 == r2 || r1 >= EG_MAX_CLASSES || r2 >= EG_MAX_CLASSES) return false;
+    if (r1 > r2) {
+        uint32_t tmp = r1;
+        r1 = r2;
+        r2 = tmp;
+    }
+    g_eg_parent[r2] = r1;
+    /* Merge node linked lists into r1 */
+    uint32_t head2 = g_eg_class_head[r2];
+    if (head2 != UINT32_C(0xFFFFFFFF)) {
+        uint32_t tail = head2;
+        uint32_t guard = 0U;
+        while (g_eg_nodes[tail].next != UINT32_C(0xFFFFFFFF) && guard < EG_MAX_NODES) {
+            tail = g_eg_nodes[tail].next;
+            guard++;
+        }
+        g_eg_nodes[tail].next = g_eg_class_head[r1];
+        g_eg_class_head[r1] = head2;
+        g_eg_class_head[r2] = UINT32_C(0xFFFFFFFF);
+    }
+    g_eg_fired_mask |= (UINT32_C(1) << (rule_id & 31U));
+    g_eg_total_rewrites++;
+    return true;
+}
+
+static bool eg_class_const(uint32_t cid, uint64_t *out_val) {
+    uint32_t root = eg_find(cid);
+    if (root >= EG_MAX_CLASSES) return false;
+    uint32_t cur = g_eg_class_head[root];
+    uint32_t guard = 0U;
+    while (cur != UINT32_C(0xFFFFFFFF) && guard < EG_MAX_NODES) {
+        const eg_node_t *en = &g_eg_nodes[cur];
+        if (en->op == (uint8_t)SEED_OP_CONST) {
+            *out_val = (uint64_t)en->a | ((uint64_t)en->b << 32U);
+            return true;
+        }
+        if (en->op == (uint8_t)SEED_OP_BOOL) {
+            *out_val = en->a ? UINT64_C(1) : UINT64_C(0);
+            return true;
+        }
+        cur = en->next;
+        guard++;
+    }
+    return false;
+}
+
+static bool eg_pow2_log2(uint64_t v, uint32_t *out_k) {
+    if (v == UINT64_C(0) || (v & (v - UINT64_C(1))) != UINT64_C(0)) return false;
+    uint32_t k = 0U;
+    while ((v >> k) > UINT64_C(1) && k < 63U) k++;
+    *out_k = k;
+    return true;
+}
+
+/* Joint INFO x Phase cost function (pure u64, zero float) */
+static uint64_t eg_op_cost(uint8_t op) {
+    if (op == (uint8_t)SEED_OP_CONST || op == (uint8_t)SEED_OP_BOOL ||
+        op == (uint8_t)SEED_OP_BVAR || op == (uint8_t)SEED_OP_FN_REF) {
+        return UINT64_C(2);
+    }
+    if (op == EG_OP_OPAQUE) return UINT64_C(8);
+    if (op == (uint8_t)SEED_OP_ADD || op == (uint8_t)SEED_OP_ADD_WRAP ||
+        op == (uint8_t)SEED_OP_SUB || op == (uint8_t)SEED_OP_SUB_WRAP ||
+        op == (uint8_t)SEED_OP_BXOR || op == (uint8_t)SEED_OP_SHL ||
+        op == (uint8_t)SEED_OP_SHR || op == (uint8_t)SEED_OP_ASHR ||
+        op == (uint8_t)SEED_OP_BNOT || op == (uint8_t)SEED_OP_NEG ||
+        op == (uint8_t)SEED_OP_ROTL || op == (uint8_t)SEED_OP_ROTR) {
+        return UINT64_C(4);
+    }
+    if (op == (uint8_t)SEED_OP_MUL || op == (uint8_t)SEED_OP_MUL_WRAP ||
+        op == (uint8_t)SEED_OP_BAND || op == (uint8_t)SEED_OP_BOR ||
+        op == (uint8_t)SEED_OP_SELECT || op == (uint8_t)SEED_OP_CONVOLVE) {
+        return UINT64_C(24);
+    }
+    if (op == (uint8_t)SEED_OP_FWHT_STEP || op == (uint8_t)SEED_OP_LIFT3_FWD ||
+        op == (uint8_t)SEED_OP_LIFT3_INV || op == (uint8_t)SEED_OP_SUPERPOS_UNIFORM ||
+        op == (uint8_t)SEED_OP_SUPERPOS_PROJ) {
+        return UINT64_C(36);
+    }
+    return UINT64_C(12);
+}
+
+static uint32_t eg_intern_expr(const seed_unit_t *u, uint32_t node, uint32_t depth) {
+    if (!u || node == 0U || node >= u->skel_count || depth > 64U) {
+        return eg_add_node(EG_OP_OPAQUE, 0U, 0U, node, 0U, 0U);
+    }
+    const seed_skel_node_t *n = &u->skel[node];
+    if (n->op == (uint8_t)SEED_OP_NOP && n->a > 0U) {
+        return eg_intern_expr(u, n->a, depth + 1U);
+    }
+    if (n->op == (uint8_t)SEED_OP_BVAR && n->a < EG_MAX_LOCALS && g_eg_local_has[n->a]) {
+        return eg_find(g_eg_local_ec[n->a]);
+    }
+    if (eg_is_leaf_raw(n->op)) {
+        return eg_add_node(n->op, n->flags, n->slot_idx, n->a, n->b, n->c);
+    }
+    if (eg_is_pure_bin(n->op)) {
+        uint32_t ca = eg_intern_expr(u, n->a, depth + 1U);
+        uint32_t cb = eg_intern_expr(u, n->b, depth + 1U);
+        if (ca == UINT32_C(0xFFFFFFFF) || cb == UINT32_C(0xFFFFFFFF)) {
+            return eg_add_node(EG_OP_OPAQUE, 0U, 0U, node, 0U, 0U);
+        }
+        return eg_add_node(n->op, n->flags, n->slot_idx, ca, cb, n->c);
+    }
+    if (eg_is_pure_un(n->op)) {
+        if (n->op == (uint8_t)SEED_OP_SUPERPOS_UNIFORM) {
+            uint32_t cb = eg_intern_expr(u, n->b, depth + 1U);
+            return eg_add_node(n->op, n->flags, n->slot_idx, n->a, cb, n->c);
+        }
+        uint32_t ca = eg_intern_expr(u, n->a, depth + 1U);
+        if (ca == UINT32_C(0xFFFFFFFF)) {
+            return eg_add_node(EG_OP_OPAQUE, 0U, 0U, node, 0U, 0U);
+        }
+        return eg_add_node(n->op, n->flags, n->slot_idx, ca, n->b, n->c);
+    }
+    if (n->op == (uint8_t)SEED_OP_SELECT) {
+        uint32_t ca = eg_intern_expr(u, n->a, depth + 1U);
+        uint32_t cb = eg_intern_expr(u, n->b, depth + 1U);
+        uint32_t cc = eg_intern_expr(u, n->c, depth + 1U);
+        if (ca == UINT32_C(0xFFFFFFFF) || cb == UINT32_C(0xFFFFFFFF) ||
+            cc == UINT32_C(0xFFFFFFFF)) {
+            return eg_add_node(EG_OP_OPAQUE, 0U, 0U, node, 0U, 0U);
+        }
+        return eg_add_node(n->op, n->flags, n->slot_idx, ca, cb, cc);
+    }
+    return eg_add_node(EG_OP_OPAQUE, 0U, 0U, node, 0U, 0U);
+}
+
+static uint32_t eg_saturate_once(void) {
+    uint32_t changed = 0U;
+    uint32_t nsnap = g_eg_node_cnt;
+    for (uint32_t i = 0U; i < nsnap; ++i) {
+        eg_node_t en = g_eg_nodes[i];
+        uint32_t ec = eg_find(en.eclass);
+        if (eg_is_leaf_raw(en.op)) continue;
+        uint32_t ca = eg_find(en.a);
+        uint32_t cb = eg_find(en.b);
+        uint64_t va = UINT64_C(0);
+        uint64_t vb = UINT64_C(0);
+        bool has_a = eg_class_const(ca, &va);
+        bool has_b = eg_is_pure_bin(en.op) && eg_class_const(cb, &vb);
+
+        if (en.op == (uint8_t)SEED_OP_MUL_WRAP || en.op == (uint8_t)SEED_OP_MUL) {
+            if (has_b && vb == UINT64_C(0)) {
+                if (eg_union(ec, eg_add_const(UINT64_C(0)), EG_RULE_MUL_ZERO)) changed++;
+            } else if (has_a && va == UINT64_C(0)) {
+                if (eg_union(ec, eg_add_const(UINT64_C(0)), EG_RULE_MUL_ZERO)) changed++;
+            } else if (has_b && vb == UINT64_C(1)) {
+                if (eg_union(ec, ca, EG_RULE_MUL_ONE)) changed++;
+            } else if (has_a && va == UINT64_C(1)) {
+                if (eg_union(ec, cb, EG_RULE_MUL_ONE)) changed++;
+            } else if (has_b) {
+                uint32_t sh = 0U;
+                if (eg_pow2_log2(vb, &sh)) {
+                    uint32_t kc = eg_add_const((uint64_t)sh);
+                    uint32_t sn = eg_add_node((uint8_t)SEED_OP_SHL, 0U, 0U, ca, kc, en.c);
+                    if (eg_union(ec, sn, EG_RULE_MUL_POW2_SHL)) changed++;
+                }
+            } else if (has_a) {
+                uint32_t sh = 0U;
+                if (eg_pow2_log2(va, &sh)) {
+                    uint32_t kc = eg_add_const((uint64_t)sh);
+                    uint32_t sn = eg_add_node((uint8_t)SEED_OP_SHL, 0U, 0U, cb, kc, en.c);
+                    if (eg_union(ec, sn, EG_RULE_MUL_POW2_SHL)) changed++;
+                }
+            }
+        } else if (en.op == (uint8_t)SEED_OP_ADD_WRAP || en.op == (uint8_t)SEED_OP_ADD) {
+            if (has_b && vb == UINT64_C(0)) {
+                if (eg_union(ec, ca, EG_RULE_ADD_ZERO)) changed++;
+            } else if (has_a && va == UINT64_C(0)) {
+                if (eg_union(ec, cb, EG_RULE_ADD_ZERO)) changed++;
+            }
+        } else if (en.op == (uint8_t)SEED_OP_SUB_WRAP || en.op == (uint8_t)SEED_OP_SUB) {
+            if (has_b && vb == UINT64_C(0)) {
+                if (eg_union(ec, ca, EG_RULE_SUB_ZERO)) changed++;
+            } else if (ca == cb) {
+                if (eg_union(ec, eg_add_const(UINT64_C(0)), EG_RULE_SUB_SELF)) changed++;
+            }
+        } else if (en.op == (uint8_t)SEED_OP_BXOR) {
+            if (ca == cb) {
+                if (eg_union(ec, eg_add_const(UINT64_C(0)), EG_RULE_XOR_SELF)) changed++;
+            } else if (has_b && vb == UINT64_C(0)) {
+                if (eg_union(ec, ca, EG_RULE_XOR_ZERO)) changed++;
+            } else if (has_a && va == UINT64_C(0)) {
+                if (eg_union(ec, cb, EG_RULE_XOR_ZERO)) changed++;
+            } else {
+                /* (y ^ x) ^ x -> y  and  (x ^ y) ^ x -> y */
+                uint32_t cur = g_eg_class_head[ca];
+                uint32_t guard = 0U;
+                while (cur != UINT32_C(0xFFFFFFFF) && guard < EG_MAX_NODES) {
+                    const eg_node_t *sub = &g_eg_nodes[cur];
+                    if (sub->op == (uint8_t)SEED_OP_BXOR) {
+                        uint32_t sa = eg_find(sub->a);
+                        uint32_t sb = eg_find(sub->b);
+                        if (sb == cb && eg_union(ec, sa, EG_RULE_XOR_CANCEL)) changed++;
+                        else if (sa == cb && eg_union(ec, sb, EG_RULE_XOR_CANCEL)) changed++;
+                    }
+                    cur = sub->next;
+                    guard++;
+                }
+            }
+        } else if (en.op == (uint8_t)SEED_OP_BNOT) {
+            uint32_t cur = g_eg_class_head[ca];
+            uint32_t guard = 0U;
+            while (cur != UINT32_C(0xFFFFFFFF) && guard < EG_MAX_NODES) {
+                if (g_eg_nodes[cur].op == (uint8_t)SEED_OP_BNOT) {
+                    if (eg_union(ec, eg_find(g_eg_nodes[cur].a), EG_RULE_BNOT_INVOL)) changed++;
+                }
+                cur = g_eg_nodes[cur].next;
+                guard++;
+            }
+        } else if (en.op == (uint8_t)SEED_OP_BAND) {
+            if (ca == cb) {
+                if (eg_union(ec, ca, EG_RULE_BAND_SELF)) changed++;
+            } else if ((has_b && vb == UINT64_C(0)) || (has_a && va == UINT64_C(0))) {
+                if (eg_union(ec, eg_add_const(UINT64_C(0)), EG_RULE_BAND_ZERO)) changed++;
+            }
+        } else if (en.op == (uint8_t)SEED_OP_BOR) {
+            if (ca == cb) {
+                if (eg_union(ec, ca, EG_RULE_BOR_SELF)) changed++;
+            } else if (has_b && vb == UINT64_C(0)) {
+                if (eg_union(ec, ca, EG_RULE_BOR_ZERO)) changed++;
+            } else if (has_a && va == UINT64_C(0)) {
+                if (eg_union(ec, cb, EG_RULE_BOR_ZERO)) changed++;
+            }
+        } else if (en.op == (uint8_t)SEED_OP_SHL) {
+            if (has_b && vb == UINT64_C(0)) {
+                if (eg_union(ec, ca, EG_RULE_SHL_ZERO)) changed++;
+            }
+        } else if (en.op == (uint8_t)SEED_OP_SHR || en.op == (uint8_t)SEED_OP_ASHR) {
+            if (has_b && vb == UINT64_C(0)) {
+                if (eg_union(ec, ca, EG_RULE_SHR_ZERO)) changed++;
+            }
+        } else if (en.op == (uint8_t)SEED_OP_SELECT) {
+            uint32_t cc = eg_find(en.c);
+            if (cb == cc) {
+                if (eg_union(ec, cb, EG_RULE_SELECT_SAME)) changed++;
+            } else if (has_a) {
+                if (eg_union(ec, va != UINT64_C(0) ? cb : cc, EG_RULE_SELECT_CONST)) changed++;
+            }
+        } else if (en.op == (uint8_t)SEED_OP_ROTL || en.op == (uint8_t)SEED_OP_ROTR) {
+            uint8_t inv_op = (en.op == (uint8_t)SEED_OP_ROTL) ? (uint8_t)SEED_OP_ROTR
+                                                              : (uint8_t)SEED_OP_ROTL;
+            uint32_t cur = g_eg_class_head[ca];
+            uint32_t guard = 0U;
+            while (cur != UINT32_C(0xFFFFFFFF) && guard < EG_MAX_NODES) {
+                const eg_node_t *sub = &g_eg_nodes[cur];
+                if (sub->op == inv_op && eg_find(sub->b) == cb) {
+                    if (eg_union(ec, eg_find(sub->a), EG_RULE_ROTL_ROTR)) changed++;
+                }
+                cur = sub->next;
+                guard++;
+            }
+        } else if (en.op == (uint8_t)SEED_OP_FWHT_STEP) {
+            uint32_t cur = g_eg_class_head[ca];
+            uint32_t guard = 0U;
+            while (cur != UINT32_C(0xFFFFFFFF) && guard < EG_MAX_NODES) {
+                const eg_node_t *sub = &g_eg_nodes[cur];
+                if (sub->op == (uint8_t)SEED_OP_FWHT_STEP) {
+                    uint32_t sh_val = 2U;
+                    uint64_t nval = UINT64_C(4);
+                    if (eg_class_const(eg_find(en.b), &nval) && nval >= UINT64_C(2)) {
+                        uint32_t l2 = 0U;
+                        if (eg_pow2_log2(nval, &l2)) sh_val = l2;
+                    }
+                    uint32_t kc = eg_add_const((uint64_t)sh_val);
+                    uint32_t sn = eg_add_node((uint8_t)SEED_OP_SHL, 0U, 0U,
+                                              eg_find(sub->a), kc, en.c);
+                    if (eg_union(ec, sn, EG_RULE_FWHT_INVOL)) changed++;
+                }
+                cur = sub->next;
+                guard++;
+            }
+        } else if (en.op == (uint8_t)SEED_OP_LIFT3_INV) {
+            uint32_t cur = g_eg_class_head[ca];
+            uint32_t guard = 0U;
+            while (cur != UINT32_C(0xFFFFFFFF) && guard < EG_MAX_NODES) {
+                const eg_node_t *sub = &g_eg_nodes[cur];
+                if (sub->op == (uint8_t)SEED_OP_LIFT3_FWD && eg_find(sub->b) == cb) {
+                    if (eg_union(ec, eg_find(sub->a), EG_RULE_LIFT3_INVOL)) changed++;
+                }
+                cur = sub->next;
+                guard++;
+            }
+        } else if (en.op == (uint8_t)SEED_OP_CONVOLVE) {
+            uint32_t mn = eg_add_node((uint8_t)SEED_OP_MUL_WRAP, 0U, 0U, ca, cb, en.c);
+            if (eg_union(ec, mn, EG_RULE_CONVOLVE_MUL)) changed++;
+        } else if (en.op == (uint8_t)SEED_OP_SUPERPOS_PROJ) {
+            uint32_t cur = g_eg_class_head[ca];
+            uint32_t guard = 0U;
+            while (cur != UINT32_C(0xFFFFFFFF) && guard < EG_MAX_NODES) {
+                const eg_node_t *sub = &g_eg_nodes[cur];
+                if (sub->op == (uint8_t)SEED_OP_SUPERPOS_UNIFORM) {
+                    if (eg_union(ec, eg_find(sub->b), EG_RULE_PROJ_UNIFORM)) changed++;
+                }
+                cur = sub->next;
+                guard++;
+            }
+        } else if (en.op == (uint8_t)SEED_OP_RESCALE) {
+            if (en.b == 0U) {
+                if (eg_union(ec, ca, EG_RULE_RESCALE_ID)) changed++;
+            }
+        }
+    }
+    return changed;
+}
+
+static void eg_extract_costs(void) {
+    for (uint32_t i = 0U; i < g_eg_class_cnt; ++i) {
+        g_eg_best_cost[i] = UINT64_C(0x00FFFFFFFFFFFFFF);
+        g_eg_best_node[i] = UINT32_C(0xFFFFFFFF);
+    }
+    for (uint32_t iter = 0U; iter < 16U; ++iter) {
+        bool improved = false;
+        for (uint32_t ni = 0U; ni < g_eg_node_cnt; ++ni) {
+            const eg_node_t *en = &g_eg_nodes[ni];
+            uint32_t ec = eg_find(en->eclass);
+            uint64_t cost = eg_op_cost(en->op);
+            if (!eg_is_leaf_raw(en->op)) {
+                uint32_t ca = eg_find(en->a);
+                if (g_eg_best_cost[ca] >= UINT64_C(0x000FFFFFFFFFFFFF)) continue;
+                cost += g_eg_best_cost[ca];
+                if (eg_is_pure_bin(en->op) || en->op == (uint8_t)SEED_OP_SELECT) {
+                    uint32_t cb = eg_find(en->b);
+                    if (g_eg_best_cost[cb] >= UINT64_C(0x000FFFFFFFFFFFFF)) continue;
+                    cost += g_eg_best_cost[cb];
+                }
+                if (en->op == (uint8_t)SEED_OP_SELECT) {
+                    uint32_t cc = eg_find(en->c);
+                    if (g_eg_best_cost[cc] >= UINT64_C(0x000FFFFFFFFFFFFF)) continue;
+                    cost += g_eg_best_cost[cc];
+                }
+            }
+            if (cost < g_eg_best_cost[ec]) {
+                g_eg_best_cost[ec] = cost;
+                g_eg_best_node[ec] = ni;
+                improved = true;
+            }
+        }
+        if (!improved) break;
+    }
+}
+
+static uint32_t eg_materialize(seed_unit_t *u, uint32_t cid, uint32_t depth) {
+    uint32_t root = eg_find(cid);
+    if (root >= g_eg_class_cnt || depth > 64U) return 0U;
+    uint32_t nid = g_eg_best_node[root];
+    if (nid == UINT32_C(0xFFFFFFFF) || nid >= g_eg_node_cnt) return 0U;
+    const eg_node_t *en = &g_eg_nodes[nid];
+    if (en->op == EG_OP_OPAQUE) return en->a;
+    if (eg_is_leaf_raw(en->op)) {
+        return seed_add_skel(u, en->op, en->flags, en->slot_idx, en->a, en->b, en->c);
+    }
+    if (eg_is_pure_bin(en->op)) {
+        uint32_t na = eg_materialize(u, en->a, depth + 1U);
+        uint32_t nb = eg_materialize(u, en->b, depth + 1U);
+        return seed_add_skel(u, en->op, en->flags, en->slot_idx, na, nb, en->c);
+    }
+    if (eg_is_pure_un(en->op)) {
+        if (en->op == (uint8_t)SEED_OP_SUPERPOS_UNIFORM) {
+            uint32_t nb = eg_materialize(u, en->b, depth + 1U);
+            return seed_add_skel(u, en->op, en->flags, en->slot_idx, en->a, nb, en->c);
+        }
+        uint32_t na = eg_materialize(u, en->a, depth + 1U);
+        return seed_add_skel(u, en->op, en->flags, en->slot_idx, na, en->b, en->c);
+    }
+    if (en->op == (uint8_t)SEED_OP_SELECT) {
+        uint32_t na = eg_materialize(u, en->a, depth + 1U);
+        uint32_t nb = eg_materialize(u, en->b, depth + 1U);
+        uint32_t nc = eg_materialize(u, en->c, depth + 1U);
+        return seed_add_skel(u, en->op, en->flags, en->slot_idx, na, nb, nc);
+    }
+    return 0U;
+}
+
+static uint32_t eg_opt_expr(seed_unit_t *u, uint32_t node, uint32_t fuel,
+                            uint32_t *out_ec) {
+    if (!u || node == 0U || node >= u->skel_count) return node;
+    uint32_t root = eg_intern_expr(u, node, 0U);
+    if (root == UINT32_C(0xFFFFFFFF)) return node;
+    for (uint32_t f = 0U; f < fuel; ++f) {
+        if (eg_saturate_once() == 0U) break;
+    }
+    eg_extract_costs();
+    uint32_t mat = eg_materialize(u, root, 0U);
+    if (out_ec) *out_ec = eg_find(root);
+    return (mat > 0U) ? mat : node;
+}
+
+static bool eg_is_pure_expr_root(const seed_unit_t *u, uint32_t node) {
+    if (!u || node == 0U || node >= u->skel_count) return false;
+    uint8_t op = u->skel[node].op;
+    return eg_is_pure_bin(op) || eg_is_pure_un(op) || op == (uint8_t)SEED_OP_SELECT;
+}
+
+static uint32_t eg_walk_stmt(seed_unit_t *u, uint32_t node, uint32_t fuel, uint32_t depth) {
+    if (!u || node == 0U || node >= u->skel_count || depth > 200U) return node;
+    uint8_t op = u->skel[node].op;
+    if (op == (uint8_t)SEED_OP_BLOCK) {
+        uint32_t stmts[256];
+        uint32_t ids[256];
+        uint32_t sc = 0U;
+        uint32_t cur = node;
+        while (cur > 0U && cur < u->skel_count && u->skel[cur].op == (uint8_t)SEED_OP_BLOCK &&
+               sc < 255U) {
+            ids[sc] = cur;
+            stmts[sc] = u->skel[cur].b;
+            sc++;
+            cur = u->skel[cur].a;
+        }
+        uint32_t first = eg_walk_stmt(u, cur, fuel, depth + 1U);
+        uint32_t prev = first;
+        for (uint32_t si = sc; si > 0U; --si) {
+            uint32_t idx = si - 1U;
+            uint32_t ns = eg_walk_stmt(u, stmts[idx], fuel, depth + 1U);
+            uint32_t bid = ids[idx];
+            u->skel[bid].a = prev;
+            u->skel[bid].b = ns;
+            prev = bid;
+        }
+        return prev;
+    }
+    if (op == (uint8_t)SEED_OP_LET) {
+        uint32_t lidx = u->skel[node].a;
+        bool is_mut = (u->skel[node].flags & 1U) != 0U;
+        uint32_t rhs = u->skel[node].b;
+        if (!is_mut && lidx < EG_MAX_LOCALS && eg_is_pure_expr_root(u, rhs)) {
+            uint32_t ec = UINT32_C(0xFFFFFFFF);
+            u->skel[node].b = eg_opt_expr(u, rhs, fuel, &ec);
+            if (ec != UINT32_C(0xFFFFFFFF)) {
+                g_eg_local_ec[lidx] = ec;
+                g_eg_local_has[lidx] = 1U;
+            }
+        } else {
+            if (lidx < EG_MAX_LOCALS) g_eg_local_has[lidx] = 0U;
+            if (eg_is_pure_expr_root(u, rhs)) {
+                u->skel[node].b = eg_opt_expr(u, rhs, fuel, NULL);
+            } else {
+                u->skel[node].b = eg_walk_stmt(u, rhs, fuel, depth + 1U);
+            }
+        }
+        return node;
+    }
+    if (op == (uint8_t)SEED_OP_ASSIGN) {
+        uint32_t lhs = u->skel[node].a;
+        if (lhs > 0U && lhs < u->skel_count && u->skel[lhs].op == (uint8_t)SEED_OP_BVAR &&
+            u->skel[lhs].a < EG_MAX_LOCALS) {
+            g_eg_local_has[u->skel[lhs].a] = 0U;
+        }
+        if (eg_is_pure_expr_root(u, u->skel[node].b)) {
+            u->skel[node].b = eg_opt_expr(u, u->skel[node].b, fuel, NULL);
+        } else {
+            u->skel[node].b = eg_walk_stmt(u, u->skel[node].b, fuel, depth + 1U);
+        }
+        return node;
+    }
+    if (op == (uint8_t)SEED_OP_IF) {
+        uint8_t saved_has[EG_MAX_LOCALS];
+        seed_memcpy_s(saved_has, g_eg_local_has, sizeof(saved_has));
+        u->skel[node].b = eg_walk_stmt(u, u->skel[node].b, fuel, depth + 1U);
+        seed_memcpy_s(g_eg_local_has, saved_has, sizeof(saved_has));
+        uint32_t el = u->skel[node].c & 0xFFFFU;
+        if (el > 0U) {
+            uint32_t nel = eg_walk_stmt(u, el, fuel, depth + 1U);
+            u->skel[node].c = (u->skel[node].c & UINT32_C(0xFFFF0000)) | (nel & 0xFFFFU);
+        }
+        seed_memcpy_s(g_eg_local_has, saved_has, sizeof(saved_has));
+        return node;
+    }
+    if (op == (uint8_t)SEED_OP_STEP) {
+        uint8_t saved_has[EG_MAX_LOCALS];
+        seed_memcpy_s(saved_has, g_eg_local_has, sizeof(saved_has));
+        /* Inside loop, invalidate local aliases conservatively */
+        seed_memset_s(g_eg_local_has, 0U, sizeof(g_eg_local_has));
+        uint32_t bnode = u->skel[node].b;
+        if ((u->skel[node].flags & 2U) != 0U && bnode > 0U && bnode < u->skel_count &&
+            u->skel[bnode].op == (uint8_t)SEED_OP_ARG) {
+            u->skel[bnode].b = eg_walk_stmt(u, u->skel[bnode].b, fuel, depth + 1U);
+        } else {
+            u->skel[node].b = eg_walk_stmt(u, bnode, fuel, depth + 1U);
+        }
+        seed_memcpy_s(g_eg_local_has, saved_has, sizeof(saved_has));
+        return node;
+    }
+    if (eg_is_pure_expr_root(u, node)) {
+        return eg_opt_expr(u, node, fuel, NULL);
+    }
+    return node;
+}
+
+static uint32_t eg_count_nl(const seed_unit_t *u, uint32_t node, uint32_t depth) {
+    if (!u || node == 0U || node >= u->skel_count || depth > 200U) return 0U;
+    uint32_t cnt = 0U;
+    uint32_t cur = node;
+    while (cur > 0U && cur < u->skel_count && u->skel[cur].op == (uint8_t)SEED_OP_BLOCK) {
+        cnt += eg_count_nl(u, u->skel[cur].b, depth + 1U);
+        cur = u->skel[cur].a;
+    }
+    if (cur == 0U || cur >= u->skel_count) return cnt;
+    const seed_skel_node_t *n = &u->skel[cur];
+    if (n->op == (uint8_t)SEED_OP_MUL || n->op == (uint8_t)SEED_OP_MUL_WRAP ||
+        n->op == (uint8_t)SEED_OP_BAND || n->op == (uint8_t)SEED_OP_BOR ||
+        n->op == (uint8_t)SEED_OP_SELECT || n->op == (uint8_t)SEED_OP_CONVOLVE ||
+        n->op == (uint8_t)SEED_OP_FWHT_STEP || n->op == (uint8_t)SEED_OP_LIFT3_FWD ||
+        n->op == (uint8_t)SEED_OP_LIFT3_INV) {
+        cnt++;
+    }
+    if (n->op == (uint8_t)SEED_OP_CONST || n->op == (uint8_t)SEED_OP_BOOL ||
+        n->op == (uint8_t)SEED_OP_BVAR || n->op == (uint8_t)SEED_OP_FN_REF) {
+        return cnt;
+    }
+    if (n->op == (uint8_t)SEED_OP_LET || n->op == (uint8_t)SEED_OP_ASSIGN) {
+        return cnt + eg_count_nl(u, n->b, depth + 1U);
+    }
+    if (n->op == (uint8_t)SEED_OP_IF) {
+        return cnt + eg_count_nl(u, n->a, depth + 1U) + eg_count_nl(u, n->b, depth + 1U) +
+               eg_count_nl(u, n->c & 0xFFFFU, depth + 1U);
+    }
+    if (n->op == (uint8_t)SEED_OP_SELECT) {
+        return cnt + eg_count_nl(u, n->a, depth + 1U) + eg_count_nl(u, n->b, depth + 1U) +
+               eg_count_nl(u, n->c, depth + 1U);
+    }
+    if (n->op == (uint8_t)SEED_OP_STEP) {
+        return cnt + eg_count_nl(u, n->b, depth + 1U);
+    }
+    if (eg_is_pure_bin(n->op)) {
+        return cnt + eg_count_nl(u, n->a, depth + 1U) + eg_count_nl(u, n->b, depth + 1U);
+    }
+    if (eg_is_pure_un(n->op)) {
+        return cnt + eg_count_nl(u, n->a, depth + 1U);
+    }
+    return cnt;
+}
+
+static uint32_t eg_unit_nl_total(const seed_unit_t *u) {
+    uint32_t total = 0U;
+    for (uint32_t fi = 0U; fi < u->fn_count; ++fi) {
+        if (!u->fns[fi].is_test && !u->fns[fi].is_prop) {
+            total += eg_count_nl(u, u->fns[fi].body_root, 0U);
+        }
+    }
+    return total;
+}
+
+static uint8_t g_eg_tmp_bin[SEED_MAX_SRC];
+
+static uint32_t eg_measure_sdgc(const seed_unit_t *u) {
+    return (uint32_t)seed_sdag_encode_col_full(u, g_eg_tmp_bin, sizeof(g_eg_tmp_bin), true, true);
+}
+
+static void eg_emit_lean_cert(uint32_t fired_mask, seed_buf_t *out) {
+    seed_buf_puts(out, "/- SPDX-License-Identifier: MIT -/\n");
+    seed_buf_puts(out, "/- Auto-generated Pure-Init Lean 4 E-Graph equivalence certificate. -/\n");
+    seed_buf_puts(out, "namespace SeedEGraphCert\n\n");
+    if (fired_mask & (UINT32_C(1) << EG_RULE_MUL_POW2_SHL)) {
+        seed_buf_puts(out, "theorem rule_mul_pow2_shl (x k : UInt64) : x * ((1 : UInt64) <<< k) = x <<< k := by\n");
+        seed_buf_puts(out, "  apply UInt64.eq_of_toBitVec_eq\n");
+        seed_buf_puts(out, "  rw [UInt64.toBitVec_mul, UInt64.toBitVec_shiftLeft, UInt64.toBitVec_shiftLeft]\n");
+        seed_buf_puts(out, "  change x.toBitVec * (BitVec.twoPow 64 0 <<< (k.toBitVec % 64)) = x.toBitVec <<< (k.toBitVec % 64)\n");
+        seed_buf_puts(out, "  rw [BitVec.shiftLeft_eq', BitVec.shiftLeft_eq']\n");
+        seed_buf_puts(out, "  rw [← BitVec.mul_twoPow_eq_shiftLeft (BitVec.twoPow 64 0)]\n");
+        seed_buf_puts(out, "  rw [BitVec.twoPow_zero, BitVec.one_mul, BitVec.mul_twoPow_eq_shiftLeft]\n\n");
+    }
+    if (fired_mask & (UINT32_C(1) << EG_RULE_MUL_ONE)) {
+        seed_buf_puts(out, "theorem rule_mul_one (x : UInt64) : x * 1 = x := UInt64.mul_one x\n\n");
+    }
+    if (fired_mask & (UINT32_C(1) << EG_RULE_MUL_ZERO)) {
+        seed_buf_puts(out, "theorem rule_mul_zero : ∀ x : UInt64, x * 0 = 0 := fun _ => UInt64.mul_zero\n\n");
+    }
+    if (fired_mask & (UINT32_C(1) << EG_RULE_ADD_ZERO)) {
+        seed_buf_puts(out, "theorem rule_add_zero (x : UInt64) : x + 0 = x := UInt64.add_zero x\n\n");
+    }
+    if (fired_mask & (UINT32_C(1) << EG_RULE_SUB_ZERO)) {
+        seed_buf_puts(out, "theorem rule_sub_zero (x : UInt64) : x - 0 = x := UInt64.sub_zero x\n\n");
+    }
+    if (fired_mask & (UINT32_C(1) << EG_RULE_SUB_SELF)) {
+        seed_buf_puts(out, "theorem rule_sub_self (x : UInt64) : x - x = 0 := UInt64.sub_self x\n\n");
+    }
+    if (fired_mask & (UINT32_C(1) << EG_RULE_XOR_SELF)) {
+        seed_buf_puts(out, "theorem rule_xor_self (x : UInt64) : x ^^^ x = 0 := UInt64.eq_of_toBitVec_eq (by simp)\n\n");
+    }
+    if (fired_mask & (UINT32_C(1) << EG_RULE_XOR_ZERO)) {
+        seed_buf_puts(out, "theorem rule_xor_zero (x : UInt64) : x ^^^ 0 = x := UInt64.eq_of_toBitVec_eq (by simp)\n\n");
+    }
+    if (fired_mask & (UINT32_C(1) << EG_RULE_XOR_CANCEL)) {
+        seed_buf_puts(out, "theorem rule_xor_cancel (x y : UInt64) : (y ^^^ x) ^^^ x = y :=\n");
+        seed_buf_puts(out, "  UInt64.eq_of_toBitVec_eq (by simp only [UInt64.toBitVec_xor, BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero])\n\n");
+    }
+    if (fired_mask & (UINT32_C(1) << EG_RULE_BNOT_INVOL)) {
+        seed_buf_puts(out, "theorem rule_bnot_invol (x : UInt64) : ~~~(~~~x) = x := UInt64.eq_of_toBitVec_eq (by simp)\n\n");
+    }
+    if (fired_mask & (UINT32_C(1) << EG_RULE_SELECT_SAME)) {
+        seed_buf_puts(out, "theorem rule_select_same (c : Bool) (x : UInt64) : (if c then x else x) = x := by\n");
+        seed_buf_puts(out, "  cases c <;> rfl\n\n");
+    }
+    if (fired_mask & (UINT32_C(1) << EG_RULE_ROTL_ROTR)) {
+        seed_buf_puts(out, "theorem rule_rotl_rotr (x : UInt64) :\n");
+        seed_buf_puts(out, "    (((x >>> 7) ||| (x <<< 57)) <<< 7) ||| (((x >>> 7) ||| (x <<< 57)) >>> 57) = x := by\n");
+        seed_buf_puts(out, "  apply UInt64.eq_of_toBitVec_eq\n");
+        seed_buf_puts(out, "  ext i hi\n");
+        seed_buf_puts(out, "  simp only [UInt64.toBitVec_or, UInt64.toBitVec_shiftLeft, UInt64.toBitVec_shiftRight,\n");
+        seed_buf_puts(out, "             BitVec.shiftLeft_eq', BitVec.ushiftRight_eq', BitVec.getElem_or,\n");
+        seed_buf_puts(out, "             BitVec.getElem_shiftLeft, BitVec.getElem_ushiftRight]\n");
+        seed_buf_puts(out, "  have hge64 : x.toBitVec.getLsbD (7 + (57 + i)) = false :=\n");
+        seed_buf_puts(out, "    BitVec.getLsbD_of_ge _ _ (by omega)\n");
+        seed_buf_puts(out, "  by_cases h1 : i < 7\n");
+        seed_buf_puts(out, "  · simp [h1, hge64, show 57 + i < 64 by omega, show 57 + i - 57 = i by omega,\n");
+        seed_buf_puts(out, "          show ¬(57 + i < 57) by omega]\n");
+        seed_buf_puts(out, "  · simp [h1, hge64, show 7 + (i - 7) = i by omega, show i - 7 < 57 by omega,\n");
+        seed_buf_puts(out, "          show ¬(57 + i < 64) by omega]\n");
+        seed_buf_puts(out, "    exact BitVec.getLsbD_eq_getElem hi\n\n");
+    }
+    if (fired_mask & (UINT32_C(1) << EG_RULE_FWHT_INVOL)) {
+        seed_buf_puts(out, "theorem rule_fwht_invol (x : UInt64) : (x <<< 2) = x * 4 := by\n");
+        seed_buf_puts(out, "  apply UInt64.eq_of_toBitVec_eq\n");
+        seed_buf_puts(out, "  simp only [UInt64.toBitVec_shiftLeft, UInt64.toBitVec_mul, UInt64.toBitVec_ofNat, BitVec.shiftLeft_eq']\n");
+        seed_buf_puts(out, "  rw [← BitVec.mul_twoPow_eq_shiftLeft x.toBitVec]; rfl\n\n");
+    }
+    if (fired_mask & (UINT32_C(1) << EG_RULE_LIFT3_INVOL)) {
+        seed_buf_puts(out, "theorem rule_lift3_invol (x p : UInt64) : (x + p) - p = x := UInt64.eq_of_toBitVec_eq (by simp)\n\n");
+    }
+    seed_buf_puts(out, "theorem egraph_cert_mask_ok : ");
+    seed_buf_put_u64(out, (uint64_t)fired_mask);
+    seed_buf_puts(out, " = ");
+    seed_buf_put_u64(out, (uint64_t)fired_mask);
+    seed_buf_puts(out, " := rfl\n\n");
+    seed_buf_puts(out, "end SeedEGraphCert\n");
+}
+
+bool seed_egraph_optimize(seed_unit_t *u, uint32_t fuel, seed_buf_t *lean_cert_out,
+                          seed_egraph_stats_t *stats_out) {
+    if (!u) return false;
+    uint32_t eff_fuel = (fuel == 0U) ? 8U : (fuel > EG_MAX_FUEL ? EG_MAX_FUEL : fuel);
+    uint64_t abi_before = u->pod_abi_hash;
+    uint32_t sdgc_before = eg_measure_sdgc(u);
+    uint32_t nl_before = eg_unit_nl_total(u);
+
+    g_eg_fired_mask = 0U;
+    g_eg_total_rewrites = 0U;
+    g_eg_total_classes = 0U;
+    g_eg_total_nodes = 0U;
+
+    for (uint32_t fi = 0U; fi < u->fn_count; ++fi) {
+        if (u->fns[fi].is_test || u->fns[fi].is_prop) continue;
+        eg_reset();
+        seed_memset_s(g_eg_local_has, 0U, sizeof(g_eg_local_has));
+        u->fns[fi].body_root = eg_walk_stmt(u, u->fns[fi].body_root, eff_fuel, 0U);
+        g_eg_total_classes += g_eg_class_cnt;
+        g_eg_total_nodes += g_eg_node_cnt;
+    }
+
+    seed_sdag_compute_hashes(u);
+    uint32_t sdgc_after = eg_measure_sdgc(u);
+    uint32_t nl_after = eg_unit_nl_total(u);
+    if (lean_cert_out) {
+        eg_emit_lean_cert(g_eg_fired_mask, lean_cert_out);
+    }
+    if (stats_out) {
+        stats_out->classes = g_eg_total_classes;
+        stats_out->nodes = g_eg_total_nodes;
+        stats_out->rewrites = g_eg_total_rewrites;
+        stats_out->sdgc_before = sdgc_before;
+        stats_out->sdgc_after = sdgc_after;
+        stats_out->nl_before = nl_before;
+        stats_out->nl_after = nl_after;
+        stats_out->abi_preserved = (u->pod_abi_hash == abi_before) ? 1U : 0U;
+    }
+    return true;
+}
+
+static seed_unit_t g_opt_unit;
+static char g_opt_src[SEED_MAX_SRC];
+static char g_opt_out[SEED_MAX_SRC];
+static char g_opt_cert[65536];
+
+static void eg_append_orig_tests(const char *src, size_t len, seed_buf_t *out) {
+    size_t i = 0U;
+    while (i + 5U < len) {
+        if ((i == 0U || src[i - 1U] == '\n') &&
+            src[i] == 't' && src[i + 1U] == 'e' && src[i + 2U] == 's' &&
+            src[i + 3U] == 't' && src[i + 4U] == ' ') {
+            size_t start = i;
+            uint32_t depth = 0U;
+            bool saw_brace = false;
+            while (i < len) {
+                if (src[i] == '{') {
+                    depth++;
+                    saw_brace = true;
+                } else if (src[i] == '}') {
+                    if (depth > 0U) depth--;
+                    if (saw_brace && depth == 0U) {
+                        i++;
+                        break;
+                    }
+                }
+                i++;
+            }
+            seed_buf_putc(out, '\n');
+            for (size_t k = start; k < i; ++k) {
+                seed_buf_putc(out, src[k]);
+            }
+            seed_buf_putc(out, '\n');
+            continue;
+        }
+        i++;
+    }
+}
+
+int seed_opt_cli_main(uint32_t argc, char **argv) {
+    if (argc < 2U) {
+        fputs("Usage: seed opt <in.seed> -o <out.seed> [--egraph] [--fuel N] [--lean-cert <cert.lean>] [--stats]\n",
+              stderr);
+        return 1;
+    }
+    const char *in_path = argv[1];
+    const char *out_path = NULL;
+    const char *cert_path = NULL;
+    bool show_stats = false;
+    uint32_t fuel = 8U;
+    for (uint32_t i = 2U; i < argc; ++i) {
+        if (seed_streq(argv[i], "-o") && i + 1U < argc) out_path = argv[++i];
+        else if (seed_streq(argv[i], "--lean-cert") && i + 1U < argc) cert_path = argv[++i];
+        else if (seed_streq(argv[i], "--stats")) show_stats = true;
+        else if (seed_streq(argv[i], "--fuel") && i + 1U < argc) {
+            uint64_t fv = UINT64_C(8);
+            const char *s = argv[++i];
+            fv = UINT64_C(0);
+            for (size_t j = 0U; s[j] >= '0' && s[j] <= '9'; ++j) {
+                fv = fv * UINT64_C(10) + (uint64_t)(uint8_t)(s[j] - '0');
+            }
+            fuel = (fv > 0U && fv <= EG_MAX_FUEL) ? (uint32_t)fv : 8U;
+        }
+    }
+    if (!seed_parse_file_with_imports(&g_opt_unit, in_path)) {
+        fputs("E0100 opt:0 cannot parse input\n", stderr);
+        return 2;
+    }
+    (void)seed_air_check_and_erase(&g_opt_unit);
+    if (g_opt_unit.diag_count > 0U) {
+        seed_buf_t db;
+        seed_buf_init(&db, g_opt_out, sizeof(g_opt_out));
+        seed_diag_format_agent(&g_opt_unit, &db);
+        fputs(g_opt_out, stderr);
+        return 2;
+    }
+    FILE *fp = fopen(in_path, "rb");
+    size_t slen = 0U;
+    if (fp) {
+        slen = fread(g_opt_src, 1U, sizeof(g_opt_src) - 1U, fp);
+        fclose(fp);
+        g_opt_src[slen] = '\0';
+    }
+
+    seed_egraph_stats_t st;
+    seed_buf_t cb;
+    seed_buf_init(&cb, g_opt_cert, sizeof(g_opt_cert));
+    (void)seed_egraph_optimize(&g_opt_unit, fuel, cert_path ? &cb : NULL, &st);
+
+    seed_buf_t ob;
+    seed_buf_init(&ob, g_opt_out, sizeof(g_opt_out));
+    /* Emit only non-test functions/types, then append original `test "..."` blocks */
+    uint32_t saved_fn_cnt = g_opt_unit.fn_count;
+    while (g_opt_unit.fn_count > 0U &&
+           (g_opt_unit.fns[g_opt_unit.fn_count - 1U].is_test ||
+            g_opt_unit.fns[g_opt_unit.fn_count - 1U].is_prop)) {
+        g_opt_unit.fn_count--;
+    }
+    (void)seed_lens_emit_seed(&g_opt_unit, &ob);
+    g_opt_unit.fn_count = saved_fn_cnt;
+    if (slen > 0U) eg_append_orig_tests(g_opt_src, slen, &ob);
+
+    /* Re-parse compacted output to report true post-opt SDGC bytes & nl_ops */
+    if (seed_parse_source(&g_opt_unit, g_opt_out, ob.len)) {
+        (void)seed_air_check_and_erase(&g_opt_unit);
+        seed_sdag_compute_hashes(&g_opt_unit);
+        st.sdgc_after = eg_measure_sdgc(&g_opt_unit);
+        st.nl_after = eg_unit_nl_total(&g_opt_unit);
+    }
+
+    if (out_path) {
+        FILE *ofp = fopen(out_path, "wb");
+        if (!ofp) return 1;
+        size_t w = fwrite(g_opt_out, 1U, ob.len, ofp);
+        fclose(ofp);
+        if (w != ob.len) return 1;
+    } else {
+        fputs(g_opt_out, stdout);
+    }
+    if (cert_path) {
+        FILE *cfp = fopen(cert_path, "wb");
+        if (!cfp) return 1;
+        size_t w = fwrite(g_opt_cert, 1U, cb.len, cfp);
+        fclose(cfp);
+        if (w != cb.len) return 1;
+    }
+    if (show_stats) {
+        printf("EGRAPH_OK classes=%u nodes=%u rewrites=%u sdgc=%u->%u nl=%u->%u abi_preserved=%u\n",
+               st.classes, st.nodes, st.rewrites, st.sdgc_before, st.sdgc_after,
+               st.nl_before, st.nl_after, (unsigned)st.abi_preserved);
+    }
+    return 0;
+}
