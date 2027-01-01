@@ -1,0 +1,106 @@
+namespace v22_universal_proofs
+
+pub struct LedgerPair {
+    debit: i64,
+    credit: i64,
+    tag: u32,
+    ok: u32,
+}
+
+pub fn make_balanced_pair(amt: i64, tag: u32) -> LedgerPair {
+    LedgerPair {
+        debit: 0 wrap- amt,
+        credit: amt,
+        tag: tag,
+        ok: 1,
+    }
+}
+
+pub fn add_wrap_comm(a: u64, b: u64) -> u64 {
+    (a wrap+ b) ^ (b wrap+ a)
+}
+
+pub fn add_wrap_assoc(a: u64, b: u64, c: u64) -> u64 {
+    ((a wrap+ b) wrap+ c) ^ (a wrap+ (b wrap+ c))
+}
+
+pub fn sat_add_comm(a: i64, b: i64) -> i64 {
+    (a sat+ b) wrap- (b sat+ a)
+}
+
+pub fn sat_add_nonneg_bound(a: i64, b: i64) -> u64 {
+    let x = a & 0x7FFFFFFFFFFFFFFF
+    let y = b & 0x7FFFFFFFFFFFFFFF
+    let s = x sat+ y
+    select(s >= 0, 1, 0)
+}
+
+pub fn rot_roundtrip(x: u64, k: u64) -> u64 {
+    let s = k & 63
+    rotl(rotr(x, s), s)
+}
+
+pub fn bit_identities(x: u64, y: u64) -> u64 {
+    let a = ctz(x | 1)
+    let b = popcnt(x)
+    let c = popcnt(x ^ x)
+    let d = select(x == y, x, x)
+    select((a == 0) && (b <= 64) && (c == 0) && (d == x), 1, 0)
+}
+
+pub fn step8_mul(x: u64) -> u64 {
+    let mut acc: u64 = 0
+    step(8) i {
+        acc = acc wrap+ x
+    }
+    acc
+}
+
+pub fn pair_sum_zero(amt: i64) -> i64 {
+    let p = make_balanced_pair(amt, 7)
+    p.debit wrap+ p.credit
+}
+
+test "v22_universal_proofs_spot" {
+    assert_eq(add_wrap_comm(11, 29), 0)
+    assert_eq(add_wrap_assoc(3, 5, 7), 0)
+    assert_eq(sat_add_comm(9223372036854775807, 99), 0)
+    assert_eq(sat_add_nonneg_bound(9223372036854775807, 9223372036854775807), 1)
+    assert_eq(rot_roundtrip(0x123456789ABCDEF0, 13), 0x123456789ABCDEF0)
+    assert_eq(bit_identities(42, 99), 1)
+    assert_eq(step8_mul(17), 136)
+    assert_eq(pair_sum_zero(12345), 0)
+}
+
+property "wrap_add_commutative" (a: u64, b: u64) {
+    assert_eq(a wrap+ b, b wrap+ a)
+}
+
+property "wrap_add_associative" (a: u64, b: u64, c: u64) {
+    assert_eq((a wrap+ b) wrap+ c, a wrap+ (b wrap+ c))
+}
+
+property "sat_add_commutative" (a: i64, b: i64) {
+    assert_eq(a sat+ b, b sat+ a)
+}
+
+property "sat_add_nonneg_stays_nonneg" (a: i64, b: i64) {
+    assert_eq(sat_add_nonneg_bound(a, b), 1)
+}
+
+property "rotl_rotr_inverse" (x: u64, k: u64) {
+    let s = k & 63
+    assert_eq(rotl(rotr(x, s), s), x)
+}
+
+property "ctz_popcnt_select_identities" (x: u64, y: u64) {
+    assert_eq(bit_identities(x, y), 1)
+}
+
+property "struct_double_entry_zero_sum" (amt: i64) {
+    assert_eq(pair_sum_zero(amt), 0)
+}
+
+property "step8_equals_mul8" (x: u64) {
+    assert_eq(step8_mul(x), x wrap* 8)
+}

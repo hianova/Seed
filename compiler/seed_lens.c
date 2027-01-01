@@ -705,6 +705,7 @@ static uint32_t parse_primary(seed_parser_t *p) {
         char name[SEED_MAX_IDENT];
         tok_copy(p, t, name, sizeof(name));
         uint32_t ln = t->line;
+        uint32_t end_ln = t->line;
         advance(p);
         /* Skip generic args on Superpos<Walsh, 4, Int>.uniform(...) */
         uint8_t is_superpos_type = seed_streq(name, "Superpos") ? 1U : 0U;
@@ -722,8 +723,12 @@ static uint32_t parse_primary(seed_parser_t *p) {
                 ai++;
             }
             match_tok(p, TK_RANGLE);
+            if (p->pos > 0U) {
+                end_ln = p->toks[p->pos - 1U].line;
+            }
         }
-        if (match_tok(p, TK_LPAREN)) {
+        if (peek(p)->kind == (uint8_t)TK_LPAREN && peek(p)->line == end_ln &&
+            match_tok(p, TK_LPAREN)) {
             uint32_t arg_exprs[16];
             uint32_t argc = 0U;
             while (peek(p)->kind != (uint8_t)TK_RPAREN && peek(p)->kind != (uint8_t)TK_EOF) {
@@ -848,7 +853,8 @@ static uint32_t parse_primary(seed_parser_t *p) {
             uint32_t slot = seed_add_slot(p->u, SEED_TY_I64, 64U, 0, 0U, 0U, 0U, ln);
             return seed_add_skel(p->u, SEED_OP_CALL, 0U, (uint16_t)slot, sym, arg_head, clamped_argc);
         }
-        if (!p->no_struct_lit && match_tok(p, TK_LBRACE)) {
+        if (!p->no_struct_lit && peek(p)->kind == (uint8_t)TK_LBRACE &&
+            peek(p)->line == end_ln && match_tok(p, TK_LBRACE)) {
             uint32_t sym = seed_sym_intern(p->u, name);
             uint32_t resolved_ti = 0U;
             uint8_t lit_flags = 0U;
@@ -914,7 +920,8 @@ static uint32_t parse_postfix(seed_parser_t *p) {
             tok_copy(p, mt, mname, sizeof(mname));
             uint32_t ln = mt->line;
             advance(p);
-            if (match_tok(p, TK_LPAREN)) {
+            if (peek(p)->kind == (uint8_t)TK_LPAREN && peek(p)->line == ln &&
+                match_tok(p, TK_LPAREN)) {
                 uint32_t arg_exprs[16];
                 uint32_t argc = 0U;
                 while (peek(p)->kind != (uint8_t)TK_RPAREN && peek(p)->kind != (uint8_t)TK_EOF) {
@@ -956,7 +963,9 @@ static uint32_t parse_postfix(seed_parser_t *p) {
             }
             continue;
         }
-        if (match_tok(p, TK_LBRACK)) {
+        uint32_t prev_ln = (p->pos > 0U) ? p->toks[p->pos - 1U].line : 0U;
+        if (peek(p)->kind == (uint8_t)TK_LBRACK && peek(p)->line == prev_ln &&
+            match_tok(p, TK_LBRACK)) {
             uint32_t ln = peek(p)->line;
             uint32_t idx = parse_expr(p);
             match_tok(p, TK_RBRACK);

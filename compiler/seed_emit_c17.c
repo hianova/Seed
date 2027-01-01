@@ -774,9 +774,21 @@ static void emit_expr_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
         return;
     case SEED_OP_LIFT3_FWD:
     case SEED_OP_LIFT3_INV:
-    case SEED_OP_FWHT_STEP:
         emit_expr_c(u, fn, n->a, out, depth + 1U);
         return;
+    case SEED_OP_FWHT_STEP: {
+        uint32_t hs = seed_fwht_half_shift(u, n->b);
+        if (hs > 0U) {
+            seed_buf_puts(out, "((uint64_t)(");
+            emit_expr_c(u, fn, n->a, out, depth + 1U);
+            seed_buf_puts(out, ") << UINT64_C(");
+            seed_buf_put_u64(out, (uint64_t)hs);
+            seed_buf_puts(out, "))");
+        } else {
+            emit_expr_c(u, fn, n->a, out, depth + 1U);
+        }
+        return;
+    }
     default:
         seed_buf_puts(out, "UINT64_C(0)");
         return;

@@ -80,10 +80,14 @@ static bool wb_section(uint8_t *out, size_t cap, size_t *pos, uint8_t id, const 
 typedef struct {
     bool need_sym_shr;
     bool need_mul_shr;
+    bool need_add_sat;
+    bool need_sub_sat;
     bool need_slice;
     bool need_struct;
     uint32_t sym_shr_idx;
     uint32_t mul_shr_idx;
+    uint32_t add_sat_idx;
+    uint32_t sub_sat_idx;
     uint32_t subslice_idx;
     uint32_t slice_get_idx;
     uint32_t slice_set_idx;
@@ -97,6 +101,12 @@ typedef struct {
     uint32_t field_store_idx;
     uint32_t cur_st_tmp;
     uint32_t cur_val_tmp;
+    uint32_t mem_pages;
+    uint32_t mem_bytes;
+    uint32_t arena_base;
+    uint32_t arena_end;
+    uint32_t ring_base;
+    uint32_t ring_end;
 } wasm_ctx_t;
 
 static uint8_t g_wasm_local_shift[64];
@@ -257,6 +267,8 @@ static void scan_wasm_node(const seed_unit_t *u, uint32_t node, uint32_t depth,
     const seed_skel_node_t *n = &u->skel[cur];
     if (n->op == SEED_OP_SYM_SHR) ctx->need_sym_shr = true;
     else if (n->op == SEED_OP_MUL_SHR) ctx->need_mul_shr = true;
+    else if (n->op == SEED_OP_ADD_SAT) ctx->need_add_sat = true;
+    else if (n->op == SEED_OP_SUB_SAT) ctx->need_sub_sat = true;
     else if (wasm_node_is_slice_or_arena(u, cur)) ctx->need_slice = true;
     else if (n->op == SEED_OP_STRUCT_LIT) {
         ctx->need_struct = true;
@@ -532,11 +544,19 @@ static bool emit_expr_wasm(const seed_unit_t *u, const seed_fn_decl_t *fn, const
         return emit_expr_wasm(u, fn, ctx, n->a, b, cap, pos, depth + 1U) &&
                emit_expr_wasm(u, fn, ctx, n->b, b, cap, pos, depth + 1U) &&
                wb_put(b, cap, pos, 0x7CU); /* i64.add */
+    case SEED_OP_ADD_SAT:
+        return emit_expr_wasm(u, fn, ctx, n->a, b, cap, pos, depth + 1U) &&
+               emit_expr_wasm(u, fn, ctx, n->b, b, cap, pos, depth + 1U) &&
+               wb_put(b, cap, pos, 0x10U) && wb_uleb(b, cap, pos, (uint64_t)ctx->add_sat_idx);
     case SEED_OP_SUB:
     case SEED_OP_SUB_WRAP:
         return emit_expr_wasm(u, fn, ctx, n->a, b, cap, pos, depth + 1U) &&
                emit_expr_wasm(u, fn, ctx, n->b, b, cap, pos, depth + 1U) &&
                wb_put(b, cap, pos, 0x7DU); /* i64.sub */
+    case SEED_OP_SUB_SAT:
+        return emit_expr_wasm(u, fn, ctx, n->a, b, cap, pos, depth + 1U) &&
+               emit_expr_wasm(u, fn, ctx, n->b, b, cap, pos, depth + 1U) &&
+               wb_put(b, cap, pos, 0x10U) && wb_uleb(b, cap, pos, (uint64_t)ctx->sub_sat_idx);
     case SEED_OP_MUL:
     case SEED_OP_MUL_WRAP:
         return emit_expr_wasm(u, fn, ctx, n->a, b, cap, pos, depth + 1U) &&
@@ -650,8 +670,16 @@ static bool emit_expr_wasm(const seed_unit_t *u, const seed_fn_decl_t *fn, const
         return emit_expr_wasm(u, fn, ctx, n->b, b, cap, pos, depth + 1U);
     case SEED_OP_LIFT3_FWD:
     case SEED_OP_LIFT3_INV:
-    case SEED_OP_FWHT_STEP:
         return emit_expr_wasm(u, fn, ctx, n->a, b, cap, pos, depth + 1U);
+    case SEED_OP_FWHT_STEP: {
+        if (!emit_expr_wasm(u, fn, ctx, n->a, b, cap, pos, depth + 1U)) return false;
+        uint32_t hs = seed_fwht_half_shift(u, n->b);
+        if (hs > 0U) {
+            return wb_put(b, cap, pos, 0x42U) && wb_sleb(b, cap, pos, (int64_t)hs) &&
+                   wb_put(b, cap, pos, 0x86U);
+        }
+        return true;
+    }
     case SEED_OP_MUX:
         return emit_expr_wasm(u, fn, ctx, n->b, b, cap, pos, depth + 1U) &&
                wb_put(b, cap, pos, 0x42U) && wb_sleb(b, cap, pos, 0) &&
@@ -1166,6 +1194,102 @@ static bool emit_wasm_helper_mul_shr(uint8_t *code, size_t cap, size_t *cp) {
     return true;
 }
 
+/* Private helper: add_sat(ua: i64, ub: i64) -> i64 (branchless signed saturation) */
+static bool emit_wasm_helper_add_sat(uint8_t *code, size_t cap, size_t *cp) {
+    uint8_t b[128];
+    size_t bp = 0U;
+    const int64_t smin = (int64_t)UINT64_C(0x8000000000000000);
+    const int64_t smax = (int64_t)UINT64_C(0x7FFFFFFFFFFFFFFF);
+    wb_put(b, sizeof(b), &bp, 0x01U); wb_put(b, sizeof(b), &bp, 3U); wb_put(b, sizeof(b), &bp, 0x7EU);
+    /* l2 = p0 + p1 */
+    wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 0U);
+    wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 1U);
+    wb_put(b, sizeof(b), &bp, 0x7CU);
+    wb_put(b, sizeof(b), &bp, 0x21U); wb_put(b, sizeof(b), &bp, 2U);
+    /* l3 = (((p0 ^ p1) ^ -1) & (p0 ^ l2)) & smin */
+    wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 0U);
+    wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 1U);
+    wb_put(b, sizeof(b), &bp, 0x85U);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, -1);
+    wb_put(b, sizeof(b), &bp, 0x85U);
+    wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 0U);
+    wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 2U);
+    wb_put(b, sizeof(b), &bp, 0x85U);
+    wb_put(b, sizeof(b), &bp, 0x83U);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, smin);
+    wb_put(b, sizeof(b), &bp, 0x83U);
+    wb_put(b, sizeof(b), &bp, 0x21U); wb_put(b, sizeof(b), &bp, 3U);
+    /* l4 = select(smin, smax, (p0 & smin) != 0) */
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, smin);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, smax);
+    wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 0U);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, smin);
+    wb_put(b, sizeof(b), &bp, 0x83U);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, 0);
+    wb_put(b, sizeof(b), &bp, 0x52U);
+    wb_put(b, sizeof(b), &bp, 0x1BU);
+    wb_put(b, sizeof(b), &bp, 0x21U); wb_put(b, sizeof(b), &bp, 4U);
+    /* return select(l4, l2, l3 != 0) */
+    wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 4U);
+    wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 2U);
+    wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 3U);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, 0);
+    wb_put(b, sizeof(b), &bp, 0x52U);
+    wb_put(b, sizeof(b), &bp, 0x1BU);
+    wb_put(b, sizeof(b), &bp, 0x0BU);
+    if (!wb_uleb(code, cap, cp, (uint64_t)bp) || *cp + bp > cap) return false;
+    seed_memcpy_s(code + *cp, b, bp);
+    *cp += bp;
+    return true;
+}
+
+/* Private helper: sub_sat(ua: i64, ub: i64) -> i64 (branchless signed saturation) */
+static bool emit_wasm_helper_sub_sat(uint8_t *code, size_t cap, size_t *cp) {
+    uint8_t b[128];
+    size_t bp = 0U;
+    const int64_t smin = (int64_t)UINT64_C(0x8000000000000000);
+    const int64_t smax = (int64_t)UINT64_C(0x7FFFFFFFFFFFFFFF);
+    wb_put(b, sizeof(b), &bp, 0x01U); wb_put(b, sizeof(b), &bp, 3U); wb_put(b, sizeof(b), &bp, 0x7EU);
+    /* l2 = p0 - p1 */
+    wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 0U);
+    wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 1U);
+    wb_put(b, sizeof(b), &bp, 0x7DU);
+    wb_put(b, sizeof(b), &bp, 0x21U); wb_put(b, sizeof(b), &bp, 2U);
+    /* l3 = ((p0 ^ p1) & (p0 ^ l2)) & smin */
+    wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 0U);
+    wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 1U);
+    wb_put(b, sizeof(b), &bp, 0x85U);
+    wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 0U);
+    wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 2U);
+    wb_put(b, sizeof(b), &bp, 0x85U);
+    wb_put(b, sizeof(b), &bp, 0x83U);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, smin);
+    wb_put(b, sizeof(b), &bp, 0x83U);
+    wb_put(b, sizeof(b), &bp, 0x21U); wb_put(b, sizeof(b), &bp, 3U);
+    /* l4 = select(smin, smax, (p0 & smin) != 0) */
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, smin);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, smax);
+    wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 0U);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, smin);
+    wb_put(b, sizeof(b), &bp, 0x83U);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, 0);
+    wb_put(b, sizeof(b), &bp, 0x52U);
+    wb_put(b, sizeof(b), &bp, 0x1BU);
+    wb_put(b, sizeof(b), &bp, 0x21U); wb_put(b, sizeof(b), &bp, 4U);
+    /* return select(l4, l2, l3 != 0) */
+    wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 4U);
+    wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 2U);
+    wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 3U);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, 0);
+    wb_put(b, sizeof(b), &bp, 0x52U);
+    wb_put(b, sizeof(b), &bp, 0x1BU);
+    wb_put(b, sizeof(b), &bp, 0x0BU);
+    if (!wb_uleb(code, cap, cp, (uint64_t)bp) || *cp + bp > cap) return false;
+    seed_memcpy_s(code + *cp, b, bp);
+    *cp += bp;
+    return true;
+}
+
 /* Private helper: subslice(s, off, req, shift) -> i64 */
 static bool emit_wasm_helper_subslice(uint8_t *code, size_t cap, size_t *cp) {
     uint8_t b[256];
@@ -1211,7 +1335,7 @@ static bool emit_wasm_helper_subslice(uint8_t *code, size_t cap, size_t *cp) {
 }
 
 /* Private helper: slice_get(s, idx, shift) -> i64 */
-static bool emit_wasm_helper_slice_get(uint8_t *code, size_t cap, size_t *cp) {
+static bool emit_wasm_helper_slice_get(const wasm_ctx_t *ctx, uint8_t *code, size_t cap, size_t *cp) {
     uint8_t b[256];
     size_t bp = 0U;
     wb_put(b, sizeof(b), &bp, 0x01U); wb_put(b, sizeof(b), &bp, 2U); wb_put(b, sizeof(b), &bp, 0x7EU);
@@ -1233,7 +1357,7 @@ static bool emit_wasm_helper_slice_get(uint8_t *code, size_t cap, size_t *cp) {
     wb_put(b, sizeof(b), &bp, 0x21U); wb_put(b, sizeof(b), &bp, 4U);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 3U);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 4U); wb_put(b, sizeof(b), &bp, 0x7CU);
-    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)WASM_MEM_BYTES); wb_put(b, sizeof(b), &bp, 0x56U);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)ctx->mem_bytes); wb_put(b, sizeof(b), &bp, 0x56U);
     wb_put(b, sizeof(b), &bp, 0x04U); wb_put(b, sizeof(b), &bp, 0x7EU);
     wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, 0);
     wb_put(b, sizeof(b), &bp, 0x05U);
@@ -1262,7 +1386,7 @@ static bool emit_wasm_helper_slice_get(uint8_t *code, size_t cap, size_t *cp) {
 }
 
 /* Private helper: slice_set(s, idx, val, shift) -> i64 */
-static bool emit_wasm_helper_slice_set(uint8_t *code, size_t cap, size_t *cp) {
+static bool emit_wasm_helper_slice_set(const wasm_ctx_t *ctx, uint8_t *code, size_t cap, size_t *cp) {
     uint8_t b[256];
     size_t bp = 0U;
     wb_put(b, sizeof(b), &bp, 0x01U); wb_put(b, sizeof(b), &bp, 2U); wb_put(b, sizeof(b), &bp, 0x7EU);
@@ -1282,7 +1406,7 @@ static bool emit_wasm_helper_slice_set(uint8_t *code, size_t cap, size_t *cp) {
     wb_put(b, sizeof(b), &bp, 0x21U); wb_put(b, sizeof(b), &bp, 5U);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 4U);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 5U); wb_put(b, sizeof(b), &bp, 0x7CU);
-    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)WASM_MEM_BYTES); wb_put(b, sizeof(b), &bp, 0x58U);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)ctx->mem_bytes); wb_put(b, sizeof(b), &bp, 0x58U);
     wb_put(b, sizeof(b), &bp, 0x04U); wb_put(b, sizeof(b), &bp, 0x40U);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 3U); wb_put(b, sizeof(b), &bp, 0x50U);
     wb_put(b, sizeof(b), &bp, 0x04U); wb_put(b, sizeof(b), &bp, 0x40U);
@@ -1312,9 +1436,9 @@ static bool emit_wasm_helper_slice_set(uint8_t *code, size_t cap, size_t *cp) {
     return true;
 }
 
-/* Private helper: arena_alloc(n: i64) -> i64 (packed slice in [0x30000..0x3C000) via global 0)
+/* Private helper: arena_alloc(n: i64) -> i64 (packed slice in [arena_base..arena_end) via global 0)
  * locals: 1=base, 2=asz, 3=i */
-static bool emit_wasm_helper_arena_alloc(uint8_t *code, size_t cap, size_t *cp) {
+static bool emit_wasm_helper_arena_alloc(const wasm_ctx_t *ctx, uint8_t *code, size_t cap, size_t *cp) {
     uint8_t b[256];
     size_t bp = 0U;
     wb_put(b, sizeof(b), &bp, 0x01U); wb_put(b, sizeof(b), &bp, 3U); wb_put(b, sizeof(b), &bp, 0x7EU);
@@ -1333,20 +1457,20 @@ static bool emit_wasm_helper_arena_alloc(uint8_t *code, size_t cap, size_t *cp) 
     /* base = global.get 0 */
     wb_put(b, sizeof(b), &bp, 0x23U); wb_put(b, sizeof(b), &bp, 0U);
     wb_put(b, sizeof(b), &bp, 0x21U); wb_put(b, sizeof(b), &bp, 1U);
-    /* if ((base <u ARENA_BASE) | (base >u ARENA_END)) return 0 */
+    /* if ((base <u arena_base) | (base >u arena_end)) return 0 */
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 1U);
-    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)WASM_ARENA_BASE);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)ctx->arena_base);
     wb_put(b, sizeof(b), &bp, 0x54U); /* lt_u */
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 1U);
-    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)WASM_ARENA_END);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)ctx->arena_end);
     wb_put(b, sizeof(b), &bp, 0x56U); /* gt_u */
     wb_put(b, sizeof(b), &bp, 0x72U); /* i32.or */
     wb_put(b, sizeof(b), &bp, 0x04U); wb_put(b, sizeof(b), &bp, 0x7EU);
     wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, 0);
     wb_put(b, sizeof(b), &bp, 0x05U);
-    /* if (asz >u (ARENA_END - base)) return 0 */
+    /* if (asz >u (arena_end - base)) return 0 */
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 2U);
-    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)WASM_ARENA_END);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)ctx->arena_end);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 1U); wb_put(b, sizeof(b), &bp, 0x7DU);
     wb_put(b, sizeof(b), &bp, 0x56U); /* gt_u */
     wb_put(b, sizeof(b), &bp, 0x04U); wb_put(b, sizeof(b), &bp, 0x7EU);
@@ -1392,7 +1516,7 @@ static bool emit_wasm_helper_arena_alloc(uint8_t *code, size_t cap, size_t *cp) 
 
 /* Private helper: slice_copy(dst, dst_off, src, src_off, len) -> i64
  * locals: 5=dptr, 6=dlen, 7=sptr, 8=slen, 9=n, 10=rem, 11=da, 12=sa, 13=i */
-static bool emit_wasm_helper_slice_copy(uint8_t *code, size_t cap, size_t *cp) {
+static bool emit_wasm_helper_slice_copy(const wasm_ctx_t *ctx, uint8_t *code, size_t cap, size_t *cp) {
     uint8_t b[512];
     size_t bp = 0U;
     wb_put(b, sizeof(b), &bp, 0x01U); wb_put(b, sizeof(b), &bp, 9U); wb_put(b, sizeof(b), &bp, 0x7EU);
@@ -1445,17 +1569,17 @@ static bool emit_wasm_helper_slice_copy(uint8_t *code, size_t cap, size_t *cp) {
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 7U);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 3U); wb_put(b, sizeof(b), &bp, 0x7CU);
     wb_put(b, sizeof(b), &bp, 0x21U); wb_put(b, sizeof(b), &bp, 12U);
-    /* if ((da >u MEM_BYTES) | (sa >u MEM_BYTES)) return 0 */
+    /* if ((da >u mem_bytes) | (sa >u mem_bytes)) return 0 */
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 11U);
-    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)WASM_MEM_BYTES); wb_put(b, sizeof(b), &bp, 0x56U);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)ctx->mem_bytes); wb_put(b, sizeof(b), &bp, 0x56U);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 12U);
-    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)WASM_MEM_BYTES); wb_put(b, sizeof(b), &bp, 0x56U);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)ctx->mem_bytes); wb_put(b, sizeof(b), &bp, 0x56U);
     wb_put(b, sizeof(b), &bp, 0x72U);
     wb_put(b, sizeof(b), &bp, 0x04U); wb_put(b, sizeof(b), &bp, 0x7EU);
     wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, 0);
     wb_put(b, sizeof(b), &bp, 0x05U);
-    /* n = min(n, MEM_BYTES - da); n = min(n, MEM_BYTES - sa) */
-    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)WASM_MEM_BYTES);
+    /* n = min(n, mem_bytes - da); n = min(n, mem_bytes - sa) */
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)ctx->mem_bytes);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 11U); wb_put(b, sizeof(b), &bp, 0x7DU);
     wb_put(b, sizeof(b), &bp, 0x21U); wb_put(b, sizeof(b), &bp, 10U);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 9U);
@@ -1464,7 +1588,7 @@ static bool emit_wasm_helper_slice_copy(uint8_t *code, size_t cap, size_t *cp) {
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 10U); wb_put(b, sizeof(b), &bp, 0x54U);
     wb_put(b, sizeof(b), &bp, 0x1BU);
     wb_put(b, sizeof(b), &bp, 0x21U); wb_put(b, sizeof(b), &bp, 9U);
-    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)WASM_MEM_BYTES);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)ctx->mem_bytes);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 12U); wb_put(b, sizeof(b), &bp, 0x7DU);
     wb_put(b, sizeof(b), &bp, 0x21U); wb_put(b, sizeof(b), &bp, 10U);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 9U);
@@ -1506,7 +1630,7 @@ static bool emit_wasm_helper_slice_copy(uint8_t *code, size_t cap, size_t *cp) {
 
 /* Private helper: slice_load_u32(src, off) -> i64
  * locals: 2=len, 3=addr */
-static bool emit_wasm_helper_slice_load_u32(uint8_t *code, size_t cap, size_t *cp) {
+static bool emit_wasm_helper_slice_load_u32(const wasm_ctx_t *ctx, uint8_t *code, size_t cap, size_t *cp) {
     uint8_t b[128];
     size_t bp = 0U;
     wb_put(b, sizeof(b), &bp, 0x01U); wb_put(b, sizeof(b), &bp, 2U); wb_put(b, sizeof(b), &bp, 0x7EU);
@@ -1529,7 +1653,7 @@ static bool emit_wasm_helper_slice_load_u32(uint8_t *code, size_t cap, size_t *c
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 1U); wb_put(b, sizeof(b), &bp, 0x7CU);
     wb_put(b, sizeof(b), &bp, 0x21U); wb_put(b, sizeof(b), &bp, 3U);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 3U);
-    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)(WASM_MEM_BYTES - 4U)); wb_put(b, sizeof(b), &bp, 0x56U);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)(ctx->mem_bytes - 4U)); wb_put(b, sizeof(b), &bp, 0x56U);
     wb_put(b, sizeof(b), &bp, 0x04U); wb_put(b, sizeof(b), &bp, 0x7EU);
     wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, 0);
     wb_put(b, sizeof(b), &bp, 0x05U);
@@ -1546,7 +1670,7 @@ static bool emit_wasm_helper_slice_load_u32(uint8_t *code, size_t cap, size_t *c
 
 /* Private helper: slice_load_u64(src, off) -> i64
  * locals: 2=len, 3=addr */
-static bool emit_wasm_helper_slice_load_u64(uint8_t *code, size_t cap, size_t *cp) {
+static bool emit_wasm_helper_slice_load_u64(const wasm_ctx_t *ctx, uint8_t *code, size_t cap, size_t *cp) {
     uint8_t b[128];
     size_t bp = 0U;
     wb_put(b, sizeof(b), &bp, 0x01U); wb_put(b, sizeof(b), &bp, 2U); wb_put(b, sizeof(b), &bp, 0x7EU);
@@ -1567,7 +1691,7 @@ static bool emit_wasm_helper_slice_load_u64(uint8_t *code, size_t cap, size_t *c
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 1U); wb_put(b, sizeof(b), &bp, 0x7CU);
     wb_put(b, sizeof(b), &bp, 0x21U); wb_put(b, sizeof(b), &bp, 3U);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 3U);
-    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)(WASM_MEM_BYTES - 8U)); wb_put(b, sizeof(b), &bp, 0x56U);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)(ctx->mem_bytes - 8U)); wb_put(b, sizeof(b), &bp, 0x56U);
     wb_put(b, sizeof(b), &bp, 0x04U); wb_put(b, sizeof(b), &bp, 0x7EU);
     wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, 0);
     wb_put(b, sizeof(b), &bp, 0x05U);
@@ -1584,7 +1708,7 @@ static bool emit_wasm_helper_slice_load_u64(uint8_t *code, size_t cap, size_t *c
 
 /* Private helper: slice_store_u32(dst, off, val) -> i64
  * locals: 3=len, 4=addr */
-static bool emit_wasm_helper_slice_store_u32(uint8_t *code, size_t cap, size_t *cp) {
+static bool emit_wasm_helper_slice_store_u32(const wasm_ctx_t *ctx, uint8_t *code, size_t cap, size_t *cp) {
     uint8_t b[128];
     size_t bp = 0U;
     wb_put(b, sizeof(b), &bp, 0x01U); wb_put(b, sizeof(b), &bp, 2U); wb_put(b, sizeof(b), &bp, 0x7EU);
@@ -1605,7 +1729,7 @@ static bool emit_wasm_helper_slice_store_u32(uint8_t *code, size_t cap, size_t *
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 1U); wb_put(b, sizeof(b), &bp, 0x7CU);
     wb_put(b, sizeof(b), &bp, 0x21U); wb_put(b, sizeof(b), &bp, 4U);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 4U);
-    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)(WASM_MEM_BYTES - 4U)); wb_put(b, sizeof(b), &bp, 0x56U);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)(ctx->mem_bytes - 4U)); wb_put(b, sizeof(b), &bp, 0x56U);
     wb_put(b, sizeof(b), &bp, 0x04U); wb_put(b, sizeof(b), &bp, 0x7EU);
     wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, 0);
     wb_put(b, sizeof(b), &bp, 0x05U);
@@ -1622,9 +1746,9 @@ static bool emit_wasm_helper_slice_store_u32(uint8_t *code, size_t cap, size_t *
     return true;
 }
 
-/* Private helper: struct_alloc(sz: i64) -> i64 (ring in [0x3C000..0x40000) via global 1)
+/* Private helper: struct_alloc(sz: i64) -> i64 (ring in [ring_base..ring_end) via global 1)
  * locals: 1=asz, 2=ptr, 3=i */
-static bool emit_wasm_helper_struct_alloc(uint8_t *code, size_t cap, size_t *cp) {
+static bool emit_wasm_helper_struct_alloc(const wasm_ctx_t *ctx, uint8_t *code, size_t cap, size_t *cp) {
     uint8_t b[256];
     size_t bp = 0U;
     wb_put(b, sizeof(b), &bp, 0x01U); wb_put(b, sizeof(b), &bp, 3U); wb_put(b, sizeof(b), &bp, 0x7EU);
@@ -1648,25 +1772,25 @@ static bool emit_wasm_helper_struct_alloc(uint8_t *code, size_t cap, size_t *cp)
     /* ptr = global.get 1 */
     wb_put(b, sizeof(b), &bp, 0x23U); wb_put(b, sizeof(b), &bp, 1U);
     wb_put(b, sizeof(b), &bp, 0x21U); wb_put(b, sizeof(b), &bp, 2U);
-    /* if ((ptr <u RING_BASE) | (ptr >=u RING_END)) ptr = RING_BASE */
+    /* if ((ptr <u ring_base) | (ptr >=u ring_end)) ptr = ring_base */
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 2U);
-    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)WASM_RING_BASE);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)ctx->ring_base);
     wb_put(b, sizeof(b), &bp, 0x54U);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 2U);
-    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)WASM_RING_END);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)ctx->ring_end);
     wb_put(b, sizeof(b), &bp, 0x5AU);
     wb_put(b, sizeof(b), &bp, 0x72U);
     wb_put(b, sizeof(b), &bp, 0x04U); wb_put(b, sizeof(b), &bp, 0x40U);
-    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)WASM_RING_BASE);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)ctx->ring_base);
     wb_put(b, sizeof(b), &bp, 0x21U); wb_put(b, sizeof(b), &bp, 2U);
     wb_put(b, sizeof(b), &bp, 0x0BU);
-    /* if (asz >u (RING_END - ptr)) ptr = RING_BASE */
+    /* if (asz >u (ring_end - ptr)) ptr = ring_base */
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 1U);
-    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)WASM_RING_END);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)ctx->ring_end);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 2U); wb_put(b, sizeof(b), &bp, 0x7DU);
     wb_put(b, sizeof(b), &bp, 0x56U);
     wb_put(b, sizeof(b), &bp, 0x04U); wb_put(b, sizeof(b), &bp, 0x40U);
-    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)WASM_RING_BASE);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)ctx->ring_base);
     wb_put(b, sizeof(b), &bp, 0x21U); wb_put(b, sizeof(b), &bp, 2U);
     wb_put(b, sizeof(b), &bp, 0x0BU);
     /* global.set 1 (ptr + asz) */
@@ -1703,7 +1827,7 @@ static bool emit_wasm_helper_struct_alloc(uint8_t *code, size_t cap, size_t *cp)
 
 /* Private helper: field_load(base, off, sz) -> i64
  * locals: 3=addr */
-static bool emit_wasm_helper_field_load(uint8_t *code, size_t cap, size_t *cp) {
+static bool emit_wasm_helper_field_load(const wasm_ctx_t *ctx, uint8_t *code, size_t cap, size_t *cp) {
     uint8_t b[256];
     size_t bp = 0U;
     wb_put(b, sizeof(b), &bp, 0x01U); wb_put(b, sizeof(b), &bp, 1U); wb_put(b, sizeof(b), &bp, 0x7EU);
@@ -1714,16 +1838,16 @@ static bool emit_wasm_helper_field_load(uint8_t *code, size_t cap, size_t *cp) {
     wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, INT64_C(0xFFFFFFFF)); wb_put(b, sizeof(b), &bp, 0x83U);
     wb_put(b, sizeof(b), &bp, 0x7CU);
     wb_put(b, sizeof(b), &bp, 0x21U); wb_put(b, sizeof(b), &bp, 3U);
-    /* if (addr >u MEM_BYTES) return 0 */
+    /* if (addr >u mem_bytes) return 0 */
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 3U);
-    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)WASM_MEM_BYTES);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)ctx->mem_bytes);
     wb_put(b, sizeof(b), &bp, 0x56U);
     wb_put(b, sizeof(b), &bp, 0x04U); wb_put(b, sizeof(b), &bp, 0x7EU);
     wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, 0);
     wb_put(b, sizeof(b), &bp, 0x05U);
-    /* if (sz >u (MEM_BYTES - addr)) return 0 */
+    /* if (sz >u (mem_bytes - addr)) return 0 */
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 2U);
-    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)WASM_MEM_BYTES);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)ctx->mem_bytes);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 3U); wb_put(b, sizeof(b), &bp, 0x7DU);
     wb_put(b, sizeof(b), &bp, 0x56U);
     wb_put(b, sizeof(b), &bp, 0x04U); wb_put(b, sizeof(b), &bp, 0x7EU);
@@ -1764,7 +1888,7 @@ static bool emit_wasm_helper_field_load(uint8_t *code, size_t cap, size_t *cp) {
 
 /* Private helper: field_store(base, off, val, sz) -> i64
  * locals: 4=addr */
-static bool emit_wasm_helper_field_store(uint8_t *code, size_t cap, size_t *cp) {
+static bool emit_wasm_helper_field_store(const wasm_ctx_t *ctx, uint8_t *code, size_t cap, size_t *cp) {
     uint8_t b[256];
     size_t bp = 0U;
     wb_put(b, sizeof(b), &bp, 0x01U); wb_put(b, sizeof(b), &bp, 1U); wb_put(b, sizeof(b), &bp, 0x7EU);
@@ -1775,11 +1899,11 @@ static bool emit_wasm_helper_field_store(uint8_t *code, size_t cap, size_t *cp) 
     wb_put(b, sizeof(b), &bp, 0x7CU);
     wb_put(b, sizeof(b), &bp, 0x21U); wb_put(b, sizeof(b), &bp, 4U);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 4U);
-    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)WASM_MEM_BYTES);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)ctx->mem_bytes);
     wb_put(b, sizeof(b), &bp, 0x58U); /* le_u */
     wb_put(b, sizeof(b), &bp, 0x04U); wb_put(b, sizeof(b), &bp, 0x40U);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 3U);
-    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)WASM_MEM_BYTES);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)ctx->mem_bytes);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 4U); wb_put(b, sizeof(b), &bp, 0x7DU);
     wb_put(b, sizeof(b), &bp, 0x58U); /* le_u */
     wb_put(b, sizeof(b), &bp, 0x04U); wb_put(b, sizeof(b), &bp, 0x40U);
@@ -1828,7 +1952,7 @@ static bool wb_emit_sig(uint8_t *sec, size_t cap, size_t *sp, uint32_t nparams) 
     return wb_put(sec, cap, sp, 0x01U) && wb_put(sec, cap, sp, 0x7EU);
 }
 
-size_t seed_emit_wasm(const seed_unit_t *u, uint8_t *out, size_t cap) {
+size_t seed_emit_wasm_ex(const seed_unit_t *u, uint8_t *out, size_t cap, uint32_t req_pages) {
     if (!u || !out || u->fn_count == 0U || cap < 64U) {
         return 0U;
     }
@@ -1891,9 +2015,31 @@ size_t seed_emit_wasm(const seed_unit_t *u, uint8_t *out, size_t cap) {
     }
 
     bool need_mem = ctx.need_slice || ctx.need_struct;
+    uint32_t init_pages = need_mem ? 4U : 1U;
+    uint32_t max_pages = 4U;
+    if (req_pages > 0U) {
+        uint32_t p = req_pages;
+        if (need_mem && p < 4U) p = 4U;
+        if (p > 16U) p = 16U;
+        init_pages = p;
+        max_pages = p;
+    }
+    ctx.mem_pages = init_pages;
+    ctx.mem_bytes = init_pages * UINT32_C(65536);
+    ctx.arena_base = (ctx.mem_bytes >= UINT32_C(65536))
+                         ? (ctx.mem_bytes - UINT32_C(65536))
+                         : UINT32_C(0);
+    ctx.arena_end = (ctx.mem_bytes >= UINT32_C(16384))
+                        ? (ctx.mem_bytes - UINT32_C(16384))
+                        : ctx.mem_bytes;
+    ctx.ring_base = ctx.arena_end;
+    ctx.ring_end = ctx.mem_bytes;
+
     uint32_t total_fns = emitted_fns;
     if (ctx.need_sym_shr) ctx.sym_shr_idx = total_fns++;
     if (ctx.need_mul_shr) ctx.mul_shr_idx = total_fns++;
+    if (ctx.need_add_sat) ctx.add_sat_idx = total_fns++;
+    if (ctx.need_sub_sat) ctx.sub_sat_idx = total_fns++;
     if (ctx.need_slice) {
         ctx.subslice_idx = total_fns++;
         ctx.slice_get_idx = total_fns++;
@@ -1926,6 +2072,8 @@ size_t seed_emit_wasm(const seed_unit_t *u, uint8_t *out, size_t cap) {
     }
     if (ctx.need_sym_shr && !wb_emit_sig(sec, sizeof(sec), &sp, 2U)) return 0U;
     if (ctx.need_mul_shr && !wb_emit_sig(sec, sizeof(sec), &sp, 3U)) return 0U;
+    if (ctx.need_add_sat && !wb_emit_sig(sec, sizeof(sec), &sp, 2U)) return 0U;
+    if (ctx.need_sub_sat && !wb_emit_sig(sec, sizeof(sec), &sp, 2U)) return 0U;
     if (ctx.need_slice) {
         if (!wb_emit_sig(sec, sizeof(sec), &sp, 4U)) return 0U; /* subslice */
         if (!wb_emit_sig(sec, sizeof(sec), &sp, 3U)) return 0U; /* slice_get */
@@ -1951,29 +2099,29 @@ size_t seed_emit_wasm(const seed_unit_t *u, uint8_t *out, size_t cap) {
     }
     if (!wb_section(out, cap, &pos, 3U, sec, sp)) return 0U;
 
-    /* 3. Memory Section (id = 5; 1/4 pages for pure scalar, 4/4 for Slice/Arena/Struct) */
+    /* 3. Memory Section (id = 5; 1/4 pages default scalar, 4/4 Slice/Arena/Struct, or --wasm-pages 1..16) */
     sp = 0U;
     wb_put(sec, sizeof(sec), &sp, 1U);
     wb_put(sec, sizeof(sec), &sp, 0x01U);
-    wb_put(sec, sizeof(sec), &sp, need_mem ? 4U : 1U);
-    wb_put(sec, sizeof(sec), &sp, 4U);
+    wb_uleb(sec, sizeof(sec), &sp, (uint64_t)init_pages);
+    wb_uleb(sec, sizeof(sec), &sp, (uint64_t)max_pages);
     if (!wb_section(out, cap, &pos, 5U, sec, sp)) return 0U;
 
     /* 4. Global Section (id = 6; omitted for pure scalar modules -> 0 globals!) */
     if (need_mem) {
         sp = 0U;
         wb_put(sec, sizeof(sec), &sp, 2U);
-        /* global 0: mut i64 $sp = 0x30000 (Arena stack frame pointer) */
+        /* global 0: mut i64 $sp = arena_base (Arena stack frame pointer) */
         wb_put(sec, sizeof(sec), &sp, 0x7EU);
         wb_put(sec, sizeof(sec), &sp, 0x01U);
         wb_put(sec, sizeof(sec), &sp, 0x42U);
-        wb_sleb(sec, sizeof(sec), &sp, (int64_t)WASM_ARENA_BASE);
+        wb_sleb(sec, sizeof(sec), &sp, (int64_t)ctx.arena_base);
         wb_put(sec, sizeof(sec), &sp, 0x0BU);
-        /* global 1: mut i64 $rp = 0x3C000 (value-struct ring allocator pointer) */
+        /* global 1: mut i64 $rp = ring_base (value-struct ring allocator pointer) */
         wb_put(sec, sizeof(sec), &sp, 0x7EU);
         wb_put(sec, sizeof(sec), &sp, 0x01U);
         wb_put(sec, sizeof(sec), &sp, 0x42U);
-        wb_sleb(sec, sizeof(sec), &sp, (int64_t)WASM_RING_BASE);
+        wb_sleb(sec, sizeof(sec), &sp, (int64_t)ctx.ring_base);
         wb_put(sec, sizeof(sec), &sp, 0x0BU);
         if (!wb_section(out, cap, &pos, 6U, sec, sp)) return 0U;
     }
@@ -2065,21 +2213,27 @@ size_t seed_emit_wasm(const seed_unit_t *u, uint8_t *out, size_t cap) {
     }
     if (ctx.need_sym_shr && !emit_wasm_helper_sym_shr(g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
     if (ctx.need_mul_shr && !emit_wasm_helper_mul_shr(g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
+    if (ctx.need_add_sat && !emit_wasm_helper_add_sat(g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
+    if (ctx.need_sub_sat && !emit_wasm_helper_sub_sat(g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
     if (ctx.need_slice) {
         if (!emit_wasm_helper_subslice(g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
-        if (!emit_wasm_helper_slice_get(g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
-        if (!emit_wasm_helper_slice_set(g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
-        if (!emit_wasm_helper_arena_alloc(g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
-        if (!emit_wasm_helper_slice_copy(g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
-        if (!emit_wasm_helper_slice_load_u32(g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
-        if (!emit_wasm_helper_slice_load_u64(g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
-        if (!emit_wasm_helper_slice_store_u32(g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
+        if (!emit_wasm_helper_slice_get(&ctx, g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
+        if (!emit_wasm_helper_slice_set(&ctx, g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
+        if (!emit_wasm_helper_arena_alloc(&ctx, g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
+        if (!emit_wasm_helper_slice_copy(&ctx, g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
+        if (!emit_wasm_helper_slice_load_u32(&ctx, g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
+        if (!emit_wasm_helper_slice_load_u64(&ctx, g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
+        if (!emit_wasm_helper_slice_store_u32(&ctx, g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
     }
     if (ctx.need_struct) {
-        if (!emit_wasm_helper_struct_alloc(g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
-        if (!emit_wasm_helper_field_load(g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
-        if (!emit_wasm_helper_field_store(g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
+        if (!emit_wasm_helper_struct_alloc(&ctx, g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
+        if (!emit_wasm_helper_field_load(&ctx, g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
+        if (!emit_wasm_helper_field_store(&ctx, g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
     }
     if (!wb_section(out, cap, &pos, 10U, g_wasm_code, cp)) return 0U;
     return pos;
+}
+
+size_t seed_emit_wasm(const seed_unit_t *u, uint8_t *out, size_t cap) {
+    return seed_emit_wasm_ex(u, out, cap, 0U);
 }

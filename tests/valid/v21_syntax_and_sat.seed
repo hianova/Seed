@@ -1,0 +1,47 @@
+namespace v21_syntax_and_sat
+
+// Newline '(' must NOT parse as calling `m`!
+pub fn newline_paren_test(a: u64, m: u64) -> u64 {
+    let x = a & m
+    (x ^ 1)
+}
+
+// Newline '(' after an identifier expression must also stay separate
+pub fn newline_ident_then_paren(a: u64, b: u64) -> u64 {
+    let y = a ^ b
+    (y wrap+ 10)
+}
+
+pub fn sat_add_i64(a: i64, b: i64) -> i64 {
+    a sat+ b
+}
+
+pub fn sat_sub_i64(a: i64, b: i64) -> i64 {
+    a sat- b
+}
+
+pub fn sat_chain(a: i64, b: i64, c: i64) -> i64 {
+    (a sat+ b) sat- c
+}
+
+test "v21_newline_paren" {
+    assert_eq(newline_paren_test(15, 6), 7)
+    assert_eq(newline_ident_then_paren(10, 3), 19)
+}
+
+test "v21_sat_bounds" {
+    let imax: i64 = 9223372036854775807
+    let imin: i64 = -9223372036854775807 - 1
+    assert_eq(sat_add_i64(imax, 1), imax)
+    assert_eq(sat_add_i64(imax, imax), imax)
+    assert_eq(sat_add_i64(imin, -1), imin)
+    assert_eq(sat_add_i64(imin, imin), imin)
+    assert_eq(sat_add_i64(100, -40), 60)
+    assert_eq(sat_sub_i64(imin, 1), imin)
+    assert_eq(sat_sub_i64(imin, imax), imin)
+    assert_eq(sat_sub_i64(imax, -1), imax)
+    assert_eq(sat_sub_i64(imax, imin), imax)
+    assert_eq(sat_sub_i64(25, 100), -75)
+    assert_eq(sat_chain(imax, 10, 5), 9223372036854775802)
+    assert_eq(sat_chain(imin, -10, 5), imin)
+}

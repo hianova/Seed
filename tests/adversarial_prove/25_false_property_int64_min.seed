@@ -1,0 +1,14 @@
+namespace adv25_false_property_int64_min
+
+pub fn buggy_abs(x: i64) -> i64 {
+    if x < 0 {
+        0 wrap- x
+    } else {
+        x
+    }
+}
+
+property "abs_always_non_negative" (x: i64) {
+    let a = buggy_abs(x)
+    assert_eq(select(a >= 0, 1, 0), 1)
+}

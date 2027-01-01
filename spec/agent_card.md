@@ -1,4 +1,4 @@
-# Seed v2.0.0 Agent Card
+# Seed v2.2.0 Agent Card
 
 > Fixed low-entropy prefix for AI agents (`< 1,500 tokens`, 22 keywords, one canonical form).
 > Source of truth is 3-fiber binary `SDAG` + `SDAG-V` (`seed vcs`); `.seed` text is a reversible lens.
@@ -43,9 +43,9 @@
 
 ## 5. Agent, Package & Semantic VCS Workflow (No Worktrees)
 1. APIs/Fmt: `seed catalog --compact <f>` | `seed fmt <f> [-o out | --check]` | `seed fix --safe <f> -o <out>`.
-2. Check/Test/Run (`<5ms`, `<=25 tok/err`): `seed check --agent <f>` | `seed test <f>` | `seed run <f> [--fn n] [args]`.
-3. Build/Synth/Opt/Audit: `seed build <f> [-o out.h] [--with-pod] [--ring0-strict] [--egraph] [--lib out.a]` | `synth <spec.smath> -o <out.seed> [--lean-cert c.lean]` | `opt <f> -o <out.seed> --egraph [--lean-cert c.lean] [--stats]` | `emit-lean|emit-wasm|emit-wgsl` | `mdl` | `phase` | `audit-lean --strict`.
-4. Std/Packages/MCP: `std/core/{math,crypto,transform,logic,spatial,adelic_crt}.seed` | `seed pkg <init|add|check|tree|audit>` | `seed mcp` (13 tools: +`seed_test`, `seed_fix`, `seed_vcs_put`, `seed_vcs_merge`, `seed_synth`, `seed_opt`).
+2. Check/Test/Run/Prove (`<5ms`, `<=25 tok/err`): `seed check --agent <f>` | `seed test <f>` | `seed run <f> [--fn n] [args]` | `seed prove <f> [--strict]` (universal `QF_BV` `∀`).
+3. Build/Synth/Opt/TV/Audit: `seed build <f> [-o out.h] [--with-pod] [--ring0-strict] [--egraph] [--lib out.a]` | `synth <spec.smath> -o <out.seed> [--lean-cert c.lean]` | `opt <f> -o <out.seed> --egraph [--verify-smt] [--lean-cert c.lean] [--stats]` | `verify-tv <f> [--asm] [--strict]` | `emit-lean [--eval-main]` | `emit-wasm|emit-ts [--wasm-pages 1..16]` | `emit-wgsl` | `mdl` | `phase` | `audit-lean --strict`.
+4. Std/Packages/MCP/LSP: `std/core/{math,crypto,transform,logic,spatial,adelic_crt}.seed` | `seed pkg <init|add|check|tree|audit>` | `seed mcp` (13 tools) | `seed lsp` (LSP 3.17 stdio).
 5. Semantic VCS (zero-text `.sdat`): `seed vcs put|rm|snap|merge|manifest|diff|pin|refute|undo|export-git`.
 
 ## 6. Diagnostic Codes (`CODE subj:line msg | fix: ...`)

@@ -437,24 +437,25 @@ static uint32_t eg_saturate_once(void) {
                 guard++;
             }
         } else if (en.op == (uint8_t)SEED_OP_FWHT_STEP) {
-            uint32_t cur = g_eg_class_head[ca];
-            uint32_t guard = 0U;
-            while (cur != UINT32_C(0xFFFFFFFF) && guard < EG_MAX_NODES) {
-                const eg_node_t *sub = &g_eg_nodes[cur];
-                if (sub->op == (uint8_t)SEED_OP_FWHT_STEP) {
-                    uint32_t sh_val = 2U;
-                    uint64_t nval = UINT64_C(4);
-                    if (eg_class_const(eg_find(en.b), &nval) && nval >= UINT64_C(2)) {
-                        uint32_t l2 = 0U;
-                        if (eg_pow2_log2(nval, &l2)) sh_val = l2;
+            uint64_t n1 = UINT64_C(0);
+            uint32_t l2 = 0U;
+            if (eg_class_const(eg_find(en.b), &n1) && n1 >= UINT64_C(4) &&
+                eg_pow2_log2(n1, &l2) && (l2 & 1U) == 0U) {
+                uint32_t cur = g_eg_class_head[ca];
+                uint32_t guard = 0U;
+                while (cur != UINT32_C(0xFFFFFFFF) && guard < EG_MAX_NODES) {
+                    const eg_node_t *sub = &g_eg_nodes[cur];
+                    uint64_t n2 = UINT64_C(0);
+                    if (sub->op == (uint8_t)SEED_OP_FWHT_STEP &&
+                        eg_class_const(eg_find(sub->b), &n2) && n2 == n1) {
+                        uint32_t kc = eg_add_const((uint64_t)l2);
+                        uint32_t sn = eg_add_node((uint8_t)SEED_OP_SHL, 0U, 0U,
+                                                  eg_find(sub->a), kc, en.c);
+                        if (eg_union(ec, sn, EG_RULE_FWHT_INVOL)) changed++;
                     }
-                    uint32_t kc = eg_add_const((uint64_t)sh_val);
-                    uint32_t sn = eg_add_node((uint8_t)SEED_OP_SHL, 0U, 0U,
-                                              eg_find(sub->a), kc, en.c);
-                    if (eg_union(ec, sn, EG_RULE_FWHT_INVOL)) changed++;
+                    cur = sub->next;
+                    guard++;
                 }
-                cur = sub->next;
-                guard++;
             }
         } else if (en.op == (uint8_t)SEED_OP_LIFT3_INV) {
             uint32_t cur = g_eg_class_head[ca];
@@ -1010,6 +1011,7 @@ bool seed_egraph_optimize(seed_unit_t *u, uint32_t fuel, seed_buf_t *lean_cert_o
 }
 
 static seed_unit_t g_opt_unit;
+static seed_unit_t g_opt_orig;
 static char g_opt_src[SEED_MAX_SRC];
 static char g_opt_out[SEED_MAX_SRC];
 static char g_opt_cert[65536];
@@ -1049,7 +1051,7 @@ static void eg_append_orig_tests(const char *src, size_t len, seed_buf_t *out) {
 
 int seed_opt_cli_main(uint32_t argc, char **argv) {
     if (argc < 2U) {
-        fputs("Usage: seed opt <in.seed> -o <out.seed> [--egraph] [--fuel N] [--lean-cert <cert.lean>] [--stats]\n",
+        fputs("Usage: seed opt <in.seed> -o <out.seed> [--egraph] [--fuel N] [--verify-smt] [--lean-cert <cert.lean>] [--stats]\n",
               stderr);
         return 1;
     }
@@ -1057,11 +1059,13 @@ int seed_opt_cli_main(uint32_t argc, char **argv) {
     const char *out_path = NULL;
     const char *cert_path = NULL;
     bool show_stats = false;
+    bool verify_smt = false;
     uint32_t fuel = 8U;
     for (uint32_t i = 2U; i < argc; ++i) {
         if (seed_streq(argv[i], "-o") && i + 1U < argc) out_path = argv[++i];
         else if (seed_streq(argv[i], "--lean-cert") && i + 1U < argc) cert_path = argv[++i];
         else if (seed_streq(argv[i], "--stats")) show_stats = true;
+        else if (seed_streq(argv[i], "--verify-smt")) verify_smt = true;
         else if (seed_streq(argv[i], "--fuel") && i + 1U < argc) {
             uint64_t fv = UINT64_C(8);
             const char *s = argv[++i];
@@ -1095,7 +1099,20 @@ int seed_opt_cli_main(uint32_t argc, char **argv) {
     seed_egraph_stats_t st;
     seed_buf_t cb;
     seed_buf_init(&cb, g_opt_cert, sizeof(g_opt_cert));
+    if (verify_smt) {
+        g_opt_orig = g_opt_unit;
+    }
     (void)seed_egraph_optimize(&g_opt_unit, fuel, cert_path ? &cb : NULL, &st);
+    if (verify_smt) {
+        uint32_t tv_p = 0U, tv_s = 0U, tv_r = 0U;
+        (void)seed_smt_verify_egraph_equiv(&g_opt_orig, &g_opt_unit, &tv_p, &tv_s, &tv_r);
+        if (tv_r > 0U) {
+            fprintf(stderr, "TV_EGRAPH_FAIL proved=%u skipped=%u refuted=%u\n", tv_p, tv_s, tv_r);
+            return 2;
+        }
+        printf("TV_EGRAPH_OK proved=%u/%u skipped=%u refuted=0\n",
+               tv_p, tv_p + tv_s + tv_r, tv_s);
+    }
 
     seed_buf_t ob;
     seed_buf_init(&ob, g_opt_out, sizeof(g_opt_out));

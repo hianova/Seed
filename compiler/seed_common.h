@@ -709,6 +709,24 @@ static inline uint8_t seed_type_size_bytes(uint8_t ty, uint8_t bw) {
     return 8U;
 }
 
+static inline uint32_t seed_fwht_half_shift(const seed_unit_t *u, uint32_t arg_node) {
+    if (!u || arg_node == 0U || arg_node >= u->skel_count ||
+        u->skel[arg_node].op != (uint8_t)SEED_OP_CONST) {
+        return 0U;
+    }
+    uint64_t nv = (uint64_t)u->skel[arg_node].a | ((uint64_t)u->skel[arg_node].b << 32U);
+    if (nv < UINT64_C(4) || (nv & (nv - UINT64_C(1))) != UINT64_C(0)) {
+        return 0U;
+    }
+    uint32_t l2 = 0U;
+    uint64_t t = nv;
+    while (t > UINT64_C(1)) {
+        t >>= 1U;
+        l2++;
+    }
+    return ((l2 & 1U) == 0U) ? (l2 >> 1U) : 0U;
+}
+
 /* Function declarations across compiler translation units */
 bool seed_parse_source(seed_unit_t *u, const char *src, size_t src_len);
 bool seed_parse_file_with_imports(seed_unit_t *u, const char *path);
@@ -737,7 +755,10 @@ bool seed_emit_c17_ex(const seed_unit_t *u, seed_buf_t *out, bool include_pod_ab
 bool seed_emit_c17_test_runner(const seed_unit_t *u, seed_buf_t *out);
 bool seed_emit_pod_js(const seed_unit_t *u, seed_buf_t *out);
 bool seed_emit_lean_spec(const seed_unit_t *u, seed_buf_t *out);
+bool seed_emit_lean_spec_ex(const seed_unit_t *u, seed_buf_t *out, bool emit_eval_main);
 size_t seed_emit_wasm(const seed_unit_t *u, uint8_t *out, size_t cap);
+size_t seed_emit_wasm_ex(const seed_unit_t *u, uint8_t *out, size_t cap, uint32_t req_pages);
+bool seed_emit_ts(const seed_unit_t *u, seed_buf_t *out, uint32_t wasm_pages);
 
 /* --- Seed v0.3 SDAG-V Semantic Version Control Structures (Zero-Heap) --- */
 #define SEED_SDAT_MAGIC UINT32_C(0x54414453) /* "SDAT" LE */
@@ -867,6 +888,7 @@ int seed_test_cli_main(uint32_t argc, char **argv);
 int seed_run_cli_main(uint32_t argc, char **argv);
 int seed_pkg_cli_main(uint32_t argc, char **argv);
 int seed_mcp_cli_main(uint32_t argc, char **argv);
+int seed_lsp_cli_main(uint32_t argc, char **argv);
 bool seed_phase_format_to_buf(const seed_unit_t *u, const char *path, uint32_t max_betti1,
                               bool strict_phase, seed_buf_t *out, uint32_t *out_violations);
 int seed_phase_cli_main(uint32_t argc, char **argv);
@@ -888,5 +910,14 @@ int seed_synth_cli_main(uint32_t argc, char **argv);
 bool seed_egraph_optimize(seed_unit_t *u, uint32_t fuel, seed_buf_t *lean_cert_out,
                           seed_egraph_stats_t *stats_out);
 int seed_opt_cli_main(uint32_t argc, char **argv);
+
+/* v2.2 Zero-Heap SMT-LIB2 (QF_BV) Universal Prover & Translation Validation */
+bool seed_smt_verify_egraph_equiv(const seed_unit_t *orig_u, const seed_unit_t *opt_u,
+                                  uint32_t *out_proved, uint32_t *out_skipped,
+                                  uint32_t *out_refuted);
+bool seed_smt_verify_wasm_equiv(const seed_unit_t *u, uint32_t *out_proved,
+                                uint32_t *out_skipped, uint32_t *out_refuted);
+int seed_prove_cli_main(uint32_t argc, char **argv);
+int seed_verify_tv_cli_main(uint32_t argc, char **argv);
 
 #endif /* SEED_COMMON_H */

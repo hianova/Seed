@@ -19,9 +19,152 @@
 
 static uint8_t g_lean_local_slice[64];
 static uint8_t g_lean_local_elem[64];
+static uint32_t g_lean_local_struct[64];
 static uint8_t g_lean_skipped[SEED_MAX_FNS];
 static uint32_t g_lean_cur_fi = 0U;
 static char g_lean_fn_body[32768];
+
+static uint32_t lean_find_type_idx_by_sym(const seed_unit_t *u, uint32_t sym) {
+    char target[SEED_MAX_IDENT];
+    seed_sym_read(u, sym, target, sizeof(target));
+    for (uint32_t ti = 0U; ti < u->type_count; ++ti) {
+        char tn[SEED_MAX_IDENT];
+        seed_sym_read(u, u->types[ti].name_sym, tn, sizeof(tn));
+        if (seed_streq(tn, target) && !u->types[ti].is_alias) {
+            return ti;
+        }
+    }
+    return UINT32_C(0xFFFFFFFF);
+}
+
+static uint32_t lean_fn_ret_struct_idx(const seed_unit_t *u, const seed_fn_decl_t *fn) {
+    if (!u || !fn || fn->is_test || fn->is_prop || fn->ret_slot >= u->slot_count) {
+        return UINT32_C(0xFFFFFFFF);
+    }
+    const seed_slot_rec_t *s = &u->slots[fn->ret_slot];
+    if ((s->type_kind == (uint8_t)SEED_TY_STRUCT || s->type_kind == (uint8_t)SEED_TY_CELL64) &&
+        s->aux < u->type_count && !u->types[s->aux].is_alias) {
+        return s->aux;
+    }
+    return UINT32_C(0xFFFFFFFF);
+}
+
+static uint32_t lean_param_struct_idx(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t pi) {
+    if (!u || !fn || pi >= fn->param_count) return UINT32_C(0xFFFFFFFF);
+    uint32_t ti = fn->params[pi].type_idx;
+    if (ti < u->type_count && !u->types[ti].is_alias) return ti;
+    uint32_t sl = fn->params[pi].slot_idx;
+    if (sl < u->slot_count) {
+        const seed_slot_rec_t *s = &u->slots[sl];
+        if ((s->type_kind == (uint8_t)SEED_TY_STRUCT || s->type_kind == (uint8_t)SEED_TY_CELL64) &&
+            s->aux < u->type_count && !u->types[s->aux].is_alias) {
+            return s->aux;
+        }
+    }
+    return UINT32_C(0xFFFFFFFF);
+}
+
+static uint32_t lean_var_struct_idx(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t lidx) {
+    if (!u || !fn) return UINT32_C(0xFFFFFFFF);
+    if (lidx < fn->param_count) return lean_param_struct_idx(u, fn, lidx);
+    return (lidx < 64U) ? g_lean_local_struct[lidx] : UINT32_C(0xFFFFFFFF);
+}
+
+static uint64_t lean_field_mask(const seed_unit_t *u, uint32_t ti, uint32_t fsym,
+                                bool *out_found, bool *out_is_vec) {
+    *out_found = false;
+    *out_is_vec = false;
+    if (!u || ti >= u->type_count) return UINT64_C(0xFFFFFFFFFFFFFFFF);
+    char target[SEED_MAX_IDENT];
+    seed_sym_read(u, fsym, target, sizeof(target));
+    const seed_type_decl_t *td = &u->types[ti];
+    for (uint32_t fi = 0U; fi < td->field_count; ++fi) {
+        char fn[SEED_MAX_IDENT];
+        seed_sym_read(u, td->fields[fi].name_sym, fn, sizeof(fn));
+        if (seed_streq(fn, target)) {
+            *out_found = true;
+            if (td->fields[fi].type_kind == (uint8_t)SEED_TY_VECTOR) {
+                *out_is_vec = true;
+                return UINT64_C(0);
+            }
+            uint32_t sz = td->fields[fi].byte_size;
+            if (sz == 1U) return UINT64_C(0xFF);
+            if (sz == 2U) return UINT64_C(0xFFFF);
+            if (sz == 4U) return UINT64_C(0xFFFFFFFF);
+            return UINT64_C(0xFFFFFFFFFFFFFFFF);
+        }
+    }
+    return UINT64_C(0xFFFFFFFFFFFFFFFF);
+}
+
+static uint32_t lean_struct_lit_idx(const seed_unit_t *u, const seed_skel_node_t *n) {
+    if (!u || !n || n->op != SEED_OP_STRUCT_LIT) return UINT32_C(0xFFFFFFFF);
+    if ((n->flags & 1U) != 0U && n->slot_idx < u->type_count && !u->types[n->slot_idx].is_alias) {
+        return n->slot_idx;
+    }
+    return lean_find_type_idx_by_sym(u, n->a);
+}
+
+static uint32_t lean_expr_struct_idx(const seed_unit_t *u, const seed_fn_decl_t *fn,
+                                     uint32_t node, uint32_t depth) {
+    if (!u || !fn || node == 0U || node >= u->skel_count || depth > 64U) {
+        return UINT32_C(0xFFFFFFFF);
+    }
+    const seed_skel_node_t *n = &u->skel[node];
+    if (n->op == SEED_OP_STRUCT_LIT) return lean_struct_lit_idx(u, n);
+    if (n->op == SEED_OP_BVAR) return lean_var_struct_idx(u, fn, n->a);
+    if (n->op == SEED_OP_CALL) {
+        char cname[SEED_MAX_IDENT];
+        seed_sym_read(u, n->a, cname, sizeof(cname));
+        for (uint32_t fi = 0U; fi < u->fn_count; ++fi) {
+            if (u->fns[fi].is_test || u->fns[fi].is_prop) continue;
+            char fn_n[SEED_MAX_IDENT];
+            seed_sym_read(u, u->fns[fi].name_sym, fn_n, sizeof(fn_n));
+            if (seed_streq(fn_n, cname)) {
+                return lean_fn_ret_struct_idx(u, &u->fns[fi]);
+            }
+        }
+        return UINT32_C(0xFFFFFFFF);
+    }
+    if (n->op == SEED_OP_IF) {
+        uint32_t t = lean_expr_struct_idx(u, fn, n->b, depth + 1U);
+        return (t < u->type_count) ? t : lean_expr_struct_idx(u, fn, n->c & 0xFFFFU, depth + 1U);
+    }
+    if (n->op == SEED_OP_MATCH) {
+        uint32_t cur = n->b;
+        uint32_t g = 0U;
+        while (cur > 0U && cur < u->skel_count && g < 64U) {
+            const seed_skel_node_t *arm = &u->skel[cur];
+            if (arm->op != SEED_OP_MATCH_ARM) break;
+            uint32_t t = lean_expr_struct_idx(u, fn, arm->b, depth + 1U);
+            if (t < u->type_count) return t;
+            cur = arm->c;
+            g++;
+        }
+        return UINT32_C(0xFFFFFFFF);
+    }
+    if (n->op == SEED_OP_BLOCK) return lean_expr_struct_idx(u, fn, n->b, depth + 1U);
+    if (n->op == SEED_OP_NOP) return lean_expr_struct_idx(u, fn, n->a, depth + 1U);
+    if (n->op == SEED_OP_PROVIDE_SCOPE) return lean_expr_struct_idx(u, fn, n->c, depth + 1U);
+    return UINT32_C(0xFFFFFFFF);
+}
+
+static void emit_lean_struct_name(const seed_unit_t *u, uint32_t ti, seed_buf_t *out) {
+    char tn[SEED_MAX_IDENT];
+    seed_sym_read(u, u->types[ti].name_sym, tn, sizeof(tn));
+    seed_buf_puts(out, "SeedPod_");
+    seed_buf_puts(out, tn);
+}
+
+static void emit_lean_default_val(const seed_unit_t *u, uint32_t struct_ti, seed_buf_t *out) {
+    if (struct_ti < u->type_count && !u->types[struct_ti].is_alias) {
+        seed_buf_puts(out, "({} : ");
+        emit_lean_struct_name(u, struct_ti, out);
+        seed_buf_putc(out, ')');
+    } else {
+        seed_buf_puts(out, "(0 : UInt64)");
+    }
+}
 
 static uint64_t lean_bit(uint32_t lidx) {
     return (lidx < 64U) ? (UINT64_C(1) << lidx) : UINT64_C(0);
@@ -183,6 +326,8 @@ typedef struct {
     bool ashr;
     bool sym_shr;
     bool mul_shr;
+    bool add_sat;
+    bool sub_sat;
     bool clz;
     bool ctz;
     bool popcnt;
@@ -203,6 +348,8 @@ static void scan_helpers_needed(const seed_unit_t *u, uint32_t node, uint32_t de
     case SEED_OP_ASHR: h->ashr = true; break;
     case SEED_OP_SYM_SHR: h->sym_shr = true; break;
     case SEED_OP_MUL_SHR: h->mul_shr = true; break;
+    case SEED_OP_ADD_SAT: h->add_sat = true; break;
+    case SEED_OP_SUB_SAT: h->sub_sat = true; break;
     case SEED_OP_CLZ: h->clz = true; break;
     case SEED_OP_CTZ: h->ctz = true; break;
     case SEED_OP_POPCNT: h->popcnt = true; break;
@@ -274,11 +421,59 @@ static void scan_helpers_needed(const seed_unit_t *u, uint32_t node, uint32_t de
         scan_helpers_needed(u, body_node, depth + 1U, h);
         return;
     }
+    if (n->op == SEED_OP_STRUCT_LIT) {
+        uint32_t st_idx = lean_struct_lit_idx(u, n);
+        uint32_t cur = n->b;
+        uint32_t g = 0U;
+        while (cur > 0U && cur < u->skel_count && g < SEED_MAX_FIELDS) {
+            const seed_skel_node_t *arg = &u->skel[cur];
+            if (arg->op != SEED_OP_ARG) break;
+            bool found = false, is_vec = false;
+            (void)lean_field_mask(u, st_idx, arg->c, &found, &is_vec);
+            if (!is_vec) scan_helpers_needed(u, arg->a, depth + 1U, h);
+            cur = arg->b;
+            g++;
+        }
+        return;
+    }
+    if (n->op == SEED_OP_FIELD_GET) {
+        scan_helpers_needed(u, n->a, depth + 1U, h);
+        return;
+    }
+    if (n->op == SEED_OP_FIELD_SET) {
+        scan_helpers_needed(u, n->a, depth + 1U, h);
+        scan_helpers_needed(u, n->c, depth + 1U, h);
+        return;
+    }
     if (n->op == SEED_OP_NOP || n->op == SEED_OP_NEG || n->op == SEED_OP_BNOT ||
         n->op == SEED_OP_LNOT || n->op == SEED_OP_CLZ || n->op == SEED_OP_CTZ ||
         n->op == SEED_OP_POPCNT || n->op == SEED_OP_RESCALE ||
         n->op == SEED_OP_SLICE_LEN) {
         scan_helpers_needed(u, n->a, depth + 1U, h);
+        return;
+    }
+    if (n->op == SEED_OP_STRUCT_LIT) {
+        uint32_t st_idx = lean_struct_lit_idx(u, n);
+        uint32_t cur = n->b;
+        uint32_t g = 0U;
+        while (cur > 0U && cur < u->skel_count && g < SEED_MAX_FIELDS) {
+            const seed_skel_node_t *arg = &u->skel[cur];
+            if (arg->op != SEED_OP_ARG) break;
+            bool found = false, is_vec = false;
+            (void)lean_field_mask(u, st_idx, arg->c, &found, &is_vec);
+            if (!is_vec) scan_helpers_needed(u, arg->a, depth + 1U, h);
+            cur = arg->b;
+            g++;
+        }
+        return;
+    }
+    if (n->op == SEED_OP_FIELD_GET) {
+        scan_helpers_needed(u, n->a, depth + 1U, h);
+        return;
+    }
+    if (n->op == SEED_OP_FIELD_SET) {
+        scan_helpers_needed(u, n->a, depth + 1U, h);
+        scan_helpers_needed(u, n->c, depth + 1U, h);
         return;
     }
     if (n->op == SEED_OP_LET) {
@@ -299,10 +494,7 @@ static bool lean_node_unsupported(const seed_unit_t *u, uint32_t node, uint32_t 
     if (!u || node == 0U || node >= u->skel_count || depth > 128U) return false;
     const seed_skel_node_t *n = &u->skel[node];
     switch ((seed_op_t)n->op) {
-    case SEED_OP_FIELD_GET:
-    case SEED_OP_FIELD_SET:
     case SEED_OP_ARRAY_LIT:
-    case SEED_OP_STRUCT_LIT:
     case SEED_OP_BARRIER:
     case SEED_OP_LIFT3_FWD:
     case SEED_OP_LIFT3_INV:
@@ -313,6 +505,29 @@ static bool lean_node_unsupported(const seed_unit_t *u, uint32_t node, uint32_t 
     case SEED_OP_ENTROPY:
     case SEED_OP_SUPERPOS_PROJ:
         return true;
+    case SEED_OP_STRUCT_LIT: {
+        uint32_t st_idx = lean_struct_lit_idx(u, n);
+        if (st_idx >= u->type_count) return true;
+        uint32_t cur = n->b;
+        uint32_t g = 0U;
+        while (cur > 0U && cur < u->skel_count && g < SEED_MAX_FIELDS) {
+            const seed_skel_node_t *arg = &u->skel[cur];
+            if (arg->op != SEED_OP_ARG) break;
+            bool found = false, is_vec = false;
+            (void)lean_field_mask(u, st_idx, arg->c, &found, &is_vec);
+            if (!is_vec && lean_node_unsupported(u, arg->a, depth + 1U, check_calls)) {
+                return true;
+            }
+            cur = arg->b;
+            g++;
+        }
+        return false;
+    }
+    case SEED_OP_FIELD_GET:
+        return lean_node_unsupported(u, n->a, depth + 1U, check_calls);
+    case SEED_OP_FIELD_SET:
+        return lean_node_unsupported(u, n->a, depth + 1U, check_calls) ||
+               lean_node_unsupported(u, n->c, depth + 1U, check_calls);
     case SEED_OP_CONST:
     case SEED_OP_BOOL:
     case SEED_OP_BVAR:
@@ -338,8 +553,7 @@ static bool lean_node_unsupported(const seed_unit_t *u, uint32_t node, uint32_t 
     case SEED_OP_LET:
         if (n->slot_idx > 0U && n->slot_idx < u->slot_count) {
             uint8_t tk = u->slots[n->slot_idx].type_kind;
-            if (tk == (uint8_t)SEED_TY_STRUCT || tk == (uint8_t)SEED_TY_CELL64 ||
-                tk == (uint8_t)SEED_TY_VECTOR) {
+            if (tk == (uint8_t)SEED_TY_VECTOR) {
                 return true;
             }
         }
@@ -410,16 +624,14 @@ static bool lean_fn_base_skip(const seed_unit_t *u, const seed_fn_decl_t *fn) {
         uint32_t sl = fn->params[pi].slot_idx;
         if (sl < u->slot_count) {
             uint8_t pk = u->slots[sl].type_kind;
-            if (pk == (uint8_t)SEED_TY_STRUCT || pk == (uint8_t)SEED_TY_CELL64 ||
-                pk == (uint8_t)SEED_TY_VECTOR || pk == (uint8_t)SEED_TY_ARENA) {
+            if (pk == (uint8_t)SEED_TY_VECTOR || pk == (uint8_t)SEED_TY_ARENA) {
                 return true;
             }
         }
     }
     if (fn->ret_slot < u->slot_count) {
         uint8_t rk = u->slots[fn->ret_slot].type_kind;
-        if (rk == (uint8_t)SEED_TY_STRUCT || rk == (uint8_t)SEED_TY_CELL64 ||
-            rk == (uint8_t)SEED_TY_SLICE || rk == (uint8_t)SEED_TY_ARENA ||
+        if (rk == (uint8_t)SEED_TY_SLICE || rk == (uint8_t)SEED_TY_ARENA ||
             rk == (uint8_t)SEED_TY_VECTOR) {
             return true;
         }
@@ -464,6 +676,26 @@ static uint64_t lean_collect_refs(const seed_unit_t *u, uint32_t node, uint32_t 
         if (has_lim) m |= lean_collect_refs(u, lim_expr, depth + 1U);
         return m;
     }
+    case SEED_OP_STRUCT_LIT: {
+        uint32_t st_idx = lean_struct_lit_idx(u, n);
+        uint64_t m = UINT64_C(0);
+        uint32_t cur = n->b;
+        uint32_t g = 0U;
+        while (cur > 0U && cur < u->skel_count && g < SEED_MAX_FIELDS) {
+            const seed_skel_node_t *arg = &u->skel[cur];
+            if (arg->op != SEED_OP_ARG) break;
+            bool found = false, is_vec = false;
+            (void)lean_field_mask(u, st_idx, arg->c, &found, &is_vec);
+            if (!is_vec) m |= lean_collect_refs(u, arg->a, depth + 1U);
+            cur = arg->b;
+            g++;
+        }
+        return m;
+    }
+    case SEED_OP_FIELD_GET:
+        return lean_collect_refs(u, n->a, depth + 1U);
+    case SEED_OP_FIELD_SET:
+        return lean_collect_refs(u, n->a, depth + 1U) | lean_collect_refs(u, n->c, depth + 1U);
     case SEED_OP_LET:
         return lean_collect_refs(u, n->b, depth + 1U);
     case SEED_OP_ASSIGN:
@@ -496,6 +728,7 @@ static uint64_t lean_collect_muts(const seed_unit_t *u, uint32_t node, uint32_t 
     const seed_skel_node_t *n = &u->skel[node];
     switch ((seed_op_t)n->op) {
     case SEED_OP_ASSIGN:
+    case SEED_OP_FIELD_SET:
     case SEED_OP_INDEX_SET:
     case SEED_OP_SLICE_COPY:
     case SEED_OP_SLICE_STORE_U32: {
@@ -578,16 +811,28 @@ static void emit_lean_tuple_vars(const seed_unit_t *u, const seed_fn_decl_t *fn,
     seed_buf_putc(out, ')');
 }
 
+static void emit_lean_var_type(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t lidx,
+                               seed_buf_t *out) {
+    uint32_t st = lean_var_struct_idx(u, fn, lidx);
+    if (st < u->type_count) {
+        emit_lean_struct_name(u, st, out);
+    } else if (lean_var_is_slice(u, fn, lidx)) {
+        seed_buf_puts(out, "SeedSlice");
+    } else {
+        seed_buf_puts(out, "UInt64");
+    }
+}
+
 static void emit_lean_tuple_type(const seed_unit_t *u, const seed_fn_decl_t *fn,
                                  const uint32_t *vars, uint32_t cnt, seed_buf_t *out) {
     if (cnt == 1U) {
-        seed_buf_puts(out, lean_var_is_slice(u, fn, vars[0]) ? "SeedSlice" : "UInt64");
+        emit_lean_var_type(u, fn, vars[0], out);
         return;
     }
     seed_buf_putc(out, '(');
     for (uint32_t i = 0U; i < cnt; ++i) {
         if (i > 0U) seed_buf_puts(out, " × ");
-        seed_buf_puts(out, lean_var_is_slice(u, fn, vars[i]) ? "SeedSlice" : "UInt64");
+        emit_lean_var_type(u, fn, vars[i], out);
     }
     seed_buf_putc(out, ')');
 }
@@ -967,27 +1212,90 @@ static void emit_expr_lean(const seed_unit_t *u, const seed_fn_decl_t *fn, uint3
         seed_buf_putc(out, ')');
         return;
     }
-    case SEED_OP_ADD_SAT:
-        seed_buf_puts(out, "let ua : UInt64 := ");
+    case SEED_OP_STRUCT_LIT: {
+        uint32_t st_idx = lean_struct_lit_idx(u, n);
+        if (st_idx >= u->type_count) {
+            seed_buf_puts(out, "(0 : UInt64)");
+            return;
+        }
+        const seed_type_decl_t *td = &u->types[st_idx];
+        seed_buf_putc(out, '(');
+        emit_lean_struct_name(u, st_idx, out);
+        seed_buf_puts(out, ".mk");
+        for (uint32_t fi = 0U; fi < td->field_count; ++fi) {
+            const seed_field_t *f = &td->fields[fi];
+            if (f->type_kind == (uint8_t)SEED_TY_VECTOR) continue;
+            char fn_target[SEED_MAX_IDENT];
+            seed_sym_read(u, f->name_sym, fn_target, sizeof(fn_target));
+            uint64_t mask = UINT64_C(0xFFFFFFFFFFFFFFFF);
+            if (f->byte_size == 1U) mask = UINT64_C(0xFF);
+            else if (f->byte_size == 2U) mask = UINT64_C(0xFFFF);
+            else if (f->byte_size == 4U) mask = UINT64_C(0xFFFFFFFF);
+            uint32_t arg_expr = UINT32_C(0);
+            bool found_arg = false;
+            uint32_t cur = n->b;
+            uint32_t g = 0U;
+            while (cur > 0U && cur < u->skel_count && g < SEED_MAX_FIELDS) {
+                const seed_skel_node_t *arg = &u->skel[cur];
+                if (arg->op != SEED_OP_ARG) break;
+                char an[SEED_MAX_IDENT];
+                seed_sym_read(u, arg->c, an, sizeof(an));
+                if (seed_streq(an, fn_target)) {
+                    arg_expr = arg->a;
+                    found_arg = true;
+                    break;
+                }
+                cur = arg->b;
+                g++;
+            }
+            seed_buf_puts(out, "\n    ");
+            if (!found_arg) {
+                seed_buf_puts(out, "(0 : UInt64)");
+            } else if (mask != UINT64_C(0xFFFFFFFFFFFFFFFF)) {
+                seed_buf_putc(out, '(');
+                emit_expr_lean(u, fn, arg_expr, out, depth + 1U);
+                seed_buf_puts(out, " &&& (");
+                seed_buf_put_u64(out, mask);
+                seed_buf_puts(out, " : UInt64))");
+            } else {
+                seed_buf_putc(out, '(');
+                emit_expr_lean(u, fn, arg_expr, out, depth + 1U);
+                seed_buf_putc(out, ')');
+            }
+        }
+        seed_buf_putc(out, ')');
+        return;
+    }
+    case SEED_OP_FIELD_GET: {
+        uint32_t st_idx = lean_expr_struct_idx(u, fn, n->a, 0U);
+        bool found = false, is_vec = false;
+        (void)lean_field_mask(u, st_idx, n->b, &found, &is_vec);
+        if (!found || is_vec) {
+            seed_buf_puts(out, "(0 : UInt64)");
+            return;
+        }
+        char fn_n[SEED_MAX_IDENT];
+        seed_sym_read(u, n->b, fn_n, sizeof(fn_n));
+        seed_buf_putc(out, '(');
         emit_expr_lean(u, fn, n->a, out, depth + 1U);
-        seed_buf_puts(out, "\n  let ub : UInt64 := ");
+        seed_buf_putc(out, '.');
+        seed_buf_puts(out, fn_n);
+        seed_buf_putc(out, ')');
+        return;
+    }
+    case SEED_OP_ADD_SAT:
+        seed_buf_puts(out, "(seed_sat_add_i64 ");
+        emit_expr_lean(u, fn, n->a, out, depth + 1U);
+        seed_buf_putc(out, ' ');
         emit_expr_lean(u, fn, n->b, out, depth + 1U);
-        seed_buf_puts(out,
-            "\n  let us : UInt64 := ua + ub"
-            "\n  let s : UInt64 := 0x8000000000000000"
-            "\n  let ovf : UInt64 := ((ua ^^^ ub ^^^ 0xFFFFFFFFFFFFFFFF) &&& (ua ^^^ us)) &&& s"
-            "\n  if ovf != 0 then (if (ua &&& s) != 0 then s else 0x7FFFFFFFFFFFFFFF) else us");
+        seed_buf_putc(out, ')');
         return;
     case SEED_OP_SUB_SAT:
-        seed_buf_puts(out, "let ua : UInt64 := ");
+        seed_buf_puts(out, "(seed_sat_sub_i64 ");
         emit_expr_lean(u, fn, n->a, out, depth + 1U);
-        seed_buf_puts(out, "\n  let ub : UInt64 := ");
+        seed_buf_putc(out, ' ');
         emit_expr_lean(u, fn, n->b, out, depth + 1U);
-        seed_buf_puts(out,
-            "\n  let ud : UInt64 := ua - ub"
-            "\n  let s : UInt64 := 0x8000000000000000"
-            "\n  let ovf : UInt64 := ((ua ^^^ ub) &&& (ua ^^^ ud)) &&& s"
-            "\n  if ovf != 0 then (if (ua &&& s) != 0 then s else 0x7FFFFFFFFFFFFFFF) else ud");
+        seed_buf_putc(out, ')');
         return;
     default:
         seed_buf_puts(out, "(0 : UInt64)");
@@ -1001,10 +1309,28 @@ static void lean_track_let_type(const seed_unit_t *u, const seed_fn_decl_t *fn,
     if (lidx >= 64U) return;
     *prev_sl = g_lean_local_slice[lidx];
     *prev_el = g_lean_local_elem[lidx];
+    g_lean_local_struct[lidx] = UINT32_C(0xFFFFFFFF);
     if (ln->slot_idx > 0U && ln->slot_idx < u->slot_count &&
         u->slots[ln->slot_idx].type_kind == (uint8_t)SEED_TY_ARENA) {
         g_lean_local_slice[lidx] = 1U;
         g_lean_local_elem[lidx] = (uint8_t)SEED_TY_U8;
+        return;
+    }
+    if (ln->slot_idx > 0U && ln->slot_idx < u->slot_count &&
+        (u->slots[ln->slot_idx].type_kind == (uint8_t)SEED_TY_STRUCT ||
+         u->slots[ln->slot_idx].type_kind == (uint8_t)SEED_TY_CELL64) &&
+        u->slots[ln->slot_idx].aux < u->type_count &&
+        !u->types[u->slots[ln->slot_idx].aux].is_alias) {
+        g_lean_local_struct[lidx] = u->slots[ln->slot_idx].aux;
+        g_lean_local_slice[lidx] = 0U;
+        g_lean_local_elem[lidx] = 0U;
+        return;
+    }
+    uint32_t st = lean_expr_struct_idx(u, fn, ln->b, 0U);
+    if (st < u->type_count) {
+        g_lean_local_struct[lidx] = st;
+        g_lean_local_slice[lidx] = 0U;
+        g_lean_local_elem[lidx] = 0U;
         return;
     }
     uint8_t et = 0U;
@@ -1147,7 +1473,8 @@ static void emit_stmt_seq_lean(const seed_unit_t *u, const seed_fn_decl_t *fn, u
     /* Check whether last statement is a value expression vs pure statement. */
     uint32_t last_op = u->skel[stmts[sc - 1U]].op;
     bool last_is_stmt = (last_op == SEED_OP_LET || last_op == SEED_OP_ASSIGN ||
-                         last_op == SEED_OP_INDEX_SET || last_op == SEED_OP_STEP);
+                         last_op == SEED_OP_FIELD_SET || last_op == SEED_OP_INDEX_SET ||
+                         last_op == SEED_OP_STEP);
     uint32_t exec_sc = (emit_tail_val && !last_is_stmt) ? (sc - 1U) : sc;
     uint32_t tail_node = (emit_tail_val && !last_is_stmt) ? stmts[sc - 1U] : 0U;
 
@@ -1207,6 +1534,16 @@ static void emit_stmt_seq_lean(const seed_unit_t *u, const seed_fn_decl_t *fn, u
             } else {
                 live = (live & ~vbit) | lean_collect_refs(u, sn->b, 0U);
             }
+        } else if (sn->op == SEED_OP_FIELD_SET) {
+            uint64_t dbit = (sn->a > 0U && sn->a < u->skel_count &&
+                             u->skel[sn->a].op == SEED_OP_BVAR)
+                                ? lean_bit(u->skel[sn->a].a)
+                                : UINT64_C(0);
+            if ((live & dbit) == UINT64_C(0)) {
+                is_dead[idx] = 1U;
+            } else {
+                live |= dbit | lean_collect_refs(u, sn->c, 0U);
+            }
         } else if (sn->op == SEED_OP_INDEX_SET) {
             uint64_t dbit = (sn->a > 0U && sn->a < u->skel_count &&
                              u->skel[sn->a].op == SEED_OP_BVAR)
@@ -1256,12 +1593,14 @@ static void emit_stmt_seq_lean(const seed_unit_t *u, const seed_fn_decl_t *fn, u
 
     if (out_live_in) *out_live_in = live;
 
-    /* Emit live statements in forward order, tracking local slice types. */
+    /* Emit live statements in forward order, tracking local slice/struct types. */
     uint8_t saved_sl[64];
     uint8_t saved_el[64];
+    uint32_t saved_st[64];
     for (uint32_t i = 0U; i < 64U; ++i) {
         saved_sl[i] = g_lean_local_slice[i];
         saved_el[i] = g_lean_local_elem[i];
+        saved_st[i] = g_lean_local_struct[i];
     }
 
     for (uint32_t i = 0U; i < exec_sc; ++i) {
@@ -1291,8 +1630,10 @@ static void emit_stmt_seq_lean(const seed_unit_t *u, const seed_fn_decl_t *fn, u
                                   u->skel[rn->a].op == SEED_OP_BVAR)
                                      ? u->skel[rn->a].a
                                      : UINT32_C(0xFFFFFFFF);
+                bool dst_live = (dlidx != UINT32_C(0xFFFFFFFF)) &&
+                                ((live_after[i] & lean_bit(dlidx)) != UINT64_C(0));
                 seed_buf_puts(out, "let (");
-                if (dlidx != UINT32_C(0xFFFFFFFF)) emit_lean_bvar(u, fn, dlidx, out);
+                if (dst_live) emit_lean_bvar(u, fn, dlidx, out);
                 else seed_buf_putc(out, '_');
                 seed_buf_puts(out, ", ");
                 if (ret_used[i]) {
@@ -1335,7 +1676,9 @@ static void emit_stmt_seq_lean(const seed_unit_t *u, const seed_fn_decl_t *fn, u
             }
             seed_buf_puts(out, "let v");
             seed_buf_put_u64(out, (uint64_t)sn->a);
-            seed_buf_puts(out, lean_var_is_slice(u, fn, sn->a) ? " : SeedSlice := " : " : UInt64 := ");
+            seed_buf_puts(out, " : ");
+            emit_lean_var_type(u, fn, sn->a, out);
+            seed_buf_puts(out, " := ");
             emit_expr_lean(u, fn, sn->b, out, depth + 1U);
             seed_buf_putc(out, '\n');
             continue;
@@ -1349,9 +1692,43 @@ static void emit_stmt_seq_lean(const seed_unit_t *u, const seed_fn_decl_t *fn, u
             emit_lean_indent(out, indent);
             seed_buf_puts(out, "let ");
             emit_lean_bvar(u, fn, dlidx, out);
-            seed_buf_puts(out, lean_var_is_slice(u, fn, dlidx) ? " : SeedSlice := " : " : UInt64 := ");
+            seed_buf_puts(out, " : ");
+            emit_lean_var_type(u, fn, dlidx, out);
+            seed_buf_puts(out, " := ");
             emit_expr_lean(u, fn, sn->b, out, depth + 1U);
             seed_buf_putc(out, '\n');
+        } else if (sn->op == SEED_OP_FIELD_SET) {
+            uint32_t dlidx = (sn->a > 0U && sn->a < u->skel_count &&
+                              u->skel[sn->a].op == SEED_OP_BVAR)
+                                 ? u->skel[sn->a].a
+                                 : 0U;
+            uint32_t st_idx = lean_var_struct_idx(u, fn, dlidx);
+            bool found = false, is_vec = false;
+            uint64_t mask = lean_field_mask(u, st_idx, sn->b, &found, &is_vec);
+            if (found && !is_vec && st_idx < u->type_count) {
+                char fn_n[SEED_MAX_IDENT];
+                seed_sym_read(u, sn->b, fn_n, sizeof(fn_n));
+                emit_lean_indent(out, indent);
+                seed_buf_puts(out, "let ");
+                emit_lean_bvar(u, fn, dlidx, out);
+                seed_buf_puts(out, " : ");
+                emit_lean_struct_name(u, st_idx, out);
+                seed_buf_puts(out, " := { ");
+                emit_lean_bvar(u, fn, dlidx, out);
+                seed_buf_puts(out, " with ");
+                seed_buf_puts(out, fn_n);
+                seed_buf_puts(out, " := ");
+                if (mask != UINT64_C(0xFFFFFFFFFFFFFFFF)) {
+                    seed_buf_putc(out, '(');
+                    emit_expr_lean(u, fn, sn->c, out, depth + 1U);
+                    seed_buf_puts(out, " &&& (");
+                    seed_buf_put_u64(out, mask);
+                    seed_buf_puts(out, " : UInt64))");
+                } else {
+                    emit_expr_lean(u, fn, sn->c, out, depth + 1U);
+                }
+                seed_buf_puts(out, " }\n");
+            }
         } else if (sn->op == SEED_OP_INDEX_SET) {
             uint32_t dlidx = (sn->a > 0U && sn->a < u->skel_count &&
                               u->skel[sn->a].op == SEED_OP_BVAR)
@@ -1474,20 +1851,21 @@ static void emit_stmt_seq_lean(const seed_unit_t *u, const seed_fn_decl_t *fn, u
     }
 
     emit_lean_indent(out, indent);
+    uint32_t ret_st = ret_unit_zero ? lean_fn_ret_struct_idx(u, fn) : UINT32_C(0xFFFFFFFF);
     if (emit_tail_val && ret_cnt > 0U) {
         seed_buf_putc(out, '(');
         if (tail_node > 0U) emit_expr_lean(u, fn, tail_node, out, depth + 1U);
-        else seed_buf_puts(out, "(0 : UInt64)");
+        else emit_lean_default_val(u, ret_st, out);
         seed_buf_puts(out, ", ");
         emit_lean_tuple_vars(u, fn, ret_vars, ret_cnt, out);
         seed_buf_putc(out, ')');
     } else if (emit_tail_val) {
         if (tail_node > 0U) emit_expr_lean(u, fn, tail_node, out, depth + 1U);
-        else seed_buf_puts(out, "(0 : UInt64)");
+        else emit_lean_default_val(u, ret_st, out);
     } else if (ret_cnt > 0U) {
         emit_lean_tuple_vars(u, fn, ret_vars, ret_cnt, out);
     } else if (ret_unit_zero) {
-        seed_buf_puts(out, "(0 : UInt64)");
+        emit_lean_default_val(u, ret_st, out);
     } else {
         seed_buf_puts(out, "()");
     }
@@ -1495,6 +1873,7 @@ static void emit_stmt_seq_lean(const seed_unit_t *u, const seed_fn_decl_t *fn, u
     for (uint32_t i = 0U; i < 64U; ++i) {
         g_lean_local_slice[i] = saved_sl[i];
         g_lean_local_elem[i] = saved_el[i];
+        g_lean_local_struct[i] = saved_st[i];
     }
 }
 
@@ -1566,12 +1945,16 @@ static void emit_step_helpers_lean(const seed_unit_t *u, const seed_fn_decl_t *f
                 for (uint32_t k = 0U; k < fc; ++k) {
                     seed_buf_puts(out, " (");
                     emit_lean_bvar(u, fn, fv[k], out);
-                    seed_buf_puts(out, lean_var_is_slice(u, fn, fv[k]) ? " : SeedSlice)" : " : UInt64)");
+                    seed_buf_puts(out, " : ");
+                    emit_lean_var_type(u, fn, fv[k], out);
+                    seed_buf_putc(out, ')');
                 }
                 for (uint32_t k = 0U; k < mc; ++k) {
                     seed_buf_puts(out, " (");
                     emit_lean_bvar(u, fn, mv[k], out);
-                    seed_buf_puts(out, lean_var_is_slice(u, fn, mv[k]) ? " : SeedSlice)" : " : UInt64)");
+                    seed_buf_puts(out, " : ");
+                    emit_lean_var_type(u, fn, mv[k], out);
+                    seed_buf_putc(out, ')');
                 }
                 seed_buf_puts(out, " (v");
                 seed_buf_put_u64(out, (uint64_t)loop_lidx);
@@ -1671,6 +2054,22 @@ static void emit_lean_helpers(const lean_helpers_t *h, seed_buf_t *out) {
             "  let carry : UInt64 := if s64 != 0 then hi <<< (((64 : UInt64) - s64) &&& (63 : UInt64)) else (0 : UInt64)\n"
             "  let mag : UInt64 := if s >= (64 : UInt64) then hi >>> s64 else (lo >>> s64) ||| carry\n"
             "  if neg != 0 then (0 : UInt64) - mag else mag\n\n");
+    }
+    if (h->add_sat) {
+        seed_buf_puts(out,
+            "def seed_sat_add_i64 (ua ub : UInt64) : UInt64 :=\n"
+            "  let us : UInt64 := ua + ub\n"
+            "  let s : UInt64 := (0x8000000000000000 : UInt64)\n"
+            "  let ovf : UInt64 := ((ua ^^^ ub ^^^ (0xFFFFFFFFFFFFFFFF : UInt64)) &&& (ua ^^^ us)) &&& s\n"
+            "  if ovf != 0 then (if (ua &&& s) != 0 then s else (0x7FFFFFFFFFFFFFFF : UInt64)) else us\n\n");
+    }
+    if (h->sub_sat) {
+        seed_buf_puts(out,
+            "def seed_sat_sub_i64 (ua ub : UInt64) : UInt64 :=\n"
+            "  let ud : UInt64 := ua - ub\n"
+            "  let s : UInt64 := (0x8000000000000000 : UInt64)\n"
+            "  let ovf : UInt64 := ((ua ^^^ ub) &&& (ua ^^^ ud)) &&& s\n"
+            "  if ovf != 0 then (if (ua &&& s) != 0 then s else (0x7FFFFFFFFFFFFFFF : UInt64)) else ud\n\n");
     }
     if (h->clz) {
         seed_buf_puts(out,
@@ -1801,7 +2200,274 @@ static void emit_lean_helpers(const lean_helpers_t *h, seed_buf_t *out) {
     }
 }
 
-bool seed_emit_lean_spec(const seed_unit_t *u, seed_buf_t *out) {
+#define LEAN_KAT_MAX_STEP_COST UINT32_C(16)
+
+static uint32_t lean_node_step_cost(const seed_unit_t *u, uint32_t node, uint32_t depth) {
+    if (!u || node == 0U || node >= u->skel_count || depth > 24U) {
+        return (depth > 24U) ? UINT32_C(999999) : UINT32_C(0);
+    }
+    const seed_skel_node_t *n = &u->skel[node];
+    if (n->op == SEED_OP_SLICE_LEN || n->op == SEED_OP_SLICE_SUB ||
+        n->op == SEED_OP_SLICE_FROM || n->op == SEED_OP_INDEX_GET ||
+        n->op == SEED_OP_INDEX_SET || n->op == SEED_OP_SLICE_COPY ||
+        n->op == SEED_OP_SLICE_LOAD_U32 || n->op == SEED_OP_SLICE_LOAD_U64 ||
+        n->op == SEED_OP_SLICE_STORE_U32) {
+        return UINT32_C(999999);
+    }
+    if (n->op == SEED_OP_STEP) {
+        bool has_lim = false, has_where = false;
+        uint32_t lim_expr = 0U, where_expr = 0U, body_node = 0U, loop_lidx = 0U;
+        lean_step_unpack(u, n, &has_lim, &lim_expr, &has_where, &where_expr, &body_node,
+                         &loop_lidx);
+        uint32_t inner = lean_node_step_cost(u, body_node, depth + 1U);
+        uint32_t iters = n->a;
+        if (iters > LEAN_KAT_MAX_STEP_COST || inner > LEAN_KAT_MAX_STEP_COST) {
+            return UINT32_C(999999);
+        }
+        uint32_t mult = (inner > 0U) ? inner : UINT32_C(1);
+        uint32_t prod = iters * mult;
+        return (prod > LEAN_KAT_MAX_STEP_COST) ? UINT32_C(999999) : prod;
+    }
+    if (n->op == SEED_OP_CALL) {
+        int32_t cfi = lean_find_fn_idx(u, n->a);
+        if (cfi < 0 || (uint32_t)cfi >= SEED_MAX_FNS || g_lean_skipped[(uint32_t)cfi] != 0U) {
+            return UINT32_C(999999);
+        }
+        uint32_t ac = lean_node_step_cost(u, n->b, depth + 1U);
+        uint32_t cc = lean_node_step_cost(u, u->fns[(uint32_t)cfi].body_root, depth + 1U);
+        uint32_t sum = ac + cc;
+        return (sum > LEAN_KAT_MAX_STEP_COST) ? UINT32_C(999999) : sum;
+    }
+    if (n->op == SEED_OP_CONST || n->op == SEED_OP_BOOL || n->op == SEED_OP_BVAR ||
+        n->op == SEED_OP_FN_REF) {
+        return UINT32_C(0);
+    }
+    if (n->op == SEED_OP_STRUCT_LIT) {
+        uint32_t st_idx = lean_struct_lit_idx(u, n);
+        uint32_t sum = 0U;
+        uint32_t cur = n->b;
+        uint32_t g = 0U;
+        while (cur > 0U && cur < u->skel_count && g < SEED_MAX_FIELDS) {
+            const seed_skel_node_t *arg = &u->skel[cur];
+            if (arg->op != SEED_OP_ARG) break;
+            bool found = false, is_vec = false;
+            (void)lean_field_mask(u, st_idx, arg->c, &found, &is_vec);
+            if (!is_vec) sum += lean_node_step_cost(u, arg->a, depth + 1U);
+            cur = arg->b;
+            g++;
+        }
+        return (sum > LEAN_KAT_MAX_STEP_COST) ? UINT32_C(999999) : sum;
+    }
+    if (n->op == SEED_OP_FIELD_GET) {
+        return lean_node_step_cost(u, n->a, depth + 1U);
+    }
+    if (n->op == SEED_OP_FIELD_SET) {
+        uint32_t c0 = lean_node_step_cost(u, n->a, depth + 1U);
+        uint32_t c1 = lean_node_step_cost(u, n->c, depth + 1U);
+        uint32_t sum = c0 + c1;
+        return (sum > LEAN_KAT_MAX_STEP_COST) ? UINT32_C(999999) : sum;
+    }
+    if (n->op == SEED_OP_LET) {
+        if (n->slot_idx > 0U && n->slot_idx < u->slot_count) {
+            uint8_t tk = u->slots[n->slot_idx].type_kind;
+            if (tk == (uint8_t)SEED_TY_ARENA || tk == (uint8_t)SEED_TY_SLICE) {
+                return UINT32_C(999999);
+            }
+        }
+        return lean_node_step_cost(u, n->b, depth + 1U);
+    }
+    if (n->op == SEED_OP_IF) {
+        uint32_t c0 = lean_node_step_cost(u, n->a, depth + 1U);
+        uint32_t c1 = lean_node_step_cost(u, n->b, depth + 1U);
+        uint32_t c2 = lean_node_step_cost(u, n->c & 0xFFFFU, depth + 1U);
+        uint32_t mx = (c1 > c2) ? c1 : c2;
+        uint32_t sum = c0 + mx;
+        return (sum > LEAN_KAT_MAX_STEP_COST) ? UINT32_C(999999) : sum;
+    }
+    if (n->op == SEED_OP_MATCH) {
+        uint32_t c0 = lean_node_step_cost(u, n->a, depth + 1U);
+        uint32_t c1 = lean_node_step_cost(u, n->b, depth + 1U);
+        uint32_t sum = c0 + c1;
+        return (sum > LEAN_KAT_MAX_STEP_COST) ? UINT32_C(999999) : sum;
+    }
+    if (n->op == SEED_OP_MATCH_ARM) {
+        uint32_t c0 = ((n->flags & 8U) != 0U) ? lean_node_step_cost(u, n->a, depth + 1U) : 0U;
+        uint32_t c1 = lean_node_step_cost(u, n->b, depth + 1U);
+        uint32_t c2 = lean_node_step_cost(u, n->c, depth + 1U);
+        uint32_t mx = (c1 > c2) ? c1 : c2;
+        uint32_t sum = c0 + mx;
+        return (sum > LEAN_KAT_MAX_STEP_COST) ? UINT32_C(999999) : sum;
+    }
+    if (n->op == SEED_OP_PROVIDE_SCOPE) {
+        uint32_t c0 = lean_node_step_cost(u, n->b, depth + 1U);
+        uint32_t c1 = lean_node_step_cost(u, n->c, depth + 1U);
+        uint32_t sum = c0 + c1;
+        return (sum > LEAN_KAT_MAX_STEP_COST) ? UINT32_C(999999) : sum;
+    }
+    if (n->op == SEED_OP_MUL_SHR || n->op == SEED_OP_SELECT) {
+        uint32_t c0 = lean_node_step_cost(u, n->a, depth + 1U);
+        uint32_t c1 = lean_node_step_cost(u, n->b, depth + 1U);
+        uint32_t c2 = lean_node_step_cost(u, n->c, depth + 1U);
+        uint32_t sum = c0 + c1 + c2;
+        return (sum > LEAN_KAT_MAX_STEP_COST) ? UINT32_C(999999) : sum;
+    }
+    if (n->op == SEED_OP_CLZ || n->op == SEED_OP_CTZ) {
+        uint32_t c0 = lean_node_step_cost(u, n->a, depth + 1U);
+        uint32_t sum = c0 + UINT32_C(8);
+        return (sum > LEAN_KAT_MAX_STEP_COST) ? UINT32_C(999999) : sum;
+    }
+    if (n->op == SEED_OP_STRUCT_LIT) {
+        uint32_t st_idx = lean_struct_lit_idx(u, n);
+        uint32_t sum = 0U;
+        uint32_t cur = n->b;
+        uint32_t g = 0U;
+        while (cur > 0U && cur < u->skel_count && g < SEED_MAX_FIELDS) {
+            const seed_skel_node_t *arg = &u->skel[cur];
+            if (arg->op != SEED_OP_ARG) break;
+            bool found = false, is_vec = false;
+            (void)lean_field_mask(u, st_idx, arg->c, &found, &is_vec);
+            if (!is_vec) sum += lean_node_step_cost(u, arg->a, depth + 1U);
+            cur = arg->b;
+            g++;
+        }
+        return (sum > LEAN_KAT_MAX_STEP_COST) ? UINT32_C(999999) : sum;
+    }
+    if (n->op == SEED_OP_FIELD_GET) {
+        return lean_node_step_cost(u, n->a, depth + 1U);
+    }
+    if (n->op == SEED_OP_FIELD_SET) {
+        uint32_t c0 = lean_node_step_cost(u, n->a, depth + 1U);
+        uint32_t c1 = lean_node_step_cost(u, n->c, depth + 1U);
+        uint32_t sum = c0 + c1;
+        return (sum > LEAN_KAT_MAX_STEP_COST) ? UINT32_C(999999) : sum;
+    }
+    if (n->op == SEED_OP_NOP || n->op == SEED_OP_NEG || n->op == SEED_OP_BNOT ||
+        n->op == SEED_OP_LNOT || n->op == SEED_OP_POPCNT) {
+        return lean_node_step_cost(u, n->a, depth + 1U);
+    }
+    if (n->op == SEED_OP_SUPERPOS_UNIFORM) {
+        return lean_node_step_cost(u, n->b, depth + 1U);
+    }
+    uint32_t ca = lean_node_step_cost(u, n->a, depth + 1U);
+    uint32_t cb = lean_node_step_cost(u, n->b, depth + 1U);
+    uint32_t sum = ca + cb;
+    return (sum > LEAN_KAT_MAX_STEP_COST) ? UINT32_C(999999) : sum;
+}
+
+static bool lean_kat_stmt_is_pure_let(const seed_unit_t *u, const seed_skel_node_t *sn) {
+    if (!u || !sn || sn->op != SEED_OP_LET) return false;
+    if (sn->slot_idx > 0U && sn->slot_idx < u->slot_count) {
+        uint8_t tk = u->slots[sn->slot_idx].type_kind;
+        if (tk == (uint8_t)SEED_TY_ARENA || tk == (uint8_t)SEED_TY_SLICE ||
+            tk == (uint8_t)SEED_TY_VECTOR) {
+            return false;
+        }
+    }
+    if (lean_node_unsupported(u, sn->b, 0U, true)) return false;
+    if (lean_collect_muts(u, sn->b, 0U) != UINT64_C(0)) return false;
+    if (lean_node_step_cost(u, sn->b, 0U) > LEAN_KAT_MAX_STEP_COST) return false;
+    return true;
+}
+
+static bool lean_kat_assert_eligible(const seed_unit_t *u, const uint32_t *stmts, uint32_t si,
+                                     const uint8_t *pure_let, uint64_t bad_locals,
+                                     uint8_t *keep_out) {
+    const seed_skel_node_t *sn = &u->skel[stmts[si]];
+    if (sn->op != SEED_OP_ASSERT_EQ) return false;
+    if (lean_node_unsupported(u, sn->a, 0U, true) ||
+        lean_node_unsupported(u, sn->b, 0U, true)) {
+        return false;
+    }
+    if (lean_node_step_cost(u, sn->a, 0U) > LEAN_KAT_MAX_STEP_COST ||
+        lean_node_step_cost(u, sn->b, 0U) > LEAN_KAT_MAX_STEP_COST) {
+        return false;
+    }
+    for (uint32_t j = 0U; j < si; ++j) keep_out[j] = 0U;
+    uint64_t need = lean_collect_refs(u, sn->a, 0U) | lean_collect_refs(u, sn->b, 0U);
+    if ((need & bad_locals) != UINT64_C(0)) return false;
+    for (uint32_t rj = si; rj > 0U; --rj) {
+        uint32_t j = rj - 1U;
+        const seed_skel_node_t *ln = &u->skel[stmts[j]];
+        if (ln->op == SEED_OP_LET && (need & lean_bit(ln->a)) != UINT64_C(0)) {
+            if (!pure_let[j]) return false;
+            keep_out[j] = 1U;
+            need = (need & ~lean_bit(ln->a)) | lean_collect_refs(u, ln->b, 0U);
+            if ((need & bad_locals) != UINT64_C(0)) return false;
+        }
+    }
+    return need == UINT64_C(0);
+}
+
+static uint32_t lean_test_process_kats(const seed_unit_t *u, const seed_fn_decl_t *fn,
+                                       lean_helpers_t *scan_helpers, uint32_t *kat_idx,
+                                       seed_buf_t *emit_out) {
+    if (!u || !fn || !fn->is_test || fn->is_prop || fn->param_count != 0U) return 0U;
+    uint32_t stmts[256];
+    uint32_t sc = lean_flatten_block(u, fn->body_root, stmts, 256U);
+    if (sc == 0U) return 0U;
+    uint8_t pure_let[256];
+    uint8_t keep[256];
+    uint64_t bad_locals = UINT64_C(0);
+    uint32_t kats = 0U;
+    if (emit_out) {
+        for (uint32_t i = 0U; i < 64U; ++i) {
+            g_lean_local_slice[i] = 0U;
+            g_lean_local_elem[i] = 0U;
+        }
+    }
+    for (uint32_t si = 0U; si < sc; ++si) {
+        const seed_skel_node_t *sn = &u->skel[stmts[si]];
+        pure_let[si] = 0U;
+        if (sn->op == SEED_OP_LET) {
+            if (lean_kat_stmt_is_pure_let(u, sn)) {
+                pure_let[si] = 1U;
+                bad_locals &= ~lean_bit(sn->a);
+            } else {
+                bad_locals |= lean_bit(sn->a) | lean_collect_muts(u, sn->b, 0U);
+            }
+        } else if (sn->op == SEED_OP_ASSERT_EQ) {
+            if (!lean_kat_assert_eligible(u, stmts, si, pure_let, bad_locals, keep)) continue;
+            kats++;
+            if (scan_helpers) {
+                for (uint32_t j = 0U; j < si; ++j) {
+                    if (keep[j]) {
+                        scan_helpers_needed(u, u->skel[stmts[j]].b, 0U, scan_helpers);
+                    }
+                }
+                scan_helpers_needed(u, sn->a, 0U, scan_helpers);
+                scan_helpers_needed(u, sn->b, 0U, scan_helpers);
+            }
+            if (emit_out && kat_idx) {
+                seed_buf_puts(emit_out, "theorem seed_kat_");
+                seed_buf_put_u64(emit_out, (uint64_t)(*kat_idx)++);
+                seed_buf_puts(emit_out, " :\n");
+                for (uint32_t j = 0U; j < si; ++j) {
+                    if (!keep[j]) continue;
+                    const seed_skel_node_t *ln = &u->skel[stmts[j]];
+                    uint8_t psl = 0U, pel = 0U;
+                    lean_track_let_type(u, fn, ln, &psl, &pel);
+                    seed_buf_puts(emit_out, "  let v");
+                    seed_buf_put_u64(emit_out, (uint64_t)ln->a);
+                    seed_buf_puts(emit_out, " : ");
+                    emit_lean_var_type(u, fn, ln->a, emit_out);
+                    seed_buf_puts(emit_out, " := ");
+                    emit_expr_lean(u, fn, ln->b, emit_out, 0U);
+                    seed_buf_putc(emit_out, '\n');
+                }
+                seed_buf_puts(emit_out, "  (");
+                emit_expr_lean(u, fn, sn->a, emit_out, 0U);
+                seed_buf_puts(emit_out, ") = (");
+                emit_expr_lean(u, fn, sn->b, emit_out, 0U);
+                seed_buf_puts(emit_out, ") := rfl\n\n");
+            }
+        } else {
+            bad_locals |= lean_collect_muts(u, stmts[si], 0U);
+        }
+    }
+    return kats;
+}
+
+bool seed_emit_lean_spec_ex(const seed_unit_t *u, seed_buf_t *out, bool emit_eval_main) {
     if (!u || !out) return false;
 
     for (uint32_t fi = 0U; fi < u->fn_count && fi < SEED_MAX_FNS; ++fi) {
@@ -1820,24 +2486,28 @@ bool seed_emit_lean_spec(const seed_unit_t *u, seed_buf_t *out) {
         if (!changed) break;
     }
 
+    uint32_t total_fns = 0U;
+    uint32_t emitted_fns = 0U;
+    uint32_t skipped_fns = 0U;
+    uint32_t kat_total = 0U;
     lean_helpers_t helpers;
-    helpers.ashr = false;
-    helpers.sym_shr = false;
-    helpers.mul_shr = false;
-    helpers.clz = false;
-    helpers.ctz = false;
-    helpers.popcnt = false;
-    helpers.rot = false;
-    helpers.select = false;
-    helpers.slice = false;
-    helpers.slice_copy = false;
-    helpers.slice_load32 = false;
-    helpers.slice_load64 = false;
-    helpers.slice_store32 = false;
+    seed_memset_s(&helpers, 0U, sizeof(helpers));
 
     for (uint32_t fi = 0U; fi < u->fn_count && fi < SEED_MAX_FNS; ++fi) {
-        if (g_lean_skipped[fi] != 0U) continue;
         const seed_fn_decl_t *fn = &u->fns[fi];
+        if (fn->is_test) {
+            kat_total += lean_test_process_kats(u, fn, &helpers, NULL, NULL);
+            continue;
+        }
+        if (fn->is_prop) continue;
+        total_fns++;
+        if (g_lean_skipped[fi] != 0U) skipped_fns++;
+        else emitted_fns++;
+    }
+
+    for (uint32_t fi = 0U; fi < u->fn_count && fi < SEED_MAX_FNS; ++fi) {
+        const seed_fn_decl_t *fn = &u->fns[fi];
+        if (fn->is_test || fn->is_prop || g_lean_skipped[fi] != 0U) continue;
         for (uint32_t pi = 0U; pi < fn->param_count; ++pi) {
             uint32_t sl = fn->params[pi].slot_idx;
             if (sl < u->slot_count && u->slots[sl].type_kind == (uint8_t)SEED_TY_SLICE) {
@@ -1849,9 +2519,41 @@ bool seed_emit_lean_spec(const seed_unit_t *u, seed_buf_t *out) {
 
     seed_buf_puts(out,
         "-- SPDX-License-Identifier: MIT\n"
-        "-- Auto-generated Pure-Init Lean 4 spec v1.0 (0 imports, 0 .olean).\n\n");
+        "-- Auto-generated Pure-Init Lean 4 spec v2.1 (0 imports, 0 .olean).\n"
+        "-- coverage: emitted=");
+    seed_buf_put_u64(out, (uint64_t)emitted_fns);
+    seed_buf_putc(out, '/');
+    seed_buf_put_u64(out, (uint64_t)total_fns);
+    seed_buf_puts(out, " skipped=");
+    seed_buf_put_u64(out, (uint64_t)skipped_fns);
+    seed_buf_puts(out, " theorems=");
+    seed_buf_put_u64(out, (uint64_t)kat_total);
+    seed_buf_puts(out, "\n\n");
 
     emit_lean_helpers(&helpers, out);
+
+    /* Emit Pure-Init Lean structures for all non-alias struct / cell64 types. */
+    for (uint32_t ti = 0U; ti < u->type_count; ++ti) {
+        const seed_type_decl_t *td = &u->types[ti];
+        if (td->is_alias) continue;
+        seed_buf_puts(out, "structure ");
+        emit_lean_struct_name(u, ti, out);
+        seed_buf_puts(out, " where\n");
+        uint32_t fc = 0U;
+        for (uint32_t fi = 0U; fi < td->field_count; ++fi) {
+            if (td->fields[fi].type_kind == (uint8_t)SEED_TY_VECTOR) continue;
+            char fn_n[SEED_MAX_IDENT];
+            seed_sym_read(u, td->fields[fi].name_sym, fn_n, sizeof(fn_n));
+            seed_buf_puts(out, "  ");
+            seed_buf_puts(out, fn_n);
+            seed_buf_puts(out, " : UInt64 := (0 : UInt64)\n");
+            fc++;
+        }
+        if (fc == 0U) {
+            seed_buf_puts(out, "  _empty : UInt64 := (0 : UInt64)\n");
+        }
+        seed_buf_putc(out, '\n');
+    }
 
     for (uint32_t fi = 0U; fi < u->fn_count && fi < SEED_MAX_FNS; ++fi) {
         const seed_fn_decl_t *fn = &u->fns[fi];
@@ -1867,6 +2569,7 @@ bool seed_emit_lean_spec(const seed_unit_t *u, seed_buf_t *out) {
         for (uint32_t i = 0U; i < 64U; ++i) {
             g_lean_local_slice[i] = 0U;
             g_lean_local_elem[i] = 0U;
+            g_lean_local_struct[i] = UINT32_C(0xFFFFFFFF);
         }
         g_lean_cur_fi = fi;
         emit_step_helpers_lean(u, fn, fi, fn->body_root, out, 0U);
@@ -1889,13 +2592,55 @@ bool seed_emit_lean_spec(const seed_unit_t *u, seed_buf_t *out) {
             seed_buf_puts(out, " (");
             if (!lean_body_mentions_ident(g_lean_fn_body, pn)) seed_buf_putc(out, '_');
             seed_buf_puts(out, pn);
-            uint32_t sl = fn->params[pi].slot_idx;
-            bool is_sl = (sl < u->slot_count && u->slots[sl].type_kind == (uint8_t)SEED_TY_SLICE);
-            seed_buf_puts(out, is_sl ? " : SeedSlice)" : " : UInt64)");
+            seed_buf_puts(out, " : ");
+            emit_lean_var_type(u, fn, pi, out);
+            seed_buf_putc(out, ')');
         }
-        seed_buf_puts(out, " : UInt64 :=\n");
+        seed_buf_puts(out, " : ");
+        uint32_t ret_st = lean_fn_ret_struct_idx(u, fn);
+        if (ret_st < u->type_count) {
+            emit_lean_struct_name(u, ret_st, out);
+        } else {
+            seed_buf_puts(out, "UInt64");
+        }
+        seed_buf_puts(out, " :=\n");
         seed_buf_puts(out, g_lean_fn_body);
         seed_buf_puts(out, "\n\n");
     }
+
+    if (kat_total > 0U) {
+        uint32_t kat_idx = 0U;
+        for (uint32_t fi = 0U; fi < u->fn_count && fi < SEED_MAX_FNS; ++fi) {
+            const seed_fn_decl_t *fn = &u->fns[fi];
+            if (fn->is_test) {
+                (void)lean_test_process_kats(u, fn, NULL, &kat_idx, out);
+            }
+        }
+    }
+
+    if (emit_eval_main) {
+        uint32_t printed = 0U;
+        seed_buf_puts(out, "def main : IO Unit := do\n");
+        for (uint32_t fi = 0U; fi < u->fn_count && fi < SEED_MAX_FNS; ++fi) {
+            const seed_fn_decl_t *fn = &u->fns[fi];
+            if (!fn->is_pub || fn->is_test || fn->is_prop || fn->param_count != 0U) continue;
+            if (g_lean_skipped[fi] != 0U) continue;
+            char fname[SEED_MAX_IDENT];
+            seed_sym_read(u, fn->name_sym, fname, sizeof(fname));
+            seed_buf_puts(out, "  IO.println s!\"");
+            seed_buf_puts(out, fname);
+            seed_buf_puts(out, "={seed_fn_");
+            seed_buf_puts(out, fname);
+            seed_buf_puts(out, "}\"\n");
+            printed++;
+        }
+        if (printed == 0U) {
+            seed_buf_puts(out, "  IO.println \"ok\"\n");
+        }
+    }
     return !out->overflow;
+}
+
+bool seed_emit_lean_spec(const seed_unit_t *u, seed_buf_t *out) {
+    return seed_emit_lean_spec_ex(u, out, false);
 }

@@ -148,6 +148,40 @@ int seed_audit_lean_cli_main(uint32_t argc, char **argv) {
 
     uint32_t violations = 0U;
 
+    /* Optional transparent coverage header: -- coverage: emitted=E/T skipped=S theorems=K */
+    bool has_cov = false;
+    uint64_t cov_emitted = UINT64_C(0);
+    uint64_t cov_total = UINT64_C(0);
+    uint64_t cov_skipped = UINT64_C(0);
+    {
+        static const char kCovKey[] = "-- coverage: emitted=";
+        size_t pos = 0U;
+        while (pos + 21U < n) {
+            if (g_al_raw[pos] == '-' && g_al_raw[pos + 1U] == '-') {
+                bool match = true;
+                for (size_t k = 0U; k < 21U; ++k) {
+                    if (g_al_raw[pos + k] != kCovKey[k]) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    const char *p = g_al_raw + pos + 21U;
+                    unsigned long long e = 0ULL, t = 0ULL, s = 0ULL;
+                    if (sscanf(p, "%llu/%llu skipped=%llu", &e, &t, &s) == 3) {
+                        cov_emitted = (uint64_t)e;
+                        cov_total = (uint64_t)t;
+                        cov_skipped = (uint64_t)s;
+                        has_cov = true;
+                    }
+                    break;
+                }
+            }
+            while (pos < n && g_al_raw[pos] != '\n') pos++;
+            if (pos < n) pos++;
+        }
+    }
+
     /* Check sibling .olean artifact */
     char olean_path[512];
     size_t plen = 0U;
@@ -284,8 +318,8 @@ int seed_audit_lean_cli_main(uint32_t argc, char **argv) {
     if (line_len > max_line_len) max_line_len = line_len;
 
     /* E0803: Proof-MDL bloat / hash-padding anomaly */
-    uint64_t denom = (theorems > UINT64_C(0)) ? theorems
-                                              : ((defs > UINT64_C(0)) ? defs : UINT64_C(1));
+    uint64_t total_decls = theorems + defs;
+    uint64_t denom = (total_decls > UINT64_C(0)) ? total_decls : UINT64_C(1);
     uint64_t bpt = (uint64_t)n / denom;
     if (max_run >= 24U) {
         printf("E0803 %s:0 token padding run=%u | fix: remove redundant padding\n", path, max_run);
@@ -304,7 +338,14 @@ int seed_audit_lean_cli_main(uint32_t argc, char **argv) {
     if (violations > 0U) {
         return 2;
     }
-    printf("AUDIT_LEAN_OK file=%s theorems=%llu bytes=%zu bytes_per_thm=%llu violations=0\n",
-           path, (unsigned long long)theorems, n, (unsigned long long)bpt);
+    if (has_cov) {
+        printf("AUDIT_LEAN_OK file=%s emitted=%llu/%llu skipped=%llu theorems=%llu bytes=%zu bytes_per_thm=%llu violations=0\n",
+               path, (unsigned long long)cov_emitted, (unsigned long long)cov_total,
+               (unsigned long long)cov_skipped, (unsigned long long)theorems, n,
+               (unsigned long long)bpt);
+    } else {
+        printf("AUDIT_LEAN_OK file=%s theorems=%llu bytes=%zu bytes_per_thm=%llu violations=0\n",
+               path, (unsigned long long)theorems, n, (unsigned long long)bpt);
+    }
     return 0;
 }

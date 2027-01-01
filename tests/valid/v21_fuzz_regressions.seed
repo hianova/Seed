@@ -1,0 +1,90 @@
+namespace v21_fuzz_regressions
+
+// Corner cases across all 5 differential fuzz families:
+// (1) signed/unsigned cmp + INT64_MIN negation/ashr/sym_shr/mul_shr/sat+/sat-
+// (2) nested let-shadow + match + newline '('
+// (3) bounded step(N, lim) where cond with multi-var mutation
+// (4) e-graph algebraic identities & mutation invalidation
+// (5) Arena<64> + Slice<u8> load/store/copy/subslice + dead store
+
+priv fn mix_edge(a: u64, b: i64) -> u64 {
+    let m = a & 0xFFFFFFFF
+    (m wrap+ b)
+}
+
+pub fn corner_sat_and_shifts() -> u64 {
+    let imax: i64 = 9223372036854775807
+    let imin: i64 = -9223372036854775807 - 1
+    let a = imax sat+ 1
+    let b = imin sat- 1
+    let c = ashr(imin, 63)
+    let d = sym_shr(-7, 1)
+    let e = mul_shr(imin, -1, 1)
+    let f = clz(0)
+    let g = ctz(0)
+    let h = popcnt(0xFFFFFFFFFFFFFFFF)
+    let r = rotl(0x0123456789ABCDEF, 16)
+    let z = rotr(r, 16)
+    (a ^ b ^ c ^ d ^ e ^ f ^ g ^ h ^ z)
+}
+
+pub fn corner_shadow_step(n: u64) -> u64 {
+    let mut acc: u64 = 7
+    let mut st: u64 = 19
+    let x: u64 = if n > 5 {
+        let inner = n wrap+ 11
+        mix_edge(inner, -3)
+    } else {
+        let inner = n wrap* 5
+        mix_edge(inner, 9)
+    }
+    step(8, 6) i where acc < 10000 {
+        let t = (st wrap* 3) wrap+ i
+        if (i & 1) == 0 {
+            acc = (acc wrap+ t) ^ x
+            st = rotl(st wrap+ 5, 3)
+        } else {
+            acc = acc wrap+ (t >> 1)
+        }
+    }
+    acc ^ st
+}
+
+pub fn corner_egraph_mut(a0: u64, b: u64) -> u64 {
+    let mut a: u64 = a0
+    let c = (a wrap+ 0) ^ (b ^ b)
+    let d = ((a wrap* 1) wrap+ b) wrap- b
+    let mut acc: u64 = c ^ d
+    if (a & 1) == 0 {
+        a = (a wrap+ 17) ^ 0xFF
+        acc = acc wrap+ a
+    } else {
+        a = a wrap- 9
+        acc = acc ^ a
+    }
+    (a wrap+ 0) wrap+ (acc wrap+ 0)
+}
+
+pub fn corner_slice_dead_store() -> u64 {
+    let mut a: Arena<64>
+    let mut s: Slice<u8> = slice_of(a, 32)
+    let _w0 = slice_store_u32_le(s, 0, 0xCAFEBABE)
+    let _w1 = slice_store_u32_le(s, 16, 0x01020304)
+    let l32 = slice_load_u32_le(s, 0)
+    let l64 = slice_load_u64_le(s, 16)
+    let mut b2: Arena<64>
+    let mut d: Slice<u8> = slice_of(b2, 32)
+    let copied = slice_copy(d, 0, s, 0, 8)
+    let sub = subslice(d, 0, 16)
+    d[3] = 0xAB
+    let b3 = d[3]
+    let _dead = slice_store_u32_le(d, 0, 0x12345678)
+    (l32 ^ l64 ^ copied ^ slice_len(sub) ^ b3)
+}
+
+test "v21_fuzz_corners" {
+    assert_eq(corner_sat_and_shifts(), 13753072526065676883)
+    assert_eq(corner_shadow_step(6), 22783)
+    assert_eq(corner_egraph_mut(10, 42), 456)
+    assert_eq(corner_slice_dead_store(), 0xCAFEBABE ^ 0x01020304 ^ 8 ^ 16 ^ 0xAB)
+}

@@ -71,26 +71,30 @@ static bool load_and_check(const char *path, bool run_air) {
 }
 
 static void print_usage(void) {
-    puts("Seed v2.0.0 (Proof-Carrying Synth, SDAG E-Graph, Adelic CRT)");
+    puts("Seed v2.2.0 (Universal SMT Prover, Translation Validation, SDAG E-Graph, LSP, Emit-TS)");
     puts("Usage:");
     puts("  seed check --agent <in.seed>");
     puts("  seed fix --safe <in.seed> [-o <out.seed>]");
     puts("  seed fmt <in.seed> [-o <out.seed> | --check]");
     puts("  seed test <in.seed>");
     puts("  seed run <in.seed> [--fn <name>] [int_args...]");
+    puts("  seed prove <in.seed> [--strict]");
+    puts("  seed verify-tv <in.seed> [--asm] [--strict]");
     puts("  seed synth <spec.smath> -o <out.seed> [--lean-cert <cert.lean>]");
-    puts("  seed opt <in.seed> -o <out.seed> [--egraph] [--fuel N] [--lean-cert <cert.lean>] [--stats]");
+    puts("  seed opt <in.seed> -o <out.seed> [--egraph] [--fuel N] [--verify-smt] [--lean-cert <cert.lean>] [--stats]");
     puts("  seed catalog --compact <in.seed>");
     puts("  seed build <in.seed> [-o <out.h>] [--with-pod] [--ring0-strict] [--egraph] [--lib <out.a>]");
     puts("  seed emit-pod <in.seed> -o <out.mjs>");
-    puts("  seed emit-lean <in.seed> -o <out.lean>");
-    puts("  seed emit-wasm <in.seed> -o <out.wasm>");
+    puts("  seed emit-lean <in.seed> -o <out.lean> [--eval-main]");
+    puts("  seed emit-wasm <in.seed> -o <out.wasm> [--wasm-pages <1..16>]");
+    puts("  seed emit-ts <in.seed> [-o <out.ts>] [--wasm-pages <1..16>]");
     puts("  seed emit-wgsl <in.seed> -o <out.wgsl>");
     puts("  seed mdl <a.seed> [b.seed]");
     puts("  seed phase <in.seed> [--strict-phase] [--max-betti1 <N>]");
     puts("  seed audit-lean <in.lean> [--strict] [--max-bloat <N>]");
     puts("  seed pkg <init|add|check|tree|audit> [--dir <d>]");
     puts("  seed mcp");
+    puts("  seed lsp");
     puts("  seed lens to-sdag <in.seed> -o <out.sdgr|out.sdgc> [--col] [--with-decls]");
     puts("  seed lens to-seed <in.sdag> -o <out.seed>");
     puts("  seed vcs <init|snap|put|rm|diff|merge|pin|refute|log|undo|export-git|manifest> [--repo <dir>]");
@@ -280,6 +284,14 @@ int main(int argc, char **argv) {
         return seed_run_cli_main(uargc - 1U, argv + 1);
     }
 
+    if (seed_streq(cmd, "prove")) {
+        return seed_prove_cli_main(uargc - 1U, argv + 1);
+    }
+
+    if (seed_streq(cmd, "verify-tv")) {
+        return seed_verify_tv_cli_main(uargc - 1U, argv + 1);
+    }
+
     if (seed_streq(cmd, "pkg")) {
         return seed_pkg_cli_main(uargc - 1U, argv + 1);
     }
@@ -294,6 +306,10 @@ int main(int argc, char **argv) {
 
     if (seed_streq(cmd, "mcp")) {
         return seed_mcp_cli_main(uargc - 1U, argv + 1);
+    }
+
+    if (seed_streq(cmd, "lsp")) {
+        return seed_lsp_cli_main(uargc - 1U, argv + 1);
     }
 
     if (seed_streq(cmd, "vcs")) {
@@ -463,6 +479,10 @@ int main(int argc, char **argv) {
         if (uargc < 3U) return 1;
         const char *in = argv[2];
         const char *out_path = find_opt_val(uargc, argv, "-o");
+        bool eval_main = false;
+        for (uint32_t i = 2U; i < uargc; ++i) {
+            if (seed_streq(argv[i], "--eval-main")) eval_main = true;
+        }
         if (!load_and_check(in, true)) {
             seed_buf_init(&out, g_out, sizeof(g_out));
             seed_diag_format_agent(&g_unit, &out);
@@ -470,7 +490,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         seed_buf_init(&out, g_out, sizeof(g_out));
-        if (!seed_emit_lean_spec(&g_unit, &out)) return 1;
+        if (!seed_emit_lean_spec_ex(&g_unit, &out, eval_main)) return 1;
         if (out_path) return write_all_file(out_path, g_out, out.len) ? 0 : 1;
         fputs(g_out, stdout);
         return 0;
@@ -480,6 +500,17 @@ int main(int argc, char **argv) {
         if (uargc < 3U) return 1;
         const char *in = argv[2];
         const char *out_path = find_opt_val(uargc, argv, "-o");
+        const char *pages_s = find_opt_val(uargc, argv, "--wasm-pages");
+        uint32_t wasm_pages = 0U;
+        if (pages_s) {
+            char *endp = NULL;
+            unsigned long pv = strtoul(pages_s, &endp, 10);
+            if (!endp || *endp != '\0' || pv < 1UL || pv > 16UL) {
+                fputs("ERROR: --wasm-pages must be an integer in 1..16\n", stderr);
+                return 1;
+            }
+            wasm_pages = (uint32_t)pv;
+        }
         if (!out_path) {
             fputs("ERROR: emit-wasm requires -o <out.wasm>\n", stderr);
             return 1;
@@ -490,9 +521,37 @@ int main(int argc, char **argv) {
             fputs(g_out, stderr);
             return 2;
         }
-        size_t wlen = seed_emit_wasm(&g_unit, g_bin, sizeof(g_bin));
+        size_t wlen = seed_emit_wasm_ex(&g_unit, g_bin, sizeof(g_bin), wasm_pages);
         if (wlen == 0U) return 1;
         return write_all_file(out_path, g_bin, wlen) ? 0 : 1;
+    }
+
+    if (seed_streq(cmd, "emit-ts")) {
+        if (uargc < 3U) return 1;
+        const char *in = argv[2];
+        const char *out_path = find_opt_val(uargc, argv, "-o");
+        const char *pages_s = find_opt_val(uargc, argv, "--wasm-pages");
+        uint32_t wasm_pages = 0U;
+        if (pages_s) {
+            char *endp = NULL;
+            unsigned long pv = strtoul(pages_s, &endp, 10);
+            if (!endp || *endp != '\0' || pv < 1UL || pv > 16UL) {
+                fputs("ERROR: --wasm-pages must be an integer in 1..16\n", stderr);
+                return 1;
+            }
+            wasm_pages = (uint32_t)pv;
+        }
+        if (!load_and_check(in, true)) {
+            seed_buf_init(&out, g_out, sizeof(g_out));
+            seed_diag_format_agent(&g_unit, &out);
+            fputs(g_out, stderr);
+            return 2;
+        }
+        seed_buf_init(&out, g_out, sizeof(g_out));
+        if (!seed_emit_ts(&g_unit, &out, wasm_pages)) return 1;
+        if (out_path) return write_all_file(out_path, g_out, out.len) ? 0 : 1;
+        fputs(g_out, stdout);
+        return 0;
     }
 
     if (seed_streq(cmd, "lens") && uargc >= 4U) {
