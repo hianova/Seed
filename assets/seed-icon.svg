@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Seed Icon">
+  <defs>
+    <linearGradient id="bgGrad" x1="20" y1="12" x2="236" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="52%" stop-color="#111827"/>
+      <stop offset="100%" stop-color="#090D16"/>
+    </linearGradient>
+
+    <linearGradient id="rimGrad" x1="12" y1="12" x2="244" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399" stop-opacity="0.62"/>
+      <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#818CF8" stop-opacity="0.58"/>
+    </linearGradient>
+
+    <radialGradient id="ambientGlow" cx="128" cy="128" r="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399" stop-opacity="0.28"/>
+      <stop offset="45%" stop-color="#22D3EE" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#0B1120" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="seedStroke" x1="88" y1="42" x2="168" y2="214" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="50%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+
+    <linearGradient id="seedFill" x1="128" y1="42" x2="128" y2="214" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399" stop-opacity="0.18"/>
+      <stop offset="50%" stop-color="#22D3EE" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0.20"/>
+    </linearGradient>
+
+    <linearGradient id="axisFiber" x1="128" y1="60" x2="128" y2="196" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0F2FE"/>
+      <stop offset="50%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+
+    <linearGradient id="sideFiber" x1="98" y1="62" x2="158" y2="194" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6EE7B7" stop-opacity="0.92"/>
+      <stop offset="50%" stop-color="#22D3EE" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#818CF8" stop-opacity="0.92"/>
+    </linearGradient>
+
+    <radialGradient id="coreHalo" cx="128" cy="128" r="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F0FDF4" stop-opacity="0.65"/>
+      <stop offset="55%" stop-color="#34D399" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Container: rounded square with subtle gradient rim -->
+  <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#bgGrad)"/>
+  <rect x="13" y="13" width="230" height="230" rx="53" fill="none" stroke="url(#rimGrad)" stroke-width="2"/>
+
+  <!-- Ambient radial glow -->
+  <circle cx="128" cy="128" r="108" fill="url(#ambientGlow)"/>
+
+  <!-- 8-fold cyclotomic ring Z[zeta_8] (45-degree exact symmetry) -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="128" cy="128" r="86" stroke="#38BDF8" stroke-opacity="0.24" stroke-width="1.5" stroke-dasharray="4 7"/>
+    <polygon
+      points="128,50 183.15,72.85 206,128 183.15,183.15 128,206 72.85,183.15 50,128 72.85,72.85"
+      stroke="#34D399"
+      stroke-opacity="0.26"
+      stroke-width="1.5"
+    />
+    <!-- Subtle inner cardinal & diagonal axes -->
+    <line x1="50" y1="128" x2="206" y2="128" stroke="#38BDF8" stroke-opacity="0.14" stroke-width="1.2"/>
+    <line x1="72.85" y1="72.85" x2="183.15" y2="183.15" stroke="#818CF8" stroke-opacity="0.14" stroke-width="1.2"/>
+    <line x1="183.15" y1="72.85" x2="72.85" y2="183.15" stroke="#818CF8" stroke-opacity="0.14" stroke-width="1.2"/>
+  </g>
+
+  <!-- 8 cyclotomic ring tick nodes -->
+  <g fill="#6EE7B7">
+    <circle cx="128" cy="42" r="2.2" fill-opacity="0.34"/>
+    <circle cx="188.81" cy="67.19" r="2.4" fill-opacity="0.36"/>
+    <circle cx="214" cy="128" r="2.6" fill="#38BDF8" fill-opacity="0.40"/>
+    <circle cx="188.81" cy="188.81" r="2.4" fill="#818CF8" fill-opacity="0.36"/>
+    <circle cx="128" cy="214" r="2.2" fill="#818CF8" fill-opacity="0.34"/>
+    <circle cx="67.19" cy="188.81" r="2.4" fill="#818CF8" fill-opacity="0.36"/>
+    <circle cx="42" cy="128" r="2.6" fill="#38BDF8" fill-opacity="0.40"/>
+    <circle cx="67.19" cy="67.19" r="2.4" fill-opacity="0.36"/>
+  </g>
+
+  <!-- Primary emblem: Vesica Piscis geometric Seed -->
+  <path
+    d="M 128 42 C 180 78 180 178 128 214 C 76 178 76 78 128 42 Z"
+    fill="url(#seedFill)"
+    stroke="url(#seedStroke)"
+    stroke-width="6.5"
+    stroke-linejoin="round"
+  />
+
+  <!-- Inner 3-fiber SDAG structure (exact cubic Bézier intersections at x=105.5, 150.5) -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Left and right converging fibers -->
+    <path d="M 128 62 C 98 96 98 160 128 194" stroke="url(#sideFiber)" stroke-width="3.2"/>
+    <path d="M 128 62 C 158 96 158 160 128 194" stroke="url(#sideFiber)" stroke-width="3.2"/>
+
+    <!-- Inner causal diamond lattice snapped to exact fiber midpoints -->
+    <polygon
+      points="128,86 150.5,128 128,170 105.5,128"
+      stroke="#22D3EE"
+      stroke-opacity="0.78"
+      stroke-width="2.2"
+      fill="#22D3EE"
+      fill-opacity="0.06"
+    />
+
+    <!-- Central axis fiber -->
+    <line x1="128" y1="62" x2="128" y2="194" stroke="url(#axisFiber)" stroke-width="3.4"/>
+  </g>
+
+  <!-- Vertex nodes snapped exactly to fiber intersections -->
+  <circle cx="128" cy="62" r="4.8" fill="#E0F2FE" stroke="#0B1120" stroke-width="1.8"/>
+  <circle cx="128" cy="194" r="4.8" fill="#34D399" stroke="#0B1120" stroke-width="1.8"/>
+  <circle cx="105.5" cy="128" r="4.4" fill="#38BDF8" stroke="#0B1120" stroke-width="1.6"/>
+  <circle cx="150.5" cy="128" r="4.4" fill="#38BDF8" stroke="#0B1120" stroke-width="1.6"/>
+
+  <!-- Core invariant node -->
+  <circle cx="128" cy="128" r="22" fill="url(#coreHalo)"/>
+  <circle cx="128" cy="128" r="15" fill="#0B1120" fill-opacity="0.55" stroke="#34D399" stroke-opacity="0.78" stroke-width="2"/>
+  <circle cx="128" cy="128" r="8" fill="#F0FDF4" stroke="#34D399" stroke-width="2.6"/>
+</svg>

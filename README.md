@@ -1,4 +1,8 @@
-# Seed (v5.0.0)
+<p align="center">
+  <img src="assets/seed-icon.svg" alt="Seed Icon" width="112" height="112" />
+</p>
+
+<h1 align="center">Seed (v5.0.0)</h1>
 
 **Seed** is a standalone, representation-erased, superposition-first, zero-heap, zero-float (Layer 0/1) **proof-carrying mathematical projection compiler** with a three-fiber binary SSOT (`SDAG`), **zero-clang Pure-GPR AArch64 backend & signed standalone `MH_EXECUTE` emitter (`emit-arm64 [--exec]`)**, **native binary self-verifier (`audit-bin`)**, **in-memory ARM64→Z3 `QF_BV` translation validator (`verify-tv --arm64`)**, **per-function α-MDL clone scanner (`mdl --scan`)**, **HoTT `Fin<K>` fiber-exhaustive `match` gate (`E0208`)**, **four-layer symbolic number tower** (`Adelic → Galois → Period → GaugeConst`), **native zero-heap CEGAR (`seed cegar`)**, **five meta pillars** (`evidence`, `causal`, `rev`, `project`, `basis`), **zero-clang SDAG interpreter**, **built-in semantic VCS (`SDAG-V` / `seed vcs`)**, **15-tool stdio JSON-RPC `mcp`**, **LSP 3.17**, and zero-`.olean` Pure-`Init` Lean 4 verification (**0 external `../nature` references**).
 
