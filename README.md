@@ -1,17 +1,27 @@
-# Seed (v2.0.0)
+# Seed (v4.0.0)
 
-**Seed** is a representation-erased, superposition-first, zero-heap, zero-float (Layer 0/1) **proof-carrying mathematical projection compiler** with a three-fiber binary SSOT (`SDAG`), **zero-float automatic fixed-point & shift synthesis (`seed synth`)**, **bounded zero-heap `SDAG` E-Graph optimization (`seed opt --egraph`, `MDL × Phase`)**, **finite Adelic CRT/RNS carry-free arithmetic (`std/core/adelic_crt.seed`)**, **built-in function-level semantic version control (`SDAG-V` / `seed vcs`)**, **standalone package/tooling ecosystem (`fmt`, `test`, `run`, `pkg` Capability Firewall, 13-tool stdio JSON-RPC `mcp`)**, daily Zero-Lean builds, and on-demand zero-`.olean` Pure-`Init` Lean 4 verification.
+**Seed** is a representation-erased, superposition-first, zero-heap, zero-float (Layer 0/1) **proof-carrying mathematical projection compiler** with a three-fiber binary SSOT (`SDAG`), **four-layer symbolic number tower** (`Adelic → Galois → Period → GaugeConst`), **native zero-heap CEGAR (`seed cegar`)**, **five meta pillars** (`evidence`, `causal`, `rev`, `project`, `basis`), **universal QF_BV proving & translation validation (`seed prove` / `seed verify-tv`)**, **zero-clang SDAG interpreter**, **built-in function-level semantic version control (`SDAG-V` / `seed vcs`)**, **15-tool stdio JSON-RPC `mcp`**, **LSP 3.17**, and on-demand zero-`.olean` Pure-`Init` Lean 4 verification.
 
 ## Architecture
 
-- [`spec/`](spec/) — Frozen specs (**22 reserved keywords**, unchanged since v0.1):
+- [`spec/`](spec/) — Frozen specs (**22 reserved keywords**, unchanged since v0.1) and **7 standalone Pure-`Init` Lean 4 theory modules** (**243** theorems, `0 import / 0 sorry / 0 axiom / 0 .olean`, `0` violations):
   - [`spec/seed_grammar.ebnf`](spec/seed_grammar.ebnf) (`Seed v1.0.0`, LL(1)/PEG, constrained-decoding ready)
-  - [`spec/agent_card.md`](spec/agent_card.md) (`4,798 B` / `634 words` / `58 lines`, **`< 1,500 tokens`** fixed KV-cache prefix, v2.0.0 `synth`, `opt --egraph`, `adelic_crt`, 13 MCP tools)
-  - [`spec/sdag_format.md`](spec/sdag_format.md) (`SDGR` / `SDGC` three-fiber DAG, `76` opcodes in 16 B `seed_skel_node_t`, v0.4–v1.0 extensions, and `## v2.0`)
-  - [`spec/v1_api_freeze.md`](spec/v1_api_freeze.md) — Frozen Seed v1.0.0 API/ABI contracts + v2.0.0 additive extensions
-  - [`spec/SeedCalculus.lean`](spec/SeedCalculus.lean) (**60** Pure-`Init` Lean 4 theorems/declarations, `30,864 B`, `514 B/thm`, `0 .olean`, passes `lean -DwarningAsError=true`, `auditor lean --pure-init --no-olean --strict`, and `seed audit-lean --strict`)
-- [`compiler/`](compiler/) — Zero-heap Pure-C17 compiler (`build/seed`: **`644,824 B`**, `build/seed_dogfood`: **`644,832 B`**, `17 .c + 1 .h = 20,091 lines`, **`0` NSW findings across `276` functions**, `0 .olean`):
-  - `seed_common.h`, `seed_sdag.c`, `seed_lens.c`, `seed_air.c`, `seed_diag.c`, `seed_emit_c17.c`, `seed_emit_lean.c`, `seed_emit_wasm.c`, `seed_emit_wgsl.c`, `seed_mdl.c`, `seed_audit_lean.c`, `seed_vcs.c`, `seed_runner.c`, `seed_pkg.c`, `seed_mcp.c`, `seed_synth.c`, `seed_egraph.c`, `seed_cli.c`
+  - [`spec/agent_card.md`](spec/agent_card.md) (`5,066 B`, **`< 1,500 tokens`** fixed KV-cache prefix, 22 keywords)
+  - [`spec/sdag_format.md`](spec/sdag_format.md) (`SDGR` / `SDGC` three-fiber DAG, `16 B` `seed_skel_node_t`)
+  - [`spec/v1_api_freeze.md`](spec/v1_api_freeze.md) — Frozen Seed v1.0.0 API/ABI contracts + additive extensions
+  - [`spec/SeedCalculus.lean`](spec/SeedCalculus.lean) (**60** theorems), [`spec/SeedDecoherence.lean`](spec/SeedDecoherence.lean) (**19** theorems), [`spec/SeedEvidence.lean`](spec/SeedEvidence.lean) (**81** theorems), [`spec/SeedCausal.lean`](spec/SeedCausal.lean) (**17** theorems), [`spec/SeedReversible.lean`](spec/SeedReversible.lean) (**14** theorems), [`spec/SeedEquivSSOT.lean`](spec/SeedEquivSSOT.lean) (**40** theorems), [`spec/SeedBasisLift.lean`](spec/SeedBasisLift.lean) (**12** theorems).
+- [`compiler/`](compiler/) — Zero-heap Pure-C17 compiler (**27 `.c` + 1 `.h`**, **`453` functions**, **`0` NSW findings**, **`0` host path leaks**, `0 .olean`):
+  - **v4.0.0 Five Meta Pillars (Beyond Classical Scaffolding)**:
+    - **`seed evidence` ([`seed_evidence.c`](compiler/seed_evidence.c), [`std/core/evidence.seed`](std/core/evidence.seed))**: Belnap-Dunn `B4` bilattice (`{T, F, BOT, TOP}`) fusing interpreter, QF_BV SMT, E-Graph TV, and WASM TV verdicts without collapsing unknowns or conflicts into 1-bit `Bool`.
+    - **`seed causal` ([`seed_causal.c`](compiler/seed_causal.c))**: clockless intra-function SDAG causal poset, light-cone depth, exact Dilworth antichain `max_width`, commutable pair count, `Observe`/`HostIO` barrier serialization, and Graphviz `--dot` wavefront export.
+    - **`seed rev` ([`seed_rev.c`](compiler/seed_rev.c))**: bidirectional adjoint compiler checking pure bijectivity (1-scalar ARX/affine/XOR/rotate/neg/bnot and 2-scalar Feistel), rejecting lossy/impure ops (`E0501`/`E0502`), synthesizing `<fn>_inv`, and universally proving roundtrip invertibility over all $2^{64}$ inputs.
+    - **`seed project` ([`seed_project.c`](compiler/seed_project.c))**: equivalence-class SSOT projecting genuinely distinct cost-optimal ASTs for `gpr`, `wasm`, and `gpu` from a single saturated E-Graph with Z3 equivalence proof (`orig == gpr == wasm == gpu`).
+    - **`seed basis` ([`seed_basis.c`](compiler/seed_basis.c))**: detects 1D axis-aligned `BASIS_OBSTRUCTION`, automatically lifts algebraic bases (parity, diff-eq, wrap-safe diagonal sum, bounded quadratic norm) with strict MDL drop, and proves universal soundness + anti-vacuity + Pure-`Init` Lean 4 certs.
+  - **v3.1.0 Native Zero-Heap CEGAR Engine ([`seed_cegar.c`](compiler/seed_cegar.c))**: `seed cegar <guard|synth|lean>` connecting `seed_interp`, exact Z3 `(get-value ...)` scar extraction, 64-bit bitmask stump scoring (`viol_blocked → train_kept → MDL`), 17-point dyadic `synth` probe refinement, and Anti-Lobotomy `E0801..E0804` Lean gate (`15` MCP tools, `serverInfo.version = "3.1.0"`).
+  - **v3.0.0 Four-Layer Symbolic Number Tower & Speed Overhaul**:
+    - Layer 1 Adelic CRT ([`std/core/adelic_crt.seed`](std/core/adelic_crt.seed)), Layer 2 Galois integer rings ([`std/core/galois.seed`](std/core/galois.seed)), Layer 3 `Period` group cancellation (`E0210`, AIR-lowered to `NOP` on zero exponent), Layer 4 `GaugeConst` behind `needs [Observe]` (`E0414`), executable witness [`poc/decoherence_witness.seed`](poc/decoherence_witness.seed), and `--challenge` signature lock (`E0804`).
+    - Zero-clang SDAG interpreter ([`seed_interp.c`](compiler/seed_interp.c), ~`9 ms` `seed test`), batched single-process Z3 `(push)/(pop)` + content-hash TV cache ([`seed_smt.c`](compiler/seed_smt.c)), incremental parallel `build/obj/*.o` `Makefile` (`make fast` `< 1 s`, `make verify-all` ~`80 s`), and 4-worker `fork()` [`tools/seed_diff_fuzz.c`](tools/seed_diff_fuzz.c).
+  - **v2.2.0 Verification & Tooling**: universal `QF_BV` property prover (`seed prove`), built-in Translation Validation (`seed verify-tv --asm` across `SDAG == E-Graph == Raw WASM == -O2 ASM`), Lean 4 `struct`/`cell64` projection, zero-glue TypeScript SDK (`emit-ts --wasm-pages 1..16`), pure-C17 LSP 3.17 (`seed lsp`), and 1,200-program 4-backend differential fuzzer (`0` divergences).
   - **v2.0.0 Proof-Carrying Mathematical Projection** (0 new keywords, 16 B `seed_skel_node_t` unchanged, 0 heap):
     - **Pillar 1 — `seed synth` ([`seed_synth.c`](compiler/seed_synth.c))**: zero-float 256-bit dyadic ($Q_{96}$) affine error + overflow solver mapping declarative `.smath` specs ([`poc/riemann_synth.smath`](poc/riemann_synth.smath)) to Ring-0 `.seed` Horner/shift kernels and Pure-`Init` Lean 4 error/overflow certs (`by omega`). **PoC-3** auto-synthesizes all 4 Riemann-Siegel kernels (`C0`, `atanh`, `cos`, `sin` + auto-scale `Q36` `exp`), passes `auditor asm --ring0-gate` (`1,784 insns`, `max_stack=176 B`, `fp_simd=0`, `div=0`, `indirect_br=0`, `ok=true`), `build/riemann_synth_cert.lean` (`theorems=10`, `3,486 B`, `violations=0`), and certifies **`10,000 / 10,000`** zeros (`DIFF=1`, `0 missed, 0 spurious`).
     - **Pillar 2 — `seed opt --egraph` ([`seed_egraph.c`](compiler/seed_egraph.c))**: bounded zero-heap static E-Graph (`4096` nodes / `2048` classes) over pure SDAG subexpressions with joint `INFO × Phase` cost extraction, `pod_abi_hash` invariance, and Pure-`Init` Lean 4 equivalence certificates (`build/v20_egraph_cert.lean`: `theorems=6`, `2,041 B`, `violations=0`). On [`tests/valid/v20_egraph_opt.seed`](tests/valid/v20_egraph_opt.seed): `EGRAPH_OK rewrites=5 sdgc=1160->1105 nl=6->4 abi_preserved=1` (`LINEAR_POD=3`).
@@ -40,7 +50,9 @@
 ## Quickstart & Install
 
 ```sh
-make all test verify verify-v02 verify-v05 verify-v06 verify-v07 verify-v08 verify-v10 verify-v20 poc selfhost selfhost-sdag
+make fast          # inner loop (< 1s): adversarial + zero-clang tests + QF_BV proofs + CEGAR guard
+make verify-all    # parallel full suite (v0.1–v4.0 + selfhost + selfhost-sdag)
+make fuzz          # 4-worker parallel 1,200-program 4-backend diff fuzz + 100 SMT TV
 make install PREFIX=/usr/local
 ```
 

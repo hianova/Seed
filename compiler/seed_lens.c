@@ -418,6 +418,8 @@ static uint32_t parse_type_expr(seed_parser_t *p, uint8_t *out_ty, uint8_t *out_
     else if (seed_streq(name, "ext_f32")) { *out_ty = SEED_TY_EXT_F32; *out_bw = 32U; eff |= SEED_EFF_HOST_IO; }
     else if (seed_streq(name, "ext_f64")) { *out_ty = SEED_TY_EXT_F64; *out_bw = 64U; eff |= SEED_EFF_HOST_IO; }
     else if (seed_streq(name, "Scaled")) { *out_ty = SEED_TY_SCALED; *out_bw = 64U; }
+    else if (seed_streq(name, "Period")) { *out_ty = SEED_TY_PERIOD; *out_bw = 64U; }
+    else if (seed_streq(name, "GaugeConst")) { *out_ty = SEED_TY_GAUGE; *out_bw = 64U; }
     else if (seed_streq(name, "Projective")) { *out_ty = SEED_TY_PROJECTIVE; *out_bw = 64U; }
     else if (seed_streq(name, "Dyadic")) { *out_ty = SEED_TY_DYADIC; *out_bw = 8U; }
     else if (seed_streq(name, "GroupBits")) { *out_ty = SEED_TY_GROUPBITS; *out_bw = 64U; }
@@ -457,8 +459,13 @@ static uint32_t parse_type_expr(seed_parser_t *p, uint8_t *out_ty, uint8_t *out_
                 parse_u64_tok(p, at, &val);
                 advance(p);
                 int64_t sv = neg ? -(int64_t)val : (int64_t)val;
-                if (*out_ty == SEED_TY_SCALED && arg_idx == 1U) {
+                if ((*out_ty == SEED_TY_SCALED || *out_ty == SEED_TY_PERIOD ||
+                     *out_ty == SEED_TY_GAUGE) && arg_idx == 1U) {
                     *out_scale = (int16_t)sv;
+                } else if (*out_ty == SEED_TY_PERIOD && arg_idx >= 2U && arg_idx <= 4U) {
+                    uint32_t sh = (arg_idx - 2U) * 8U;
+                    uint32_t byte_v = (uint32_t)((uint32_t)(int32_t)sv & 0xFFU);
+                    *out_aux = (*out_aux & ~(0xFFU << sh)) | (byte_v << sh);
                 } else if (*out_ty == SEED_TY_VECTOR && arg_idx == 1U) {
                     *out_aux = (uint32_t)val;
                 } else if (*out_ty == SEED_TY_ARENA && arg_idx == 0U) {
@@ -492,11 +499,16 @@ static uint32_t parse_type_expr(seed_parser_t *p, uint8_t *out_ty, uint8_t *out_
                     advance(p);
                 } else if (*out_ty == SEED_TY_GROUPBITS && arg_idx == 1U) {
                     advance(p);
+                } else if (*out_ty == SEED_TY_GAUGE && arg_idx == 0U) {
+                    if (seed_streq(aname, "EulerGamma")) *out_aux = SEED_GAUGE_EULER_GAMMA;
+                    else if (seed_streq(aname, "Log2Pi")) *out_aux = SEED_GAUGE_LOG2PI;
+                    advance(p);
                 } else {
                     (void)parse_type_expr(p, &st_ty, &st_bw, &st_sc, &se_ty, &se_bw, &st_aux,
                                           &s_sec, &s_uni, &s_lane);
                     if (arg_idx == 0U &&
-                        (*out_ty == SEED_TY_SCALED || *out_ty == SEED_TY_PROJECTIVE ||
+                        (*out_ty == SEED_TY_SCALED || *out_ty == SEED_TY_PERIOD ||
+                         *out_ty == SEED_TY_PROJECTIVE ||
                          *out_ty == SEED_TY_DYADIC || *out_ty == SEED_TY_SECRET ||
                          *out_ty == SEED_TY_UNIFORM || *out_ty == SEED_TY_LANE ||
                          *out_ty == SEED_TY_OPTION)) {
@@ -769,6 +781,37 @@ static uint32_t parse_primary(seed_parser_t *p) {
             }
             if (seed_streq(name, "mul_shr")) {
                 return seed_add_skel(p->u, SEED_OP_MUL_SHR, 0U, 0U, arg0, arg1, arg2);
+            }
+            if (seed_streq(name, "period_mul")) {
+                return seed_add_skel(p->u, SEED_OP_PERIOD_MUL, 0U, 0U, arg0, arg1, arg2);
+            }
+            if (seed_streq(name, "observe_period")) {
+                return seed_add_skel(p->u, SEED_OP_OBSERVE_PERIOD, 0U, 0U, arg0, 0U, ln);
+            }
+            if (seed_streq(name, "gauge_const")) {
+                uint32_t gid = SEED_GAUGE_EULER_GAMMA;
+                if (arg0 > 0U && arg0 < p->u->skel_count &&
+                    p->u->skel[arg0].op == SEED_OP_BVAR) {
+                    char gname[SEED_MAX_IDENT];
+                    seed_sym_read(p->u, p->u->skel[arg0].b, gname, sizeof(gname));
+                    if (seed_streq(gname, "Log2Pi")) gid = SEED_GAUGE_LOG2PI;
+                } else if (arg0 > 0U && arg0 < p->u->skel_count &&
+                           p->u->skel[arg0].op == SEED_OP_FN_REF) {
+                    char gname[SEED_MAX_IDENT];
+                    seed_sym_read(p->u, p->u->skel[arg0].a, gname, sizeof(gname));
+                    if (seed_streq(gname, "Log2Pi")) gid = SEED_GAUGE_LOG2PI;
+                }
+                int32_t kexp = -48;
+                if (arg1 > 0U && arg1 < p->u->skel_count) {
+                    const seed_skel_node_t *en = &p->u->skel[arg1];
+                    if (en->op == SEED_OP_CONST) {
+                        kexp = (int32_t)en->a;
+                    } else if (en->op == SEED_OP_NEG && en->a > 0U && en->a < p->u->skel_count &&
+                               p->u->skel[en->a].op == SEED_OP_CONST) {
+                        kexp = -(int32_t)p->u->skel[en->a].a;
+                    }
+                }
+                return seed_add_skel(p->u, SEED_OP_GAUGE_READ, 0U, 0U, gid, (uint32_t)kexp, ln);
             }
             if (seed_streq(name, "clz")) {
                 return seed_add_skel(p->u, SEED_OP_CLZ, 0U, 0U, arg0, 0U, ln);
@@ -2112,6 +2155,24 @@ static void emit_type_slot_seed(const seed_unit_t *u, uint32_t slot_idx, seed_bu
         seed_buf_put_i64(out, (int64_t)s->scale_exp);
         seed_buf_putc(out, '>');
         return;
+    case SEED_TY_PERIOD:
+        seed_buf_puts(out, "Period<i64, ");
+        seed_buf_put_i64(out, (int64_t)s->scale_exp);
+        seed_buf_puts(out, ", ");
+        seed_buf_put_i64(out, (int64_t)(int8_t)(s->aux & 0xFFU));
+        seed_buf_puts(out, ", ");
+        seed_buf_put_i64(out, (int64_t)(int8_t)((s->aux >> 8U) & 0xFFU));
+        seed_buf_puts(out, ", ");
+        seed_buf_put_i64(out, (int64_t)(int8_t)((s->aux >> 16U) & 0xFFU));
+        seed_buf_putc(out, '>');
+        return;
+    case SEED_TY_GAUGE:
+        seed_buf_puts(out, "GaugeConst<");
+        seed_buf_puts(out, (s->aux == SEED_GAUGE_LOG2PI) ? "Log2Pi" : "EulerGamma");
+        seed_buf_puts(out, ", ");
+        seed_buf_put_i64(out, (int64_t)s->scale_exp);
+        seed_buf_putc(out, '>');
+        return;
     case SEED_TY_VECTOR:
         seed_buf_puts(out, "Vector<");
         emit_prim_bw(out, s->pad0 > 0U ? s->pad0 : SEED_TY_U8, s->bit_width > 0U ? s->bit_width : 8U);
@@ -2381,6 +2442,27 @@ static void emit_expr_seed(const seed_unit_t *u, const seed_fn_decl_t *fn, uint3
         emit_expr_seed(u, fn, n->b, out, depth + 1U);
         seed_buf_puts(out, ", ");
         emit_expr_seed(u, fn, n->c, out, depth + 1U);
+        seed_buf_putc(out, ')');
+        return;
+    case SEED_OP_PERIOD_MUL:
+        seed_buf_puts(out, "period_mul(");
+        emit_expr_seed(u, fn, n->a, out, depth + 1U);
+        seed_buf_puts(out, ", ");
+        emit_expr_seed(u, fn, n->b, out, depth + 1U);
+        seed_buf_puts(out, ", ");
+        emit_expr_seed(u, fn, n->c, out, depth + 1U);
+        seed_buf_putc(out, ')');
+        return;
+    case SEED_OP_OBSERVE_PERIOD:
+        seed_buf_puts(out, "observe_period(");
+        emit_expr_seed(u, fn, n->a, out, depth + 1U);
+        seed_buf_putc(out, ')');
+        return;
+    case SEED_OP_GAUGE_READ:
+        seed_buf_puts(out, "gauge_const(");
+        seed_buf_puts(out, (n->a == SEED_GAUGE_LOG2PI) ? "Log2Pi" : "EulerGamma");
+        seed_buf_puts(out, ", ");
+        seed_buf_put_i64(out, (int64_t)(int32_t)n->b);
         seed_buf_putc(out, ')');
         return;
     case SEED_OP_RESCALE:

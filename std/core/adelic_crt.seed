@@ -180,12 +180,18 @@ pub fn crt_gpu_mul_lane(a: u64, b: u64) needs [Gpu] -> u64 {
     select(s1 >= m, s1 wrap- m, s1)
 }
 
+pub fn crt_height_within_bound(a_lo: u64, b_lo: u64) -> u64 {
+    select(((a_lo >> 31) == 0) && ((b_lo >> 31) == 0), 1, 0)
+}
+
 test "adelic_crt_120bit" {
     let a = crt_from_u64(1099511640121)
     let b = crt_from_u64(1125899906910515)
     let p = crt_mul(a, b)
     assert_eq(crt_observe_lo64(p), 13973881294731648091)
     assert_eq(crt_observe_hi64(p), 67108864)
+    assert_eq(crt_height_within_bound(12345, 67890), 1)
+    assert_eq(crt_height_within_bound(2147483648, 1), 0)
 
     let c = crt_from_u64(987654321)
     let ab = crt_add(a, b)
@@ -198,4 +204,22 @@ test "adelic_crt_120bit" {
     let a_plus_c = crt_add(a, c)
     let a_back = crt_sub(a_plus_c, c)
     assert_eq(crt_observe_lo64(a_back), 1099511640121)
+}
+
+property "crt_add_hom_p0" (a_raw: u64, b_raw: u64) {
+    let p0: u64 = 2147483647
+    let a = a_raw & 0x3FFFFFFF
+    let b = b_raw & 0x3FFFFFFF
+    let lhs = crt_add_mod(crt_mod_u64(a, p0, 1), crt_mod_u64(b, p0, 1), p0)
+    let rhs = crt_mod_u64(a wrap+ b, p0, 1)
+    assert_eq(lhs, rhs)
+}
+
+property "crt_mul_hom_p0" (a_raw: u64, b_raw: u64) {
+    let p0: u64 = 2147483647
+    let a = a_raw & 0x7FFF
+    let b = b_raw & 0x7FFF
+    let lhs = crt_mul_mod(crt_mod_u64(a, p0, 1), crt_mod_u64(b, p0, 1), p0, 1)
+    let rhs = crt_mod_u64(a wrap* b, p0, 1)
+    assert_eq(lhs, rhs)
 }

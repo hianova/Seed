@@ -1,0 +1,124 @@
+namespace poc_decoherence_witness
+
+provide "std/core/galois.seed"
+provide "std/core/adelic_crt.seed"
+
+// Seed v3.0 Executable Witness:
+//   Track 1: Coherent evolution (Z[sqrt(2)] Pell + Z[zeta_8] + Adelic RNS + Walsh4)
+//            -> 0 Observe, 0 residual error
+//   Track 2: Integer-seed truncation on 1-sparse Walsh4 uniform state
+//            -> exact non-DC decoherence energy 3 * d^2 > 0
+//   Track 3: Layer-3 Period<i64, -24, 1, 0, 0> * Period<i64, -24, -1, 0, 0>
+//            -> compile-time exact cancellation (observe_period erased to NOP!)
+//   Track 4: Layer-4 GaugeConst (EulerGamma, Log2Pi) behind explicit needs [Observe]
+
+// --- Track 1: Coherent Evolution (0 Observe, 0 Drift) ---
+
+pub fn coherent_walsh4_y0(x0: i64, x1: i64, x2: i64, x3: i64) -> i64 {
+    ((x0 wrap+ x1) wrap+ x2) wrap+ x3
+}
+
+pub fn coherent_walsh4_y1(x0: i64, x1: i64, x2: i64, x3: i64) -> i64 {
+    ((x0 wrap- x1) wrap+ x2) wrap- x3
+}
+
+pub fn coherent_walsh4_y2(x0: i64, x1: i64, x2: i64, x3: i64) -> i64 {
+    ((x0 wrap+ x1) wrap- x2) wrap- x3
+}
+
+pub fn coherent_walsh4_y3(x0: i64, x1: i64, x2: i64, x3: i64) -> i64 {
+    ((x0 wrap- x1) wrap- x2) wrap+ x3
+}
+
+pub fn coherent_roundtrip_witness(seed: i64) -> i64 {
+    let p_err = quad_roundtrip_diff(seed, seed wrap+ 3)
+    let c_err = cyclo8_rot8_diff(seed, 0 wrap- seed, 17, -5)
+    let a = crt_from_u64(seed & 0xFFFF)
+    let b = crt_from_u64(42)
+    let sum_r0 = crt_add(a, b).r0
+    let exp_r0 = ((seed & 0xFFFF) wrap+ 42)
+    let r_err = select(sum_r0 == exp_r0, 0, 1)
+    let y0 = coherent_walsh4_y0(seed, seed, seed, seed)
+    let y1 = coherent_walsh4_y1(seed, seed, seed, seed)
+    let y2 = coherent_walsh4_y2(seed, seed, seed, seed)
+    let y3 = coherent_walsh4_y3(seed, seed, seed, seed)
+    let w_off = ((y1 wrap* y1) wrap+ (y2 wrap* y2)) wrap+ (y3 wrap* y3)
+    let w_err = select(y0 == (seed wrap* 4), w_off, 1)
+    (p_err | c_err) | (r_err | w_err)
+}
+
+// --- Track 2: Integer-Seed Decoherence (Time-basis truncation leaks into Walsh non-DC) ---
+
+pub fn decohered_walsh_off_dc(a: i64, d: i64) -> i64 {
+    let x0 = a wrap+ d
+    let y1 = coherent_walsh4_y1(x0, a, a, a)
+    let y2 = coherent_walsh4_y2(x0, a, a, a)
+    let y3 = coherent_walsh4_y3(x0, a, a, a)
+    ((y1 wrap* y1) wrap+ (y2 wrap* y2)) wrap+ (y3 wrap* y3)
+}
+
+// --- Track 3: Layer-3 Period Exact Cancellation vs Early Observe Collapse ---
+
+pub fn period_exact_cancel(a: Period<i64, -24, 1, 0, 0>, b: Period<i64, -24, -1, 0, 0>) -> i64 {
+    let prod = period_mul(a, b, 24)
+    observe_period(prod)
+}
+
+pub fn period_early_observe_pi(a: Period<i64, -48, 1, 0, 0>) needs [Observe] -> i64 {
+    observe_period(a)
+}
+
+pub fn period_early_observe_inv_pi(b: Period<i64, -48, -1, 0, 0>) needs [Observe] -> i64 {
+    observe_period(b)
+}
+
+// --- Track 4: Layer-4 GaugeConst (Explicit needs [Observe] Required) ---
+
+pub fn read_euler_gamma_q48() needs [Observe] -> i64 {
+    gauge_const(EulerGamma, -48)
+}
+
+pub fn read_log2pi_q48() needs [Observe] -> i64 {
+    gauge_const(Log2Pi, -48)
+}
+
+pub fn gauge_brackets_valid() needs [Observe] -> u64 {
+    let g = read_euler_gamma_q48()
+    let l = read_log2pi_q48()
+    // 0.5772 * 2^48 < gamma_q48 < 0.5773 * 2^48
+    // 1.8378 * 2^48 < log2pi_q48 < 1.8379 * 2^48
+    let g_ok = select((g > 162467355847815) && (g < 162495503345486), 1, 0)
+    let l_ok = select((l > 517294711012644) && (l < 517322858510315), 1, 0)
+    select((g_ok == 1) && (l_ok == 1), 1, 0)
+}
+
+// --- Built-in Unit Tests ---
+
+test "decoherence_witness_all_tracks" {
+    assert_eq(coherent_roundtrip_witness(100), 0)
+    assert_eq(coherent_roundtrip_witness(1234), 0)
+    assert_eq(decohered_walsh_off_dc(100, 0), 0)
+    assert_eq(decohered_walsh_off_dc(100, 5), 75)
+    assert_eq(decohered_walsh_off_dc(100, -4), 48)
+    // Layer-3 exact cancellation: pi * pi^-1 = 1 (zero truncation error)
+    assert_eq(period_exact_cancel(16777216, 16777216), 16777216)
+    // Layer-3 early observe on Q48: (1.0 * pi) * (1.0 / pi) suffers rounding
+    let p_q48 = period_early_observe_pi(281474976710656)
+    let ip_q48 = period_early_observe_inv_pi(281474976710656)
+    assert_eq(p_q48, 884279719003555)
+    assert_eq(ip_q48, 89596272464617)
+    // Layer-4 GaugeConst bracket check
+    assert_eq(gauge_brackets_valid(), 1)
+}
+
+// --- Universal QF_BV Properties ---
+
+property "walsh_truncation_leak_exact_3d2" (a: i64, d: i64) {
+    assert_eq(decohered_walsh_off_dc(a, d), (3 wrap* d) wrap* d)
+}
+
+property "coherent_state_zero_drift" (seed: i64) {
+    let p_err = quad_roundtrip_diff(seed, seed wrap+ 3)
+    let c_err = cyclo8_rot8_diff(seed, 0 wrap- seed, 17, -5)
+    assert_eq(p_err | c_err, 0)
+}

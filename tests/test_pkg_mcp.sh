@@ -163,16 +163,16 @@ with open(sys.argv[1], "r", encoding="utf-8") as f:
     resps = {json.loads(line)["id"]: json.loads(line) for line in f}
 
 assert resps[1]["result"]["serverInfo"]["name"] == "seed-mcp", resps[1]
-assert resps[1]["result"]["serverInfo"]["version"] == "2.0.0", resps[1]
+assert resps[1]["result"]["serverInfo"]["version"] == "3.1.0", resps[1]
 tools = {t["name"] for t in resps[2]["result"]["tools"]}
 expected = {
     "seed_check", "seed_catalog", "seed_mdl", "seed_audit_lean",
     "seed_fmt", "seed_pkg_check", "seed_phase",
     "seed_test", "seed_fix", "seed_vcs_put", "seed_vcs_merge",
-    "seed_synth", "seed_opt",
+    "seed_synth", "seed_opt", "seed_cegar_guard", "seed_cegar_lean",
 }
 assert tools == expected, f"tools mismatch: {tools}"
-assert len(resps[2]["result"]["tools"]) == 13, f"expected 13 tools, got {len(resps[2]['result']['tools'])}"
+assert len(resps[2]["result"]["tools"]) == 15, f"expected 15 tools, got {len(resps[2]['result']['tools'])}"
 
 t3 = resps[3]["result"]["content"][0]["text"]
 assert not resps[3]["result"]["isError"] and t3.startswith("OK "), resps[3]
@@ -213,7 +213,7 @@ assert not resps[14]["result"]["isError"] and "SYNTH_OK" in t14, resps[14]
 t15 = resps[15]["result"]["content"][0]["text"]
 assert not resps[15]["result"]["isError"] and "EGRAPH_OK" in t15, resps[15]
 
-print("ALL_MCP_ASSERTIONS_OK (13 tools)")
+print("ALL_MCP_ASSERTIONS_OK (15 tools)")
 PY
 
 echo "TEST_PKG_MCP_PASS"

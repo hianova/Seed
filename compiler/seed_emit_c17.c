@@ -321,21 +321,36 @@ static void emit_struct_lit_c(const seed_unit_t *u, const seed_fn_decl_t *fn,
         seed_sym_read(u, arg->c, fname, sizeof(fname));
         seed_buf_putc(out, '.');
         seed_buf_puts(out, fname);
-        seed_buf_puts(out, " = (");
+        seed_buf_puts(out, " = ");
         bool f_found = false;
+        bool f_is_vec = false;
+        uint8_t f_tk = 0U;
+        uint16_t f_bw = 0U;
         for (uint32_t fi = 0U; fi < td->field_count; ++fi) {
             char dfn[SEED_MAX_IDENT];
             seed_sym_read(u, td->fields[fi].name_sym, dfn, sizeof(dfn));
             if (seed_streq(dfn, fname)) {
-                emit_c_type(out, td->fields[fi].type_kind, td->fields[fi].bit_width);
+                f_tk = td->fields[fi].type_kind;
+                f_bw = td->fields[fi].bit_width;
+                f_is_vec = (f_tk == (uint8_t)SEED_TY_VECTOR);
                 f_found = true;
                 break;
             }
         }
-        if (!f_found) seed_buf_puts(out, "uint64_t");
-        seed_buf_puts(out, ")(");
-        emit_expr_c(u, fn, arg->a, out, depth + 1U);
-        seed_buf_putc(out, ')');
+        if (f_is_vec) {
+            seed_buf_puts(out, "{(");
+            emit_c_type(out, f_tk, f_bw);
+            seed_buf_puts(out, ")(");
+            emit_expr_c(u, fn, arg->a, out, depth + 1U);
+            seed_buf_puts(out, ")}");
+        } else {
+            seed_buf_putc(out, '(');
+            if (f_found) emit_c_type(out, f_tk, f_bw);
+            else seed_buf_puts(out, "uint64_t");
+            seed_buf_puts(out, ")(");
+            emit_expr_c(u, fn, arg->a, out, depth + 1U);
+            seed_buf_putc(out, ')');
+        }
         cur = arg->b;
         idx++;
     }
@@ -756,10 +771,24 @@ static void emit_expr_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
             bool need_ptr = (cfi >= 0 && idx < u->fns[cfi].param_count &&
                              u->fns[cfi].params[idx].type_idx < u->type_count &&
                              !u->types[u->fns[cfi].params[idx].type_idx].is_alias);
-            if (need_ptr && !expr_is_param_struct_ptr(u, fn, arg_node)) {
-                seed_buf_puts(out, "&(");
-                emit_expr_c(u, fn, arg_node, out, depth + 1U);
-                seed_buf_putc(out, ')');
+            if (need_ptr) {
+                if (expr_is_param_struct_ptr(u, fn, arg_node)) {
+                    emit_bvar_name(u, fn, u->skel[arg_node].a, out);
+                } else if (arg_node > 0U && arg_node < u->skel_count &&
+                           u->skel[arg_node].op == SEED_OP_BVAR) {
+                    seed_buf_puts(out, "&(");
+                    emit_expr_c(u, fn, arg_node, out, depth + 1U);
+                    seed_buf_putc(out, ')');
+                } else {
+                    uint32_t sti = u->fns[cfi].params[idx].type_idx;
+                    char stn[SEED_MAX_IDENT];
+                    seed_sym_read(u, u->types[sti].name_sym, stn, sizeof(stn));
+                    seed_buf_puts(out, "&((seed_pod_");
+                    seed_buf_puts(out, stn);
+                    seed_buf_puts(out, "[1]){ ");
+                    emit_expr_c(u, fn, arg_node, out, depth + 1U);
+                    seed_buf_puts(out, " })[0]");
+                }
             } else {
                 emit_expr_c(u, fn, arg_node, out, depth + 1U);
             }

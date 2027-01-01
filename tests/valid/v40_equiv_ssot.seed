@@ -1,0 +1,51 @@
+namespace v40_equiv_ssot
+
+// Pillar 4 witness: Equivalence-Class SSOT & Multi-Profile Cost Projection.
+// Each pure expression saturates into an E-Class containing algebraically
+// equivalent forms; distinct cost models extract genuinely distinct ASTs:
+//   - gpr:  (x << 1) wrap+ x, (x << 2) wrap+ x, x << 3, (a wrap+ b) wrap* c
+//   - wasm: x wrap* 3,        x wrap* 5,        x wrap* 8, (a wrap+ b) wrap* c
+//   - gpu:  x wrap* 3,        x wrap* 5,        x << 3,    (a wrap+ b) wrap* c
+// All profiles are proved bit-exact equivalent over all 2^64 inputs by Z3 QF_BV.
+
+pub fn strength_triple(x: u64) -> u64 {
+    x wrap* 3
+}
+
+pub fn strength_five(x: u64) -> u64 {
+    x wrap* 5
+}
+
+pub fn strength_pow2(x: u64) -> u64 {
+    x wrap* 8
+}
+
+pub fn factor_dist(a: u64, b: u64, c: u64) -> u64 {
+    (a wrap* c) wrap+ (b wrap* c)
+}
+
+pub fn algebraic_cancel(x: u64, c: u64) -> u64 {
+    let z = x ^ x
+    let s = select(c, x, x)
+    let r = rotl(rotr(x, 7), 7)
+    (z wrap+ s) wrap+ r
+}
+
+pub fn ssot_combined(x: u64, y: u64, c: u64) -> u64 {
+    let t3 = x wrap* 3
+    let t8 = x wrap* 8
+    let fd = (x wrap* c) wrap+ (y wrap* c)
+    let ac = ((x ^ x) wrap+ select(c, y, y)) wrap+ rotl(rotr(x, 5), 5)
+    ((t3 wrap+ t8) wrap+ fd) wrap+ ac
+}
+
+test "v40_equiv_ssot_exec" {
+    assert_eq(strength_triple(7), 21)
+    assert_eq(strength_five(9), 45)
+    assert_eq(strength_pow2(6), 48)
+    assert_eq(factor_dist(4, 9, 5), 65)
+    assert_eq(algebraic_cancel(13, 0), 26)
+    assert_eq(algebraic_cancel(13, 1), 26)
+    assert_eq(ssot_combined(3, 5, 2), 57)
+    assert_eq(ssot_combined(4, 2, 7), 92)
+}

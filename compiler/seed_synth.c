@@ -626,7 +626,9 @@ static bool synth_family_coeffs(const syn_kernel_t *kr, uint32_t deg,
     return false;
 }
 
-static bool synth_solve_kernel(syn_kernel_t *kr) {
+static seed_unit_t g_syn_unit;
+
+static bool synth_solve_kernel_ex(syn_kernel_t *kr, uint32_t floor_deg) {
     uint32_t scales[8] = {24U, 28U, 32U, 36U, 40U, 44U, 48U, 52U};
     uint32_t nscales = kr->has_scale ? 1U : 8U;
     if (kr->has_scale) scales[0] = kr->scale_hint;
@@ -634,7 +636,7 @@ static bool synth_solve_kernel(syn_kernel_t *kr) {
     syn_u256_t tol_q96 = su_shl(su_from_u64(UINT64_C(1)), SYN_FRAC - kr->tol_bits);
     uint32_t min_deg = (kr->fam == (uint8_t)SYN_FAM_POLY && kr->poly_n > 0U)
                            ? (kr->poly_n - 1U)
-                           : 1U;
+                           : (floor_deg > 1U ? floor_deg : 1U);
     uint32_t max_deg = (kr->fam == (uint8_t)SYN_FAM_RS_C0) ? 16U : 20U;
     if (kr->fam == (uint8_t)SYN_FAM_POLY && kr->poly_n > 0U) {
         max_deg = kr->poly_n - 1U;
@@ -733,6 +735,10 @@ static bool synth_solve_kernel(syn_kernel_t *kr) {
         }
     }
     return false;
+}
+
+static bool synth_solve_kernel(syn_kernel_t *kr) {
+    return synth_solve_kernel_ex(kr, 1U);
 }
 
 /* --- `.smath` parser --- */
@@ -1043,6 +1049,175 @@ static bool syn_write_file(const char *path, const char *data, size_t len) {
     size_t w = fwrite(data, 1U, len, fp);
     fclose(fp);
     return w == len;
+}
+
+static syn_s256_t syn_eval_ref_q96(const syn_kernel_t *kr, syn_s256_t x_q96) {
+    uint32_t ref_deg = (kr->fam == (uint8_t)SYN_FAM_RS_C0) ? 16U
+                       : (kr->fam == (uint8_t)SYN_FAM_POLY && kr->poly_n > 0U) ? (kr->poly_n - 1U)
+                       : 16U;
+    syn_s256_t c[SYN_MAX_DEG + 1U];
+    uint32_t nterms = 0U;
+    syn_u256_t trunc = su_zero(), evm = su_zero();
+    if (!synth_family_coeffs(kr, ref_deg, c, &nterms, &trunc, &evm) || nterms == 0U) {
+        return ss_zero();
+    }
+    bool is_even = (kr->fam == (uint8_t)SYN_FAM_COS);
+    bool is_odd_x = (kr->fam == (uint8_t)SYN_FAM_SIN || kr->fam == (uint8_t)SYN_FAM_ATANH);
+    syn_s256_t arg = (is_even || is_odd_x) ? ss_mul(x_q96, x_q96) : x_q96;
+    syn_s256_t acc = c[nterms - 1U];
+    for (uint32_t s = 1U; s < nterms; ++s) {
+        uint32_t idx = (nterms - 1U) - s;
+        acc = ss_add(ss_mul(acc, arg), c[idx]);
+    }
+    if (is_odd_x) acc = ss_mul(x_q96, acc);
+    return acc;
+}
+
+static syn_s256_t syn_s256_from_i64_qk(int64_t v, uint32_t k) {
+    syn_s256_t r = ss_zero();
+    uint64_t uv = (uint64_t)v;
+    if ((uv >> 63U) != UINT64_C(0)) {
+        r.neg = 1U;
+        uv = UINT64_C(0) - uv;
+    }
+    r.mag = su_shl(su_from_u64(uv), SYN_FRAC - k);
+    return ss_norm(r);
+}
+
+bool seed_synth_run_cegar(const char *in_path, const char *out_path, const char *cert_path,
+                          uint32_t *out_kernels, uint32_t *out_probes, uint32_t *out_refines,
+                          seed_buf_t *log_out) {
+    if (out_kernels) *out_kernels = 0U;
+    if (out_probes) *out_probes = 0U;
+    if (out_refines) *out_refines = 0U;
+    if (!in_path || !out_path) return false;
+    FILE *fp = fopen(in_path, "rb");
+    if (!fp) {
+        if (log_out) {
+            seed_buf_puts(log_out, "E0100 cegar-synth:0 cannot read ");
+            seed_buf_puts(log_out, in_path);
+            seed_buf_putc(log_out, '\n');
+        }
+        return false;
+    }
+    size_t n = fread(g_syn_src, 1U, sizeof(g_syn_src) - 1U, fp);
+    fclose(fp);
+    g_syn_src[n] = '\0';
+
+    uint32_t kcount = syn_parse_smath(g_syn_src, n);
+    if (kcount == 0U) {
+        if (log_out) seed_buf_puts(log_out, "E0105 cegar-synth:0 no kernels found\n");
+        return false;
+    }
+
+    uint32_t total_probes = 0U;
+    uint32_t total_refines = 0U;
+    for (uint32_t ki = 0U; ki < kcount; ++ki) {
+        syn_kernel_t *kr = &g_syn_kernels[ki];
+        uint32_t floor_deg = 1U;
+        bool ok = false;
+        for (uint32_t round = 0U; round < 6U; ++round) {
+            if (!synth_solve_kernel_ex(kr, floor_deg)) {
+                if (log_out) {
+                    seed_buf_puts(log_out, "CEGAR_SYNTH_FAIL kernel=");
+                    seed_buf_puts(log_out, kr->name);
+                    seed_buf_puts(log_out, " reason=no_solution\n");
+                }
+                return false;
+            }
+            seed_buf_t ob;
+            seed_buf_init(&ob, g_syn_out, sizeof(g_syn_out));
+            syn_emit_seed(ki + 1U, &ob);
+            if (ob.overflow || !seed_parse_source(&g_syn_unit, g_syn_out, ob.len) ||
+                g_syn_unit.diag_count > 0U || !seed_air_check_and_erase(&g_syn_unit) ||
+                g_syn_unit.diag_count > 0U) {
+                if (log_out) seed_buf_puts(log_out, "CEGAR_SYNTH_FAIL reason=emit_parse\n");
+                return false;
+            }
+            int32_t fi = -1;
+            for (uint32_t i = 0U; i < g_syn_unit.fn_count; ++i) {
+                char fn_n[SEED_MAX_IDENT];
+                seed_sym_read(&g_syn_unit, g_syn_unit.fns[i].name_sym, fn_n, sizeof(fn_n));
+                if (seed_streq(fn_n, kr->name)) {
+                    fi = (int32_t)i;
+                    break;
+                }
+            }
+            if (fi < 0) return false;
+            uint32_t sh = SYN_FRAC - kr->scale_k;
+            syn_s256_t span = ss_sub(kr->dom_hi, kr->dom_lo);
+            bool bad_probe = false;
+            for (uint32_t p = 0U; p <= 16U; ++p) {
+                syn_s256_t frac = ss_div_u64(ss_mul(span, ss_from_u64((uint64_t)p)), UINT64_C(16));
+                syn_s256_t x_q96 = ss_add(kr->dom_lo, frac);
+                syn_u256_t xce = su_zero();
+                syn_s256_t x_qk = ss_round_to_qk(x_q96, kr->scale_k, &xce);
+                uint64_t x_bits = x_qk.mag.w[0];
+                if (x_qk.neg) x_bits = UINT64_C(0) - x_bits;
+                uint64_t got_bits = UINT64_C(0);
+                if (!seed_interp_eval_fn_scalar(&g_syn_unit, (uint32_t)fi, &x_bits, 1U, &got_bits)) {
+                    bad_probe = true;
+                    break;
+                }
+                total_probes++;
+                uint64_t got_abs = ((got_bits >> 63U) != UINT64_C(0))
+                                       ? (UINT64_C(0) - got_bits)
+                                       : got_bits;
+                if (got_abs >= SYN_I64_SAFE_LIM) {
+                    bad_probe = true;
+                    break;
+                }
+                syn_s256_t x_exact = ss_zero();
+                x_exact.neg = x_qk.neg;
+                x_exact.mag = su_shl(x_qk.mag, sh);
+                syn_s256_t ref_q96 = syn_eval_ref_q96(kr, ss_norm(x_exact));
+                syn_s256_t got_q96 = syn_s256_from_i64_qk((int64_t)got_bits, kr->scale_k);
+                syn_s256_t diff = ss_sub(got_q96, ref_q96);
+                if (su_cmp(diff.mag, kr->tol_q96) > 0) {
+                    bad_probe = true;
+                    break;
+                }
+            }
+            if (!bad_probe) {
+                ok = true;
+                break;
+            }
+            total_refines++;
+            floor_deg = kr->deg + 1U;
+            if (log_out) {
+                seed_buf_puts(log_out, "CEGAR_SYNTH_REFINE kernel=");
+                seed_buf_puts(log_out, kr->name);
+                seed_buf_puts(log_out, " next_deg=");
+                seed_buf_put_u64(log_out, (uint64_t)floor_deg);
+                seed_buf_putc(log_out, '\n');
+            }
+        }
+        if (!ok) return false;
+        if (log_out) {
+            seed_buf_puts(log_out, "CEGAR_SYNTH_KERNEL name=");
+            seed_buf_puts(log_out, kr->name);
+            seed_buf_puts(log_out, " deg=");
+            seed_buf_put_u64(log_out, (uint64_t)kr->deg);
+            seed_buf_puts(log_out, " scale=Q");
+            seed_buf_put_u64(log_out, (uint64_t)kr->scale_k);
+            seed_buf_puts(log_out, " probes=17 max_err_ok=1\n");
+        }
+    }
+
+    seed_buf_t ob;
+    seed_buf_init(&ob, g_syn_out, sizeof(g_syn_out));
+    syn_emit_seed(kcount, &ob);
+    if (ob.overflow || !syn_write_file(out_path, g_syn_out, ob.len)) return false;
+    if (cert_path) {
+        seed_buf_t cb;
+        seed_buf_init(&cb, g_syn_cert, sizeof(g_syn_cert));
+        syn_emit_lean_cert(kcount, &cb);
+        if (cb.overflow || !syn_write_file(cert_path, g_syn_cert, cb.len)) return false;
+    }
+    if (out_kernels) *out_kernels = kcount;
+    if (out_probes) *out_probes = total_probes;
+    if (out_refines) *out_refines = total_refines;
+    return true;
 }
 
 int seed_synth_cli_main(uint32_t argc, char **argv) {

@@ -278,16 +278,33 @@ int seed_fmt_cli_main(uint32_t argc, char **argv) {
 
 int seed_test_cli_main(uint32_t argc, char **argv) {
     if (argc < 2U) {
-        fputs("Usage: seed test <in.seed>\n", stderr);
+        fputs("Usage: seed test <in.seed> [--cc]\n", stderr);
         return 1;
     }
-    const char *in_path = argv[1];
+    const char *in_path = NULL;
+    bool force_cc = runner_has_flag(argc, argv, "--cc");
+    for (uint32_t i = 1U; i < argc; ++i) {
+        if (!seed_streq(argv[i], "--cc") && !in_path) {
+            in_path = argv[i];
+        }
+    }
+    if (!in_path) {
+        fputs("Usage: seed test <in.seed> [--cc]\n", stderr);
+        return 1;
+    }
 
     (void)seed_parse_file_with_imports(&g_run_unit, in_path);
     (void)seed_air_check_and_erase(&g_run_unit);
     if (g_run_unit.diag_count > 0U) {
         runner_print_diags(&g_run_unit);
         return 2;
+    }
+
+    if (!force_cc && !runner_unit_uses_host_io(&g_run_unit)) {
+        int interp_exit = 0;
+        if (seed_interp_test_unit(&g_run_unit, &interp_exit)) {
+            return interp_exit;
+        }
     }
 
     seed_buf_t out;
@@ -321,6 +338,7 @@ int seed_test_cli_main(uint32_t argc, char **argv) {
 int seed_run_cli_main(uint32_t argc, char **argv) {
     const char *in_path = NULL;
     const char *fn_name = runner_find_opt(argc, argv, "--fn");
+    bool force_cc = runner_has_flag(argc, argv, "--cc");
     uint64_t call_args[SEED_MAX_PARAMS];
     uint32_t call_argc = 0U;
 
@@ -337,6 +355,9 @@ int seed_run_cli_main(uint32_t argc, char **argv) {
             if (i + 1U < argc) {
                 i++;
             }
+            continue;
+        }
+        if (seed_streq(argv[i], "--cc")) {
             continue;
         }
         if (!in_path) {
@@ -395,6 +416,13 @@ int seed_run_cli_main(uint32_t argc, char **argv) {
         if (pr->type_idx < g_run_unit.type_count && !g_run_unit.types[pr->type_idx].is_alias) {
             fprintf(stderr, "ERROR: struct/cell64 parameter %u not supported by CLI run\n", pi);
             return 2;
+        }
+    }
+
+    if (!force_cc && !runner_unit_uses_host_io(&g_run_unit)) {
+        int interp_exit = 0;
+        if (seed_interp_run_fn(&g_run_unit, fn_idx, call_args, call_argc, &interp_exit)) {
+            return interp_exit;
         }
     }
 

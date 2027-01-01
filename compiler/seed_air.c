@@ -33,7 +33,10 @@ typedef struct {
     uint8_t is_lane;
     uint8_t is_mut;
     uint8_t elem_ty;
+    uint8_t is_period;
+    uint8_t is_gauge;
     int16_t scale_exp;
+    uint32_t period_exp;
     uint32_t aux;
     uint32_t type_idx;
 } seed_inferred_t;
@@ -52,7 +55,8 @@ static uint32_t align_up_u32(uint32_t off, uint32_t al) {
 static bool ty_is_signed(uint8_t ty) {
     return ty == (uint8_t)SEED_TY_I8 || ty == (uint8_t)SEED_TY_I16 ||
            ty == (uint8_t)SEED_TY_I32 || ty == (uint8_t)SEED_TY_I64 ||
-           ty == (uint8_t)SEED_TY_I128 || ty == (uint8_t)SEED_TY_SCALED;
+           ty == (uint8_t)SEED_TY_I128 || ty == (uint8_t)SEED_TY_SCALED ||
+           ty == (uint8_t)SEED_TY_PERIOD || ty == (uint8_t)SEED_TY_GAUGE;
 }
 
 static uint32_t log2_pow2_u32(uint32_t n) {
@@ -149,7 +153,12 @@ static void inferred_from_slot(const seed_unit_t *u, uint32_t slot_idx, seed_inf
     out->scale_exp = s->scale_exp;
     out->aux = s->aux;
     out->is_signed = ty_is_signed(s->type_kind) ? 1U : 0U;
-    out->is_scaled = (s->type_kind == (uint8_t)SEED_TY_SCALED) ? 1U : 0U;
+    out->is_scaled = (s->type_kind == (uint8_t)SEED_TY_SCALED ||
+                      s->type_kind == (uint8_t)SEED_TY_PERIOD ||
+                      s->type_kind == (uint8_t)SEED_TY_GAUGE) ? 1U : 0U;
+    out->is_period = (s->type_kind == (uint8_t)SEED_TY_PERIOD && s->aux != 0U) ? 1U : 0U;
+    out->period_exp = (s->type_kind == (uint8_t)SEED_TY_PERIOD) ? s->aux : 0U;
+    out->is_gauge = (s->type_kind == (uint8_t)SEED_TY_GAUGE) ? 1U : 0U;
     out->is_fin = (s->type_kind == (uint8_t)SEED_TY_FIN) ? 1U : 0U;
     out->is_secret = (s->type_kind == (uint8_t)SEED_TY_SECRET) ? 1U : 0U;
     out->is_lane = (s->type_kind == (uint8_t)SEED_TY_LANE) ? 1U : 0U;
@@ -581,6 +590,98 @@ static void check_node(seed_unit_t *u, uint32_t fn_idx, uint32_t node, bool in_l
         }
         return;
     }
+    case SEED_OP_PERIOD_MUL: {
+        check_node(u, fn_idx, n->a, in_lane_branch, depth + 1U, magic_used, local_stack_bytes);
+        check_node(u, fn_idx, n->b, in_lane_branch, depth + 1U, magic_used, local_stack_bytes);
+        check_node(u, fn_idx, n->c, in_lane_branch, depth + 1U, magic_used, local_stack_bytes);
+        uint64_t sh = 0U;
+        bool has_sh = const_val_u64(u, n->c, &sh);
+        if (has_sh && sh >= UINT64_C(128)) {
+            seed_add_diag(u, 301U, fn->line, fname, "period_mul shift >= 128 UB",
+                          "use shift < 128");
+        }
+        uint32_t pa = g_node_ty[n->a].is_period ? g_node_ty[n->a].period_exp : 0U;
+        uint32_t pb = g_node_ty[n->b].is_period ? g_node_ty[n->b].period_exp : 0U;
+        uint32_t pr = seed_period_add_exp(pa, pb);
+        nt->bw = 64U;
+        nt->is_signed = 1U;
+        nt->is_scaled = 1U;
+        nt->scale_exp = (int16_t)(g_node_ty[n->a].scale_exp + g_node_ty[n->b].scale_exp +
+                                  (has_sh ? (int16_t)sh : 0));
+        if (pr == 0U) {
+            nt->ty = SEED_TY_SCALED;
+            nt->is_period = 0U;
+            nt->period_exp = 0U;
+            if (pa != 0U || pb != 0U) {
+                u->basis_cancellations++;
+            }
+        } else {
+            nt->ty = SEED_TY_PERIOD;
+            nt->is_period = 1U;
+            nt->period_exp = pr;
+        }
+        /* Canonical AIR lowering: backends only see SEED_OP_MUL_SHR */
+        n->op = SEED_OP_MUL_SHR;
+        return;
+    }
+    case SEED_OP_OBSERVE_PERIOD: {
+        check_node(u, fn_idx, n->a, in_lane_branch, depth + 1U, magic_used, local_stack_bytes);
+        uint32_t pa = g_node_ty[n->a].is_period ? g_node_ty[n->a].period_exp : 0U;
+        if (pa == 0U) {
+            /* Already cancelled at compile time: erase to exact zero-cost NOP! */
+            n->op = SEED_OP_NOP;
+            n->b = 0U;
+            u->basis_cancellations++;
+            *nt = g_node_ty[n->a];
+            nt->is_period = 0U;
+            nt->period_exp = 0U;
+            return;
+        }
+        if ((fn->effect_mask & SEED_EFF_OBSERVE) == 0U) {
+            seed_add_diag(u, 401U, n->c > 0U ? n->c : fn->line, fname,
+                          "observe_period needs [Observe]", "add needs [Observe]");
+        }
+        uint32_t cid = seed_period_collapse_id(pa);
+        if (cid == SEED_PCONST_NONE) {
+            seed_add_diag(u, 210U, n->c > 0U ? n->c : fn->line, fname,
+                          "unsupported period basis for collapse", "cancel to single basis");
+        }
+        /* Canonical AIR lowering: backends only see SEED_OP_MUL_SHR(a, q48, 48) */
+        uint64_t q48 = seed_period_q48_const(cid);
+        uint32_t cn_q48 = seed_add_skel(u, SEED_OP_CONST, 0U, 0U,
+                                        (uint32_t)q48, (uint32_t)(q48 >> 32U), n->c);
+        uint32_t cn_48 = seed_add_skel(u, SEED_OP_CONST, 0U, 0U, 48U, 0U, n->c);
+        n->op = SEED_OP_MUL_SHR;
+        n->b = cn_q48;
+        n->c = cn_48;
+        nt->ty = SEED_TY_SCALED;
+        nt->bw = 64U;
+        nt->is_signed = 1U;
+        nt->is_scaled = 1U;
+        nt->is_period = 0U;
+        nt->period_exp = 0U;
+        nt->scale_exp = g_node_ty[n->a].scale_exp;
+        return;
+    }
+    case SEED_OP_GAUGE_READ: {
+        if ((fn->effect_mask & SEED_EFF_OBSERVE) == 0U) {
+            seed_add_diag(u, 414U, n->c > 0U ? n->c : fn->line, fname,
+                          "GaugeConst requires needs [Observe]", "add needs [Observe]");
+        }
+        int16_t kexp = (int16_t)(int32_t)n->b;
+        uint64_t gv = seed_gauge_q48_const(n->a, kexp);
+        /* Canonical AIR lowering: backends only see SEED_OP_CONST */
+        n->op = SEED_OP_CONST;
+        n->a = (uint32_t)gv;
+        n->b = (uint32_t)(gv >> 32U);
+        nt->ty = SEED_TY_SCALED;
+        nt->bw = 64U;
+        nt->is_signed = 1U;
+        nt->is_scaled = 1U;
+        nt->is_gauge = 1U;
+        nt->scale_exp = kexp;
+        return;
+    }
     case SEED_OP_RESCALE: {
         check_node(u, fn_idx, n->a, in_lane_branch, depth + 1U, magic_used, local_stack_bytes);
         int16_t target = (int16_t)(int32_t)n->b;
@@ -779,6 +880,11 @@ static void check_node(seed_unit_t *u, uint32_t fn_idx, uint32_t node, bool in_l
         check_node(u, fn_idx, n->b, in_lane_branch, depth + 1U, magic_used, local_stack_bytes);
         check_scale_match(u, n->c > 0U ? n->c : fn->line, fname, &g_node_ty[n->a],
                           &g_node_ty[n->b], nt);
+        if ((g_node_ty[n->a].is_period || g_node_ty[n->b].is_period) &&
+            g_node_ty[n->a].period_exp != g_node_ty[n->b].period_exp) {
+            seed_add_diag(u, 210U, n->c > 0U ? n->c : fn->line, fname,
+                          "Period basis mismatch", "cancel period or observe_period");
+        }
         bool any_uns = (g_node_ty[n->a].ty == SEED_TY_U8 || g_node_ty[n->a].ty == SEED_TY_U16 ||
                         g_node_ty[n->a].ty == SEED_TY_U32 || g_node_ty[n->a].ty == SEED_TY_U64 ||
                         g_node_ty[n->a].ty == SEED_TY_FIN ||
@@ -827,6 +933,11 @@ static void check_node(seed_unit_t *u, uint32_t fn_idx, uint32_t node, bool in_l
         if (g_node_ty[n->b].is_secret) nt->is_secret = 1U;
         check_scale_match(u, n->c > 0U ? n->c : fn->line, fname, &g_node_ty[n->a],
                           &g_node_ty[n->b], nt);
+        if ((g_node_ty[n->a].is_period || g_node_ty[n->b].is_period) &&
+            g_node_ty[n->a].period_exp != g_node_ty[n->b].period_exp) {
+            seed_add_diag(u, 210U, n->c > 0U ? n->c : fn->line, fname,
+                          "Period basis mismatch", "cancel period or observe_period");
+        }
         return;
     }
     case SEED_OP_MUL:

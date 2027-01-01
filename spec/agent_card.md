@@ -1,4 +1,4 @@
-# Seed v2.2.0 Agent Card
+# Seed v4.0.0 Agent Card
 
 > Fixed low-entropy prefix for AI agents (`< 1,500 tokens`, 22 keywords, one canonical form).
 > Source of truth is 3-fiber binary `SDAG` + `SDAG-V` (`seed vcs`); `.seed` text is a reversible lens.
@@ -22,12 +22,11 @@
 
 ## 3. Built-in Types & Intrinsics
 - Scalars: `u8 i8 u16 i16 u32 i32 u64 i64 u128 i128 bool`
-- Algebraic/Mem: `Scaled<W, K>`, `Projective<W>`, `Dyadic<E>`, `GroupBits<N, G>`,
-  `Superpos<Basis, N, Ring>`, `Interval64`, `Secret<T>`, `Uniform<bool>`, `Lane<bool>`,
-  `Fin<N>`, `Shift<W>`, `Vector<T, N>`, `Slice<T>` (`u8|u32|u64|i64`), `Arena<N>` (<=8KB stack), `Option<T>`.
-- Math/Bit: `ashr(x, k)`, `sym_shr(x, k)`, `mul_shr(a, b, k)` (64x64->128), `clz(x)` (0->64),
-  `ctz(x)`, `popcnt(x)`, `rotl(x, k)`, `rotr(x, k)`, `rescale(x, E)`, `convolve(a, b)`,
-  `mux(cond, val)`, `select(cond, a, b)` (CT branchless).
+- Algebraic/Mem: `Scaled<W, K>`, `Period<i64, K, e_pi, e_l2, e_l3>`, `GaugeConst<EulerGamma|Log2Pi, K>`,
+  `Projective<W>`, `Dyadic<E>`, `GroupBits<N, G>`, `Superpos<Basis, N, Ring>`, `Interval64`,
+  `Secret<T>`, `Uniform<bool>`, `Lane<bool>`, `Fin<N>`, `Shift<W>`, `Vector<T, N>`, `Slice<T>`, `Arena<N>`, `Option<T>`.
+- Math/Bit: `ashr(x, k)`, `sym_shr(x, k)`, `mul_shr(a, b, k)` (64x64->128), `period_mul(a, b, k)`,
+  `observe_period(x)`, `gauge_const(id, K)`, `clz(x)`, `ctz(x)`, `popcnt(x)`, `rotl`/`rotr`, `rescale`, `convolve`, `mux`/`select`.
 - Slices/HostIO: `slice_len(s)`, `subslice(s, off, len)`, `slice_of(buf, len)`,
   `slice_copy(dst, doff, src, soff, len)`, `slice_load_u32_le(s, off)`, `slice_load_u64_le(s, off)`,
   `slice_store_u32_le(dst, off, v)`; L2 `needs [HostIO]`: `host_stdin_read(mut dst)`, `host_stdout_write(src)`.
@@ -44,15 +43,15 @@
 ## 5. Agent, Package & Semantic VCS Workflow (No Worktrees)
 1. APIs/Fmt: `seed catalog --compact <f>` | `seed fmt <f> [-o out | --check]` | `seed fix --safe <f> -o <out>`.
 2. Check/Test/Run/Prove (`<5ms`, `<=25 tok/err`): `seed check --agent <f>` | `seed test <f>` | `seed run <f> [--fn n] [args]` | `seed prove <f> [--strict]` (universal `QF_BV` `∀`).
-3. Build/Synth/Opt/TV/Audit: `seed build <f> [-o out.h] [--with-pod] [--ring0-strict] [--egraph] [--lib out.a]` | `synth <spec.smath> -o <out.seed> [--lean-cert c.lean]` | `opt <f> -o <out.seed> --egraph [--verify-smt] [--lean-cert c.lean] [--stats]` | `verify-tv <f> [--asm] [--strict]` | `emit-lean [--eval-main]` | `emit-wasm|emit-ts [--wasm-pages 1..16]` | `emit-wgsl` | `mdl` | `phase` | `audit-lean --strict`.
-4. Std/Packages/MCP/LSP: `std/core/{math,crypto,transform,logic,spatial,adelic_crt}.seed` | `seed pkg <init|add|check|tree|audit>` | `seed mcp` (13 tools) | `seed lsp` (LSP 3.17 stdio).
+3. Build/Synth/Opt/TV/CEGAR: `seed build <f> [-o out.h] [--with-pod] [--ring0-strict] [--egraph] [--lib out.a]` | `synth <spec.smath> -o <out.seed> [--lean-cert c.lean]` | `opt <f> -o <out.seed> --egraph [--verify-smt] [--lean-cert c.lean] [--stats]` | `verify-tv <f> [--asm] [--strict]` | `cegar <guard|synth|lean>` | `evidence|causal|rev|project|basis` | `emit-lean [--eval-main]` | `emit-wasm|emit-ts [--wasm-pages 1..16]` | `emit-wgsl` | `mdl` | `phase` | `audit-lean --strict`.
+4. Std/Packages/MCP/LSP: `std/core/{math,crypto,transform,logic,spatial,adelic_crt,galois,evidence}.seed` | `pkg` | `mcp` | `lsp`.
 5. Semantic VCS (zero-text `.sdat`): `seed vcs put|rm|snap|merge|manifest|diff|pin|refute|undo|export-git`.
 
 ## 6. Diagnostic Codes (`CODE subj:line msg | fix: ...`)
 - `E0101` `/` div | `E0102` `NULL`/heap | `E0103` float | `E0104` banned kw | `E0105` syntax
-- `E0201` `Secret` branch | `E0202` `barrier` in `Lane` | `E0203` `Secret` idx/shift/off/where/leak | `E0205` `Scaled` mismatch | `E0206` `Secret` on GPU | `E0207` `cell64` != 64B | `E0208` non-exhaustive `match`
+- `E0201` `Secret` branch | `E0202` `barrier` in `Lane` | `E0203` `Secret` idx/shift/off/where/leak | `E0205` `Scaled` mismatch | `E0206` `Secret` on GPU | `E0207` `cell64` != 64B | `E0208` non-exhaustive `match` | `E0210` `Period` basis mismatch
 - `E0301` shift OOB | `E0302` index OOB | `E0303` signed `>>` | `E0304` immutable `Slice` write/copy/read-into
-- `E0401` missing `Observe` | `E0402` missing `Entropy` | `E0403` L2 leak | `E0412` `Magic(k)` exceeded | `E0413` non-`LINEAR_POD` phase
+- `E0401` missing `Observe` | `E0402` missing `Entropy` | `E0403` L2 leak | `E0412` `Magic(k)` exceeded | `E0413` non-`LINEAR_POD` phase | `E0414` `GaugeConst` needs `Observe`
 - `E0501` cycle | `E0601` unbounded loop/rec or stack > 8KB | `E0602` block depth > 200 | `E0603` static capacity exceeded (`locals>64`, `skels/slots/toks/syms/fns/types`)
 - `E0701` Kan-Pin ABI violation | `E0702` Tombstone refuted structure | `E0703` unresolved `SUPERPOS`
-- `E0801` Lean escape/`.olean` | `E0802` notation/nested inductive | `E0803` Proof-MDL bloat/padding
+- `E0801` Lean escape/`.olean` | `E0802` notation/nested inductive | `E0803` Proof-MDL bloat/padding | `E0804` `--challenge` sig mismatch

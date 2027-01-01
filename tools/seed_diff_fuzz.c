@@ -633,33 +633,25 @@ static void save_repro(uint32_t id, const char *src, size_t len) {
     fprintf(stderr, "Saved reproducer: %s\n", p);
 }
 
-int main(int argc, char **argv) {
-    uint32_t total = 1200U;
-    if (argc >= 2) {
-        long n = strtol(argv[1], NULL, 10);
-        if (n > 0 && n <= 100000) total = (uint32_t)n;
-    }
-    const char *lean_bin = getenv("LEAN");
-    if (!lean_bin || lean_bin[0] == '\0') {
-        lean_bin = "/Users/kuangtalin/.elan/bin/lean";
-    }
-    const char *auditor_bin = getenv("AUDITOR");
-    if (!auditor_bin || auditor_bin[0] == '\0') {
-        auditor_bin = "../nature/Auditor/build/auditor";
-    }
+typedef struct {
+    uint32_t a;
+    uint32_t b;
+} fuzz_res_t;
 
+static bool run_phase1_range(uint32_t start, uint32_t count,
+                             const char *lean_bin, const char *auditor_bin,
+                             bool do_spot, uint32_t *out_spot) {
     char dir[128];
     snprintf(dir, sizeof(dir), "/tmp/seed_fuzz_%ld", (long)getpid());
     (void)mkdir(dir, 0755);
 
     uint32_t done = 0U;
-    uint32_t wasm_spot_checked = 0U;
     char spot_paths[30][256];
     uint32_t spot_fam_cnt[6] = {0};
     uint32_t spot_count = 0U;
 
-    while (done < total) {
-        uint32_t bcount = ((total - done) < FUZZ_BATCH) ? (total - done) : FUZZ_BATCH;
+    while (done < count) {
+        uint32_t bcount = ((count - done) < FUZZ_BATCH) ? (count - done) : FUZZ_BATCH;
         seed_buf_t cb, ob, lb;
         seed_buf_init(&cb, g_c_batch, sizeof(g_c_batch));
         seed_buf_init(&ob, g_opt_batch, sizeof(g_opt_batch));
@@ -669,11 +661,11 @@ int main(int argc, char **argv) {
         seed_buf_puts(&ob, "#include <stdio.h>\n#include <stdint.h>\n\n");
 
         for (uint32_t i = 0U; i < bcount; ++i) {
-            uint32_t id = done + i;
+            uint32_t id = start + done + i;
             size_t slen = gen_program(id, g_src, sizeof(g_src));
             if (slen == 0U || slen >= sizeof(g_batch_src[i])) {
                 fprintf(stderr, "FAIL: gen_program overflow id=%u\n", id);
-                return 1;
+                return false;
             }
             seed_memcpy_s(g_batch_src[i], g_src, slen);
             g_batch_src[i][slen] = '\0';
@@ -688,7 +680,7 @@ int main(int argc, char **argv) {
                             g_u.diags[d].line, g_u.diags[d].subject, g_u.diags[d].msg);
                 }
                 save_repro(id, g_src, slen);
-                return 1;
+                return false;
             }
 
             /* 1. Direct C17 wrapped in namespace-like static rename via #define */
@@ -697,7 +689,7 @@ int main(int argc, char **argv) {
             if (!seed_emit_c17(&g_u, &tb, g_u.type_count > 0U) || tb.overflow) {
                 fprintf(stderr, "FAIL: emit_c17 id=%u\n", id);
                 save_repro(id, g_src, slen);
-                return 1;
+                return false;
             }
             seed_buf_puts(&cb, "#define seed_fn_fuzz_entry seed_fuzz_fn_");
             seed_buf_put_u64(&cb, (uint64_t)i);
@@ -713,7 +705,7 @@ int main(int argc, char **argv) {
                                "\n#undef seed_pod_FuzzPair\n#undef seed_fn_make_fp\n\n");
             if (cb.overflow) {
                 fprintf(stderr, "FAIL: c17 batch overflow id=%u\n", id);
-                return 1;
+                return false;
             }
 
             /* 2. E-Graph optimized C17 */
@@ -721,13 +713,13 @@ int main(int argc, char **argv) {
             if (!seed_egraph_optimize(&g_u_opt, 8U, NULL, NULL)) {
                 fprintf(stderr, "FAIL: egraph_optimize id=%u\n", id);
                 save_repro(id, g_src, slen);
-                return 1;
+                return false;
             }
             seed_buf_init(&tb, g_tmp_buf, sizeof(g_tmp_buf));
             if (!seed_emit_c17(&g_u_opt, &tb, g_u_opt.type_count > 0U) || tb.overflow) {
                 fprintf(stderr, "FAIL: emit_c17(opt) id=%u\n", id);
                 save_repro(id, g_src, slen);
-                return 1;
+                return false;
             }
             seed_buf_puts(&ob, "#define seed_fn_fuzz_entry seed_opt_fn_");
             seed_buf_put_u64(&ob, (uint64_t)i);
@@ -747,18 +739,20 @@ int main(int argc, char **argv) {
             if (wlen == 0U) {
                 fprintf(stderr, "FAIL: emit_wasm id=%u\n", id);
                 save_repro(id, g_src, slen);
-                return 1;
+                return false;
             }
             char wp[256];
             snprintf(wp, sizeof(wp), "%s/p_%u.wasm", dir, i);
-            if (!write_file(wp, g_wasm_buf, wlen)) return 1;
-            uint32_t fam_i = id % 6U;
-            if (spot_fam_cnt[fam_i] < 5U && spot_count < 30U) {
-                snprintf(spot_paths[spot_count], sizeof(spot_paths[spot_count]),
-                         "%s/spot_%u.wasm", dir, spot_count);
-                (void)write_file(spot_paths[spot_count], g_wasm_buf, wlen);
-                spot_fam_cnt[fam_i]++;
-                spot_count++;
+            if (!write_file(wp, g_wasm_buf, wlen)) return false;
+            if (do_spot) {
+                uint32_t fam_i = id % 6U;
+                if (spot_fam_cnt[fam_i] < 5U && spot_count < 30U) {
+                    snprintf(spot_paths[spot_count], sizeof(spot_paths[spot_count]),
+                             "%s/spot_%u.wasm", dir, spot_count);
+                    (void)write_file(spot_paths[spot_count], g_wasm_buf, wlen);
+                    spot_fam_cnt[fam_i]++;
+                    spot_count++;
+                }
             }
 
             /* 4. Lean 4 Pure-Init */
@@ -766,7 +760,7 @@ int main(int argc, char **argv) {
             if (!seed_emit_lean_spec_ex(&g_u, &tb, false) || tb.overflow) {
                 fprintf(stderr, "FAIL: emit_lean id=%u\n", id);
                 save_repro(id, g_src, slen);
-                return 1;
+                return false;
             }
             seed_buf_puts(&lb, "namespace Fuzz");
             seed_buf_put_u64(&lb, (uint64_t)i);
@@ -777,7 +771,6 @@ int main(int argc, char **argv) {
             seed_buf_puts(&lb, "\n\n");
         }
 
-        /* Append main() to C17 & E-Graph batches */
         seed_buf_puts(&cb, "int main(void) {\n");
         seed_buf_puts(&ob, "int main(void) {\n");
         seed_buf_puts(&lb, "def main : IO Unit := do\n");
@@ -803,8 +796,6 @@ int main(int argc, char **argv) {
         seed_buf_puts(&cb, "    return 0;\n}\n");
         seed_buf_puts(&ob, "    return 0;\n}\n");
 
-        /* Note: redefining helper functions across multiple headers in one C file collides.
-         * Use separate static functions per program? Better: #define each helper name per slot! */
         char c_path[256], c_bin[256], o_path[256], o_bin[256], l_path[256], j_path[256];
         snprintf(c_path, sizeof(c_path), "%s/c17.c", dir);
         snprintf(c_bin, sizeof(c_bin), "%s/c17", dir);
@@ -813,24 +804,16 @@ int main(int argc, char **argv) {
         snprintf(l_path, sizeof(l_path), "%s/batch.lean", dir);
         snprintf(j_path, sizeof(j_path), "%s/run_wasm.mjs", dir);
 
-        /* Wrap each emitted C17 header into its own .c TU or rename static inline helpers?
-         * Easiest & cleanest: emit ONE C file per program compiled? Slow (1000 clang calls).
-         * Fastest & cleanest: prefix every `#include` via a tiny Python? Even better: in C17,
-         * every helper is `static inline` inside `SEED_GEN_RING0_HELPERS_H` — we just keep
-         * `SEED_GEN_RING0_HELPERS_H` defined after the FIRST program! */
-        /* Rewrite cb/ob in-place is unnecessary; we just remove the #undef line? No — emit it cleanly
-         * by checking i == 0U above? Let's write a small helper in C below by patching directly. */
-            if (cb.overflow || ob.overflow || lb.overflow) {
-                fprintf(stderr, "FAIL: batch buffer overflow\n");
-                return 1;
-            }
-            if (!write_file(c_path, g_c_batch, cb.len) || !write_file(o_path, g_opt_batch, ob.len) ||
+        if (cb.overflow || ob.overflow || lb.overflow) {
+            fprintf(stderr, "FAIL: batch buffer overflow\n");
+            return false;
+        }
+        if (!write_file(c_path, g_c_batch, cb.len) || !write_file(o_path, g_opt_batch, ob.len) ||
             !write_file(l_path, g_lean_batch, lb.len)) {
             fprintf(stderr, "FAIL: write batch files\n");
-            return 1;
+            return false;
         }
 
-        /* Write Bun WASM runner */
         seed_buf_t jb;
         seed_buf_init(&jb, g_tmp_buf, sizeof(g_tmp_buf));
         seed_buf_puts(&jb,
@@ -849,9 +832,8 @@ int main(int argc, char **argv) {
             seed_buf_put_u64(&jb, (uint64_t)i);
             seed_buf_puts(&jb, ".exports.fuzz_entry()) & mask).toString());\n");
         }
-        if (!write_file(j_path, g_tmp_buf, jb.len)) return 1;
+        if (!write_file(j_path, g_tmp_buf, jb.len)) return false;
 
-        /* Compile & run C17 & E-Graph C17 & WASM & Lean */
         char cmd[1024];
         uint64_t c17_val[FUZZ_BATCH] = {0};
         uint64_t opt_val[FUZZ_BATCH] = {0};
@@ -861,28 +843,29 @@ int main(int argc, char **argv) {
         snprintf(cmd, sizeof(cmd), "cc -std=c17 -O2 -Wno-unused-function %s -o %s && %s",
                  c_path, c_bin, c_bin);
         if (!run_cmd_capture(cmd, c17_val, bcount)) {
-            fprintf(stderr, "FAIL: C17 batch failed at done=%u\n", done);
-            return 1;
+            fprintf(stderr, "FAIL: C17 batch failed at start=%u done=%u\n", start, done);
+            return false;
         }
         snprintf(cmd, sizeof(cmd), "cc -std=c17 -O2 -Wno-unused-function %s -o %s && %s",
                  o_path, o_bin, o_bin);
         if (!run_cmd_capture(cmd, opt_val, bcount)) {
-            fprintf(stderr, "FAIL: E-Graph C17 batch failed at done=%u\n", done);
-            return 1;
+            fprintf(stderr, "FAIL: E-Graph C17 batch failed at start=%u done=%u\n", start, done);
+            return false;
         }
         snprintf(cmd, sizeof(cmd), "bun %s", j_path);
         if (!run_cmd_capture(cmd, wasm_val, bcount)) {
-            fprintf(stderr, "FAIL: WASM batch failed at done=%u\n", done);
-            return 1;
+            fprintf(stderr, "FAIL: WASM batch failed at start=%u done=%u\n", start, done);
+            return false;
         }
         snprintf(cmd, sizeof(cmd), "%s --run %s", lean_bin, l_path);
         if (!run_cmd_capture(cmd, lean_val, bcount)) {
-            fprintf(stderr, "FAIL: Lean batch failed at done=%u (%s)\n", done, l_path);
-            return 1;
+            fprintf(stderr, "FAIL: Lean batch failed at start=%u done=%u (%s)\n",
+                    start, done, l_path);
+            return false;
         }
 
         for (uint32_t i = 0U; i < bcount; ++i) {
-            uint32_t id = done + i;
+            uint32_t id = start + done + i;
             if (c17_val[i] != opt_val[i] || c17_val[i] != wasm_val[i] ||
                 c17_val[i] != lean_val[i]) {
                 fprintf(stderr,
@@ -894,49 +877,58 @@ int main(int argc, char **argv) {
                         (unsigned long long)wasm_val[i],
                         (unsigned long long)lean_val[i]);
                 save_repro(id, g_batch_src[i], g_batch_len[i]);
-                return 1;
+                return false;
             }
         }
         done += bcount;
     }
 
-    /* Spot-check 25 generated .wasm files (5 per family) with auditor wasm --ring0 */
-    char acmd[4096];
-    seed_buf_t ab;
-    seed_buf_init(&ab, acmd, sizeof(acmd));
-    seed_buf_puts(&ab, auditor_bin);
-    seed_buf_puts(&ab, " wasm");
-    for (uint32_t i = 0U; i < spot_count; ++i) {
-        seed_buf_putc(&ab, ' ');
-        seed_buf_puts(&ab, spot_paths[i]);
+    if (do_spot && spot_count > 0U) {
+        char acmd[4096];
+        seed_buf_t ab;
+        seed_buf_init(&ab, acmd, sizeof(acmd));
+        seed_buf_puts(&ab, auditor_bin);
+        seed_buf_puts(&ab, " wasm");
+        for (uint32_t i = 0U; i < spot_count; ++i) {
+            seed_buf_putc(&ab, ' ');
+            seed_buf_puts(&ab, spot_paths[i]);
+        }
+        seed_buf_puts(&ab, " --ring0 --no-path-leaks --strict >/dev/null");
+        int arc = system(acmd);
+        if (arc == -1 || !WIFEXITED(arc) || WEXITSTATUS(arc) != 0) {
+            fprintf(stderr, "FAIL: auditor wasm --ring0 spot-check failed\n");
+            return false;
+        }
     }
-    seed_buf_puts(&ab, " --ring0 --no-path-leaks --strict >/dev/null");
-    int arc = system(acmd);
-    if (arc == -1 || !WIFEXITED(arc) || WEXITSTATUS(arc) != 0) {
-        fprintf(stderr, "FAIL: auditor wasm --ring0 spot-check failed\n");
-        return 1;
-    }
-    wasm_spot_checked = spot_count;
 
-    /* Phase 2: 100 Parameterized SMT QF_BV Translation Validation checks */
+    char rmcmd[256];
+    snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", dir);
+    (void)system(rmcmd);
+
+    *out_spot = spot_count;
+    return true;
+}
+
+static bool run_phase2_range(uint32_t start, uint32_t count,
+                             uint32_t *out_ep, uint32_t *out_wp) {
     uint32_t tot_ep = 0U, tot_wp = 0U;
-    for (uint32_t ti = 0U; ti < 100U; ++ti) {
+    for (uint32_t ti = start; ti < start + count; ++ti) {
         size_t tlen = gen_tv_program(ti, g_src, sizeof(g_src));
         if (tlen == 0U) {
             fprintf(stderr, "FAIL: gen_tv_program overflow ti=%u\n", ti);
-            return 1;
+            return false;
         }
         if (!seed_parse_source(&g_u, g_src, tlen) || g_u.diag_count != 0U ||
             !seed_air_check_and_erase(&g_u) || g_u.diag_count != 0U) {
             fprintf(stderr, "FAIL: tv parse/air ti=%u fam=%u\n", ti, ti % 5U);
             save_repro(10000U + ti, g_src, tlen);
-            return 1;
+            return false;
         }
         g_u_opt = g_u;
         if (!seed_egraph_optimize(&g_u_opt, 8U, NULL, NULL)) {
             fprintf(stderr, "FAIL: tv egraph_optimize ti=%u\n", ti);
             save_repro(10000U + ti, g_src, tlen);
-            return 1;
+            return false;
         }
         uint32_t ep = 0U, es = 0U, er = 0U;
         (void)seed_smt_verify_egraph_equiv(&g_u, &g_u_opt, &ep, &es, &er);
@@ -944,7 +936,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "FAIL: smt_tv_egraph ti=%u fam=%u proved=%u skip=%u refuted=%u\n",
                     ti, ti % 5U, ep, es, er);
             save_repro(10000U + ti, g_src, tlen);
-            return 1;
+            return false;
         }
         tot_ep += ep;
 
@@ -954,18 +946,160 @@ int main(int argc, char **argv) {
             fprintf(stderr, "FAIL: smt_tv_wasm ti=%u fam=%u proved=%u skip=%u refuted=%u\n",
                     ti, ti % 5U, wp, ws, wr);
             save_repro(10000U + ti, g_src, tlen);
-            return 1;
+            return false;
         }
         tot_wp += wp;
     }
+    *out_ep = tot_ep;
+    *out_wp = tot_wp;
+    return true;
+}
 
-    /* Clean up temp dir */
-    char rmcmd[256];
-    snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", dir);
-    (void)system(rmcmd);
+int main(int argc, char **argv) {
+    uint32_t total = 1200U;
+    uint32_t tv_count = 100U;
+    if (argc >= 2) {
+        long n = strtol(argv[1], NULL, 10);
+        if (n > 0 && n <= 100000) total = (uint32_t)n;
+    }
+    if (argc >= 3) {
+        long t = strtol(argv[2], NULL, 10);
+        if (t >= 0 && t <= 10000) tv_count = (uint32_t)t;
+    }
+    char lean_buf[512];
+    const char *lean_bin = getenv("LEAN");
+    if (!lean_bin || lean_bin[0] == '\0') {
+        const char *home = getenv("HOME");
+        lean_bin = "lean";
+        if (home && home[0] != '\0') {
+            int ln = snprintf(lean_buf, sizeof(lean_buf), "%s/.elan/bin/lean", home);
+            if (ln > 0 && (size_t)ln < sizeof(lean_buf) && access(lean_buf, X_OK) == 0) {
+                lean_bin = lean_buf;
+            }
+        }
+    }
+    const char *auditor_bin = getenv("AUDITOR");
+    if (!auditor_bin || auditor_bin[0] == '\0') {
+        auditor_bin = "../nature/Auditor/build/auditor";
+    }
+
+    uint32_t wasm_spot_checked = 0U;
+    uint32_t tot_ep = 0U, tot_wp = 0U;
+
+    /* Phase 1: 4-backend differential fuzzing (4 parallel workers when total >= 200) */
+    if (total >= 200U) {
+        const uint32_t nw = 4U;
+        pid_t pids[4];
+        int fds[4][2];
+        uint32_t chunk = total / nw;
+        fflush(stdout);
+        fflush(stderr);
+        for (uint32_t w = 0U; w < nw; ++w) {
+            if (pipe(fds[w]) != 0) {
+                fprintf(stderr, "FAIL: pipe failed\n");
+                return 1;
+            }
+            uint32_t w_start = w * chunk;
+            uint32_t w_count = (w + 1U == nw) ? (total - w_start) : chunk;
+            pid_t pid = fork();
+            if (pid < 0) {
+                fprintf(stderr, "FAIL: fork failed\n");
+                return 1;
+            }
+            if (pid == 0) {
+                close(fds[w][0]);
+                uint32_t sp = 0U;
+                bool ok = run_phase1_range(w_start, w_count, lean_bin, auditor_bin,
+                                           (w == 0U), &sp);
+                if (ok) {
+                    fuzz_res_t r = {sp, 0U};
+                    ssize_t wr = write(fds[w][1], &r, sizeof(r));
+                    (void)wr;
+                }
+                close(fds[w][1]);
+                _exit(ok ? 0 : 1);
+            }
+            close(fds[w][1]);
+            pids[w] = pid;
+        }
+        bool p1_ok = true;
+        for (uint32_t w = 0U; w < nw; ++w) {
+            int st = 0;
+            (void)waitpid(pids[w], &st, 0);
+            fuzz_res_t r = {0U, 0U};
+            ssize_t rd = read(fds[w][0], &r, sizeof(r));
+            close(fds[w][0]);
+            if (!WIFEXITED(st) || WEXITSTATUS(st) != 0 || rd != (ssize_t)sizeof(r)) {
+                p1_ok = false;
+            } else {
+                wasm_spot_checked += r.a;
+            }
+        }
+        if (!p1_ok) return 1;
+    } else {
+        if (!run_phase1_range(0U, total, lean_bin, auditor_bin, true, &wasm_spot_checked)) {
+            return 1;
+        }
+    }
+
+    /* Phase 2: Parameterized SMT QF_BV Translation Validation (4 parallel workers when >= 16) */
+    if (tv_count >= 16U) {
+        const uint32_t nw = 4U;
+        pid_t pids[4];
+        int fds[4][2];
+        uint32_t chunk = tv_count / nw;
+        fflush(stdout);
+        fflush(stderr);
+        for (uint32_t w = 0U; w < nw; ++w) {
+            if (pipe(fds[w]) != 0) {
+                fprintf(stderr, "FAIL: pipe failed\n");
+                return 1;
+            }
+            uint32_t w_start = w * chunk;
+            uint32_t w_count = (w + 1U == nw) ? (tv_count - w_start) : chunk;
+            pid_t pid = fork();
+            if (pid < 0) {
+                fprintf(stderr, "FAIL: fork failed\n");
+                return 1;
+            }
+            if (pid == 0) {
+                close(fds[w][0]);
+                uint32_t ep = 0U, wp = 0U;
+                bool ok = run_phase2_range(w_start, w_count, &ep, &wp);
+                if (ok) {
+                    fuzz_res_t r = {ep, wp};
+                    ssize_t wr = write(fds[w][1], &r, sizeof(r));
+                    (void)wr;
+                }
+                close(fds[w][1]);
+                _exit(ok ? 0 : 1);
+            }
+            close(fds[w][1]);
+            pids[w] = pid;
+        }
+        bool p2_ok = true;
+        for (uint32_t w = 0U; w < nw; ++w) {
+            int st = 0;
+            (void)waitpid(pids[w], &st, 0);
+            fuzz_res_t r = {0U, 0U};
+            ssize_t rd = read(fds[w][0], &r, sizeof(r));
+            close(fds[w][0]);
+            if (!WIFEXITED(st) || WEXITSTATUS(st) != 0 || rd != (ssize_t)sizeof(r)) {
+                p2_ok = false;
+            } else {
+                tot_ep += r.a;
+                tot_wp += r.b;
+            }
+        }
+        if (!p2_ok) return 1;
+    } else if (tv_count > 0U) {
+        if (!run_phase2_range(0U, tv_count, &tot_ep, &tot_wp)) {
+            return 1;
+        }
+    }
 
     printf("DIFF_FUZZ_PASS programs=%u/%u backends=4(c17,egraph,wasm,lean) "
            "wasm_ring0_audited=%u smt_tv_egraph=%u smt_tv_wasm=%u divergences=0\n",
-           done, total, wasm_spot_checked, tot_ep, tot_wp);
+           total, total, wasm_spot_checked, tot_ep, tot_wp);
     return 0;
 }

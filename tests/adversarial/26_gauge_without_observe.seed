@@ -1,0 +1,5 @@
+namespace adv26_gauge_without_observe
+
+pub fn leak_gamma() -> i64 {
+    gauge_const(EulerGamma, -48)
+}

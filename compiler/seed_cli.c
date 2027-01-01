@@ -71,14 +71,20 @@ static bool load_and_check(const char *path, bool run_air) {
 }
 
 static void print_usage(void) {
-    puts("Seed v2.2.0 (Universal SMT Prover, Translation Validation, SDAG E-Graph, LSP, Emit-TS)");
+    puts("Seed v4.0.0 (B4 Evidence, Causal Posets, Reversible Adjoint, E-Class SSOT, Basis Lifting, CEGAR, QF_BV, TV, LSP)");
     puts("Usage:");
     puts("  seed check --agent <in.seed>");
     puts("  seed fix --safe <in.seed> [-o <out.seed>]");
     puts("  seed fmt <in.seed> [-o <out.seed> | --check]");
-    puts("  seed test <in.seed>");
-    puts("  seed run <in.seed> [--fn <name>] [int_args...]");
+    puts("  seed test <in.seed> [--cc]");
+    puts("  seed run <in.seed> [--fn <name>] [--cc] [int_args...]");
     puts("  seed prove <in.seed> [--strict]");
+    puts("  seed evidence <in.seed> [--strict]");
+    puts("  seed causal <in.seed> [--dot <out.dot>] [--strict]");
+    puts("  seed rev <in.seed> [--fn <name>] [-o <out_inv.seed>] [--prove]");
+    puts("  seed project <in.seed> --profile <gpr|wasm|gpu|all> [-o <out.seed>] [--verify-smt]");
+    puts("  seed basis <in.seed> [--prop <name>] [-o <out.seed>] [--lean-cert <c.lean>]");
+    puts("  seed cegar <guard|synth|lean> ...");
     puts("  seed verify-tv <in.seed> [--asm] [--strict]");
     puts("  seed synth <spec.smath> -o <out.seed> [--lean-cert <cert.lean>]");
     puts("  seed opt <in.seed> -o <out.seed> [--egraph] [--fuel N] [--verify-smt] [--lean-cert <cert.lean>] [--stats]");
@@ -91,7 +97,7 @@ static void print_usage(void) {
     puts("  seed emit-wgsl <in.seed> -o <out.wgsl>");
     puts("  seed mdl <a.seed> [b.seed]");
     puts("  seed phase <in.seed> [--strict-phase] [--max-betti1 <N>]");
-    puts("  seed audit-lean <in.lean> [--strict] [--max-bloat <N>]");
+    puts("  seed audit-lean <in.lean> [--strict] [--max-bloat <N>] [--challenge <spec.lean>]");
     puts("  seed pkg <init|add|check|tree|audit> [--dir <d>]");
     puts("  seed mcp");
     puts("  seed lsp");
@@ -269,63 +275,92 @@ int main(int argc, char **argv) {
         return 1;
     }
     uint32_t uargc = (uint32_t)argc;
+    if (uargc > UINT32_C(1048576)) {
+        return 1;
+    }
+    uint32_t sub_argc = uargc - 1U;
+    char **sub_argv = argv + 1;
     const char *cmd = argv[1];
     seed_buf_t out;
 
     if (seed_streq(cmd, "fmt")) {
-        return seed_fmt_cli_main(uargc - 1U, argv + 1);
+        return seed_fmt_cli_main(sub_argc, sub_argv);
     }
 
     if (seed_streq(cmd, "test")) {
-        return seed_test_cli_main(uargc - 1U, argv + 1);
+        return seed_test_cli_main(sub_argc, sub_argv);
     }
 
     if (seed_streq(cmd, "run")) {
-        return seed_run_cli_main(uargc - 1U, argv + 1);
+        return seed_run_cli_main(sub_argc, sub_argv);
     }
 
     if (seed_streq(cmd, "prove")) {
-        return seed_prove_cli_main(uargc - 1U, argv + 1);
+        return seed_prove_cli_main(sub_argc, sub_argv);
     }
 
     if (seed_streq(cmd, "verify-tv")) {
-        return seed_verify_tv_cli_main(uargc - 1U, argv + 1);
+        return seed_verify_tv_cli_main(sub_argc, sub_argv);
+    }
+
+    if (seed_streq(cmd, "cegar")) {
+        return seed_cegar_cli_main(sub_argc, sub_argv);
+    }
+
+    if (seed_streq(cmd, "evidence")) {
+        return seed_evidence_cli_main(sub_argc, sub_argv);
+    }
+
+    if (seed_streq(cmd, "causal")) {
+        return seed_causal_cli_main(sub_argc, sub_argv);
+    }
+
+    if (seed_streq(cmd, "rev")) {
+        return seed_rev_cli_main(sub_argc, sub_argv);
+    }
+
+    if (seed_streq(cmd, "project")) {
+        return seed_project_cli_main(sub_argc, sub_argv);
+    }
+
+    if (seed_streq(cmd, "basis")) {
+        return seed_basis_cli_main(sub_argc, sub_argv);
     }
 
     if (seed_streq(cmd, "pkg")) {
-        return seed_pkg_cli_main(uargc - 1U, argv + 1);
+        return seed_pkg_cli_main(sub_argc, sub_argv);
     }
 
     if (seed_streq(cmd, "synth")) {
-        return seed_synth_cli_main(uargc - 1U, argv + 1);
+        return seed_synth_cli_main(sub_argc, sub_argv);
     }
 
     if (seed_streq(cmd, "opt")) {
-        return seed_opt_cli_main(uargc - 1U, argv + 1);
+        return seed_opt_cli_main(sub_argc, sub_argv);
     }
 
     if (seed_streq(cmd, "mcp")) {
-        return seed_mcp_cli_main(uargc - 1U, argv + 1);
+        return seed_mcp_cli_main(sub_argc, sub_argv);
     }
 
     if (seed_streq(cmd, "lsp")) {
-        return seed_lsp_cli_main(uargc - 1U, argv + 1);
+        return seed_lsp_cli_main(sub_argc, sub_argv);
     }
 
     if (seed_streq(cmd, "vcs")) {
-        return seed_vcs_cli_main(uargc - 1U, argv + 1);
+        return seed_vcs_cli_main(sub_argc, sub_argv);
     }
 
     if (seed_streq(cmd, "mdl")) {
-        return seed_mdl_cli_main(uargc - 1U, argv + 1);
+        return seed_mdl_cli_main(sub_argc, sub_argv);
     }
 
     if (seed_streq(cmd, "phase")) {
-        return seed_phase_cli_main(uargc - 1U, argv + 1);
+        return seed_phase_cli_main(sub_argc, sub_argv);
     }
 
     if (seed_streq(cmd, "audit-lean")) {
-        return seed_audit_lean_cli_main(uargc - 1U, argv + 1);
+        return seed_audit_lean_cli_main(sub_argc, sub_argv);
     }
 
     if (seed_streq(cmd, "emit-wgsl")) {

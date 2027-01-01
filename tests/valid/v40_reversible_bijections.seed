@@ -1,0 +1,76 @@
+namespace v40_reversible_bijections
+
+pub struct Pair64 {
+    a: u64,
+    b: u64,
+}
+
+// Multi-step invertible ARX scalar bijection: add -> rotl -> xor -> sub -> rotr -> neg -> bnot
+pub fn arx_mix(x: u64) -> u64 {
+    let mut v: u64 = x
+    v = v wrap+ 0x9E3779B97F4A7C15
+    v = rotl(v, 17)
+    v = v ^ 0xBF58476D1CE4E5B9
+    v = v wrap- 0x123456789ABCDEF0
+    v = rotr(v, 23)
+    v = -v
+    v = ~v
+    v
+}
+
+// Single-expression invertible affine/XOR/rotate composition
+pub fn affine_xor_rot(x: u64) -> u64 {
+    rotl(x wrap+ 0x517CC1B727220A95, 13) ^ 0x94D049BB133111EB
+}
+
+// Signed 64-bit invertible bijection using wrap+/wrap-/rotl/xor
+pub fn signed_bijection(x: i64) -> i64 {
+    let a: i64 = x wrap+ 0x0F0E0D0C0B0A0908
+    let b: i64 = a ^ 0x5A5A5A5A5A5A5A5A
+    let c: i64 = b wrap- 42
+    c
+}
+
+// 2-scalar Feistel bijection: inner round function is non-linear/lossy (uses & and >>),
+// yet the full Feistel map (a, b) |-> (a, b ^ f(a)) is an exact bijection.
+pub fn feistel_round(p: Pair64) -> Pair64 {
+    let mut a: u64 = p.a
+    let mut b: u64 = p.b
+    b = b ^ ((a wrap+ 0x9E3779B97F4A7C15) & 0xFFFFFFFF)
+    a = a ^ rotl(b wrap+ 7, 11)
+    Pair64 { a: a, b: b }
+}
+
+// 2-param Feistel bijection returning Pair64
+pub fn feistel_pair(a: u64, b: u64) -> Pair64 {
+    let mut x: u64 = a
+    let mut y: u64 = b
+    y = y wrap+ ((x >> 3) ^ 0xA5A5A5A5A5A5A5A5)
+    x = x ^ (y wrap* 0x9E3779B97F4A7C15)
+    Pair64 { a: x, b: y }
+}
+
+// Deliberately lossy (non-bijective) Landauer witness: erases upper 56 bits.
+// Valid Seed code, cleanly rejected by `seed rev --fn lossy_byte`.
+pub fn lossy_byte(x: u64) -> u64 {
+    x & 0xFF
+}
+
+test "v40_reversible_bijections_spot" {
+    let x: u64 = 0x0123456789ABCDEF
+    let y: u64 = arx_mix(x)
+    assert_eq(y == x, false)
+    let r: u64 = affine_xor_rot(42)
+    assert_eq(r == 42, false)
+    let p: Pair64 = Pair64 { a: 11, b: 29 }
+    let q: Pair64 = feistel_round(p)
+    assert_eq(q.a == p.a && q.b == p.b, false)
+    let s: Pair64 = feistel_pair(100, 200)
+    assert_eq(s.a == 100 && s.b == 200, false)
+    assert_eq(lossy_byte(0x1234), 0x34)
+    assert_eq(lossy_byte(0x5634), 0x34)
+}
+
+property "lossy_byte_collides" (x: u64) {
+    assert_eq(lossy_byte(x), lossy_byte(x ^ 0x100))
+}

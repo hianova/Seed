@@ -87,7 +87,9 @@ typedef enum {
     SEED_TY_CELL64,
     SEED_TY_ALIAS,
     SEED_TY_SLICE,
-    SEED_TY_ARENA
+    SEED_TY_ARENA,
+    SEED_TY_PERIOD,
+    SEED_TY_GAUGE
 } seed_ty_kind_t;
 
 typedef enum {
@@ -166,8 +168,22 @@ typedef enum {
     SEED_OP_SLICE_COPY,      /* a=dst, b=SEED_OP_ARG list [dst_off, src, src_off, len], c=line */
     SEED_OP_SLICE_LOAD_U32,  /* a=src, b=off, c=line */
     SEED_OP_SLICE_LOAD_U64,  /* a=src, b=off, c=line */
-    SEED_OP_SLICE_STORE_U32  /* a=dst, b=off, c=val */
+    SEED_OP_SLICE_STORE_U32, /* a=dst, b=off, c=val */
+    SEED_OP_PERIOD_MUL,      /* a=lhs, b=rhs, c=shift_k (Layer-3 Period mult, exp sums mod Z^3) */
+    SEED_OP_OBSERVE_PERIOD,  /* a=expr, b=collapse_id (0=NOP/exact), c=line */
+    SEED_OP_GAUGE_READ       /* a=gauge_id (1=EulerGamma,2=Log2Pi), b=scale_exp, c=line */
 } seed_op_t;
+
+#define SEED_GAUGE_EULER_GAMMA UINT32_C(1)
+#define SEED_GAUGE_LOG2PI      UINT32_C(2)
+
+#define SEED_PCONST_NONE    UINT32_C(0)
+#define SEED_PCONST_PI      UINT32_C(1)
+#define SEED_PCONST_INV_PI  UINT32_C(2)
+#define SEED_PCONST_LN2     UINT32_C(3)
+#define SEED_PCONST_INV_LN2 UINT32_C(4)
+#define SEED_PCONST_LN3     UINT32_C(5)
+#define SEED_PCONST_INV_LN3 UINT32_C(6)
 
 #define SEED_CMP_UNSIGNED UINT8_C(0x04)
 
@@ -727,6 +743,70 @@ static inline uint32_t seed_fwht_half_shift(const seed_unit_t *u, uint32_t arg_n
     return ((l2 & 1U) == 0U) ? (l2 >> 1U) : 0U;
 }
 
+static inline uint32_t seed_period_pack(int32_t epi, int32_t el2, int32_t el3) {
+    uint32_t b0 = (uint32_t)(uint8_t)((uint32_t)epi & 0xFFU);
+    uint32_t b1 = (uint32_t)(uint8_t)((uint32_t)el2 & 0xFFU);
+    uint32_t b2 = (uint32_t)(uint8_t)((uint32_t)el3 & 0xFFU);
+    return b0 | (b1 << 8U) | (b2 << 16U);
+}
+
+static inline uint32_t seed_period_add_exp(uint32_t p1, uint32_t p2) {
+    int32_t a0 = (int32_t)(int8_t)(p1 & 0xFFU);
+    int32_t a1 = (int32_t)(int8_t)((p1 >> 8U) & 0xFFU);
+    int32_t a2 = (int32_t)(int8_t)((p1 >> 16U) & 0xFFU);
+    int32_t b0 = (int32_t)(int8_t)(p2 & 0xFFU);
+    int32_t b1 = (int32_t)(int8_t)((p2 >> 8U) & 0xFFU);
+    int32_t b2 = (int32_t)(int8_t)((p2 >> 16U) & 0xFFU);
+    return seed_period_pack(
+        (int32_t)((uint32_t)a0 + (uint32_t)b0),
+        (int32_t)((uint32_t)a1 + (uint32_t)b1),
+        (int32_t)((uint32_t)a2 + (uint32_t)b2));
+}
+
+static inline uint32_t seed_period_collapse_id(uint32_t p) {
+    int32_t e0 = (int32_t)(int8_t)(p & 0xFFU);
+    int32_t e1 = (int32_t)(int8_t)((p >> 8U) & 0xFFU);
+    int32_t e2 = (int32_t)(int8_t)((p >> 16U) & 0xFFU);
+    if (e0 == 1 && e1 == 0 && e2 == 0) return SEED_PCONST_PI;
+    if (e0 == -1 && e1 == 0 && e2 == 0) return SEED_PCONST_INV_PI;
+    if (e0 == 0 && e1 == 1 && e2 == 0) return SEED_PCONST_LN2;
+    if (e0 == 0 && e1 == -1 && e2 == 0) return SEED_PCONST_INV_LN2;
+    if (e0 == 0 && e1 == 0 && e2 == 1) return SEED_PCONST_LN3;
+    if (e0 == 0 && e1 == 0 && e2 == -1) return SEED_PCONST_INV_LN3;
+    return SEED_PCONST_NONE;
+}
+
+static inline uint64_t seed_period_q48_const(uint32_t cid) {
+    switch (cid) {
+    case SEED_PCONST_PI:      return UINT64_C(884279719003555);
+    case SEED_PCONST_INV_PI:  return UINT64_C(89596272464617);
+    case SEED_PCONST_LN2:     return UINT64_C(195103586505022);
+    case SEED_PCONST_INV_LN2: return UINT64_C(406082534300371);
+    case SEED_PCONST_LN3:     return UINT64_C(309231317315726);
+    case SEED_PCONST_INV_LN3: return UINT64_C(256209117762537);
+    default:                  return UINT64_C(281474976710656);
+    }
+}
+
+static inline uint64_t seed_gauge_q48_const(uint32_t gid, int16_t scale_exp) {
+    uint64_t base = UINT64_C(0);
+    if (gid == SEED_GAUGE_EULER_GAMMA) {
+        base = UINT64_C(162471514998253); /* gamma * 2^48 */
+    } else if (gid == SEED_GAUGE_LOG2PI) {
+        base = UINT64_C(517316404464649); /* ln(2*pi) * 2^48 */
+    }
+    int32_t diff = (int32_t)scale_exp - (-48);
+    if (diff > 0) {
+        uint32_t rs = (uint32_t)diff;
+        return (rs >= 64U) ? UINT64_C(0) : (base >> rs);
+    }
+    if (diff < 0) {
+        uint32_t ls = (uint32_t)(-diff);
+        return (ls >= 14U) ? (base << 13U) : (base << ls);
+    }
+    return base;
+}
+
 /* Function declarations across compiler translation units */
 bool seed_parse_source(seed_unit_t *u, const char *src, size_t src_len);
 bool seed_parse_file_with_imports(seed_unit_t *u, const char *path);
@@ -919,5 +999,67 @@ bool seed_smt_verify_wasm_equiv(const seed_unit_t *u, uint32_t *out_proved,
                                 uint32_t *out_skipped, uint32_t *out_refuted);
 int seed_prove_cli_main(uint32_t argc, char **argv);
 int seed_verify_tv_cli_main(uint32_t argc, char **argv);
+
+/* Zero-clang built-in SDAG interpreter for sub-3ms `seed test` / `seed run` */
+bool seed_interp_test_unit(const seed_unit_t *u, int *out_exit);
+bool seed_interp_run_fn(const seed_unit_t *u, uint32_t fn_idx, const uint64_t *args,
+                        uint32_t argc, int *out_exit);
+bool seed_interp_eval_prop(const seed_unit_t *u, uint32_t fn_idx, const uint64_t *args,
+                           uint32_t argc, bool *out_passed);
+bool seed_interp_eval_fn_scalar(const seed_unit_t *u, uint32_t fn_idx, const uint64_t *args,
+                                uint32_t argc, uint64_t *out_val);
+
+/* v3.1 Native Zero-Heap CEGAR Engine (`seed cegar`) */
+typedef struct {
+    int32_t status; /* 0 = PROVED (unsat), 1 = REFUTED (sat), 2 = UNKNOWN/SKIP */
+    uint32_t param_count;
+    uint64_t cx_vals[SEED_MAX_PARAMS];
+    uint32_t asserts_checked;
+} seed_smt_prop_res_t;
+
+typedef enum {
+    SEED_CG_NEQ_CONST = 0,   /* p0 != imm */
+    SEED_CG_GT_CONST,        /* p0 > imm  (signed if is_signed) */
+    SEED_CG_GE_CONST,        /* p0 >= imm (signed if is_signed) */
+    SEED_CG_LT_CONST,        /* p0 < imm  (signed if is_signed) */
+    SEED_CG_LE_CONST,        /* p0 <= imm (signed if is_signed) */
+    SEED_CG_LE_PARAM,        /* p0 <= p1  (signed if is_signed) */
+    SEED_CG_LT_PARAM,        /* p0 < p1   (signed if is_signed) */
+    SEED_CG_MASK_ZERO,       /* (p0 & imm) == 0 */
+    SEED_CG_ADD_LE_CONST     /* (p0 + p1) <= imm (unsigned, no wrap) */
+} seed_cegar_op_t;
+
+typedef struct {
+    uint8_t op;
+    uint8_t p0;
+    uint8_t p1;
+    uint8_t is_signed;
+    uint32_t mdl_cost;
+    uint64_t imm;
+} seed_cegar_atom_t;
+
+int32_t seed_smt_prove_prop_guarded(const seed_unit_t *u, uint32_t fn_idx,
+                                    const seed_cegar_atom_t *guards, uint32_t guard_cnt,
+                                    seed_smt_prop_res_t *out_res);
+bool seed_smt_guard_is_sat(const seed_unit_t *u, uint32_t fn_idx,
+                           const seed_cegar_atom_t *guards, uint32_t guard_cnt);
+bool seed_audit_lean_check(const char *path, const char *chal_path, uint64_t max_bloat,
+                           seed_buf_t *diag_out, uint32_t *out_violations,
+                           uint64_t *out_theorems);
+bool seed_synth_run_cegar(const char *in_path, const char *out_path, const char *cert_path,
+                          uint32_t *out_kernels, uint32_t *out_probes, uint32_t *out_refines,
+                          seed_buf_t *log_out);
+int seed_cegar_guard_to_buf(const char *in_path, const char *prop_name, uint32_t max_rounds,
+                            const char *out_path, const char *cert_path, seed_buf_t *log_out);
+int seed_cegar_lean_to_buf(const char *chal_path, const char *cand_path, const char *seed_path,
+                           uint64_t max_bloat, seed_buf_t *log_out);
+int seed_cegar_cli_main(uint32_t argc, char **argv);
+
+/* v4.0 Five-Pillar Entrypoints */
+int seed_evidence_cli_main(uint32_t argc, char **argv);
+int seed_causal_cli_main(uint32_t argc, char **argv);
+int seed_rev_cli_main(uint32_t argc, char **argv);
+int seed_project_cli_main(uint32_t argc, char **argv);
+int seed_basis_cli_main(uint32_t argc, char **argv);
 
 #endif /* SEED_COMMON_H */

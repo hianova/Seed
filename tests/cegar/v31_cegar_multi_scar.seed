@@ -1,0 +1,17 @@
+namespace v31_cegar_multi_scar
+
+provide "std/core/adelic_crt.seed"
+
+// Deliberately unguarded properties for `seed cegar guard` multi-round convergence.
+
+property "bounded_sum_no_overflow" (x: i64, y: i64) {
+    let s = x wrap+ y
+    assert_eq(select((x >= 0) && (y >= 0) && (s >= x), 1, 0), 1)
+}
+
+property "adelic_crt_p0_coherent_add" (a: u64, b: u64) {
+    let ca = crt_from_u64(a)
+    let cb = crt_from_u64(b)
+    let sum = crt_add(ca, cb)
+    assert_eq(sum.r0, a wrap+ b)
+}

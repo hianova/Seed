@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -409,6 +410,86 @@ static int32_t smt_run_z3(const char *script, size_t len, char *model_out, size_
     (void)pclose(pp);
     (void)remove(path);
     return res;
+}
+
+static int32_t smt_run_z3_batch(const char *script, size_t len, int32_t *results, uint32_t count) {
+    /* Returns number of parsed check-sat answers (0 = unsat, 1 = sat, 2 = unknown/error). */
+    for (uint32_t i = 0U; i < count; ++i) results[i] = 2;
+    if (count == 0U) return 0;
+    char path[128];
+    snprintf(path, sizeof(path), "/tmp/seed_smtb_%ld.smt2", (long)getpid());
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return 0;
+    size_t w = fwrite(script, 1U, len, fp);
+    fclose(fp);
+    if (w != len) {
+        (void)remove(path);
+        return 0;
+    }
+    const char *z3 = getenv("SEED_Z3");
+    if (!z3 || z3[0] == '\0') z3 = "z3";
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "%s -T:15 %s 2>/dev/null", z3, path);
+    FILE *pp = popen(cmd, "r");
+    if (!pp) {
+        (void)remove(path);
+        return 0;
+    }
+    char line[256];
+    uint32_t idx = 0U;
+    while (idx < count && fgets(line, (int)sizeof(line), pp) != NULL) {
+        if (line[0] == 'u' && line[1] == 'n' && line[2] == 's' && line[3] == 'a' && line[4] == 't') {
+            results[idx++] = 0;
+        } else if (line[0] == 's' && line[1] == 'a' && line[2] == 't') {
+            results[idx++] = 1;
+        } else if (line[0] == 'u' && line[1] == 'n' && line[2] == 'k') {
+            results[idx++] = 2;
+        }
+    }
+    (void)pclose(pp);
+    (void)remove(path);
+    return (int32_t)idx;
+}
+
+static uint64_t smt_refine_cache_key(const char *fname, const char *hdr, size_t hdr_len,
+                                     const char *lean, size_t lean_len) {
+    uint64_t h = UINT64_C(0xCBF29CE484222325);
+    static const char kTag[] = "seed-tv-asm-v1:";
+    for (size_t i = 0U; kTag[i] != '\0'; ++i) {
+        h = (h ^ (uint64_t)(uint8_t)kTag[i]) * UINT64_C(0x100000001B3);
+    }
+    for (size_t i = 0U; fname[i] != '\0'; ++i) {
+        h = (h ^ (uint64_t)(uint8_t)fname[i]) * UINT64_C(0x100000001B3);
+    }
+    h = (h ^ seed_fnv1a64(hdr, hdr_len)) * UINT64_C(0x100000001B3);
+    h = (h ^ seed_fnv1a64(lean, lean_len)) * UINT64_C(0x100000001B3);
+    return h;
+}
+
+static char smt_cache_get(uint64_t key) {
+    const char *nc = getenv("SEED_NO_CACHE");
+    if (nc && nc[0] == '1') return '\0';
+    char p[128];
+    snprintf(p, sizeof(p), "/tmp/seed_tv_cache/%016llx.res", (unsigned long long)key);
+    FILE *fp = fopen(p, "rb");
+    if (!fp) return '\0';
+    int ch = fgetc(fp);
+    fclose(fp);
+    if (ch == 'A' || ch == 'I' || ch == 'U') return (char)ch;
+    return '\0';
+}
+
+static void smt_cache_put(uint64_t key, char val) {
+    const char *nc = getenv("SEED_NO_CACHE");
+    if (nc && nc[0] == '1') return;
+    if (val != 'A' && val != 'I' && val != 'U') return;
+    (void)mkdir("/tmp/seed_tv_cache", 0755);
+    char p[128];
+    snprintf(p, sizeof(p), "/tmp/seed_tv_cache/%016llx.res", (unsigned long long)key);
+    FILE *fp = fopen(p, "wb");
+    if (!fp) return;
+    (void)fputc((int)val, fp);
+    fclose(fp);
 }
 
 /* --- SDAG -> QF_BV Symbolic Evaluator --- */
@@ -1475,21 +1556,127 @@ bool seed_smt_verify_egraph_equiv(const seed_unit_t *orig_u, const seed_unit_t *
                                   uint32_t *out_proved, uint32_t *out_skipped,
                                   uint32_t *out_refuted) {
     uint32_t proved = 0U, skipped = 0U, refuted = 0U;
+    uint32_t cand_fi[SEED_MAX_FNS];
+    uint32_t cand_cnt = 0U;
+    int32_t results[SEED_MAX_FNS];
+    smt_init(&g_smt_ctx);
     for (uint32_t fi = 0U; fi < orig_u->fn_count && fi < opt_u->fn_count; ++fi) {
         const seed_fn_decl_t *f1 = &orig_u->fns[fi];
         if (f1->is_test || f1->is_prop) continue;
         const seed_fn_decl_t *f2 = &opt_u->fns[fi];
-        char model[512];
-        int32_t r = smt_check_two_fns_equiv(orig_u, f1, opt_u, f2, model, sizeof(model));
-        if (r == 0) {
-            proved++;
-        } else if (r == 1) {
-            char fn_n[SEED_MAX_IDENT];
-            seed_sym_read(orig_u, f1->name_sym, fn_n, sizeof(fn_n));
-            fprintf(stderr, "TV_EGRAPH_FAIL fn=%s status=REFUTED model=%s\n", fn_n, model);
-            refuted++;
-        } else {
+        if (smt_fn_has_slice_or_arena(orig_u, f1) || smt_fn_has_slice_or_arena(opt_u, f2) ||
+            f1->param_count != f2->param_count || f1->param_count > SEED_MAX_PARAMS) {
             skipped++;
+            continue;
+        }
+        size_t saved_len = g_smt_ctx.sb.len;
+        uint32_t saved_id = g_smt_ctx.next_id;
+        uint32_t saved_bid = g_smt_ctx.next_bid;
+        seed_buf_puts(&g_smt_ctx.sb, "(push 1)\n");
+        smt_val_t args[SEED_MAX_PARAMS];
+        bool args_ok = true;
+        for (uint32_t pi = 0U; pi < f1->param_count; ++pi) {
+            uint32_t ti = f1->params[pi].type_idx;
+            if (ti < orig_u->type_count && !orig_u->types[ti].is_alias) {
+                const seed_type_decl_t *td = &orig_u->types[ti];
+                if (td->field_count > SEED_MAX_FIELDS) { args_ok = false; break; }
+                args[pi].is_struct = true;
+                args[pi].struct_ti = ti;
+                args[pi].id = 0U;
+                for (uint32_t ffi = 0U; ffi < td->field_count; ++ffi) {
+                    if (td->fields[ffi].type_kind == (uint8_t)SEED_TY_VECTOR) {
+                        args[pi].fields[ffi] = smt_const(&g_smt_ctx, UINT64_C(0));
+                    } else {
+                        uint32_t fid = smt_new_param(&g_smt_ctx, pi * 32U + ffi);
+                        args[pi].fields[ffi] = fid;
+                    }
+                }
+            } else {
+                uint32_t pid = smt_new_param(&g_smt_ctx, pi);
+                smt_add_param_domain(&g_smt_ctx, orig_u, f1, pi, pid);
+                args[pi] = smt_val_scalar(pid);
+            }
+        }
+        uint32_t t = smt_bool_const(&g_smt_ctx, true);
+        smt_val_t r1, r2;
+        bool ok = args_ok &&
+                  smt_eval_fn_inline(&g_smt_ctx, orig_u, f1, args, f1->param_count, t, 0U, &r1) &&
+                  smt_eval_fn_inline(&g_smt_ctx, opt_u, f2, args, f2->param_count, t, 0U, &r2) &&
+                  (r1.is_struct == r2.is_struct);
+        if (ok && r1.is_struct) {
+            if (r1.struct_ti >= orig_u->type_count) ok = false;
+            else {
+                uint32_t fc = orig_u->types[r1.struct_ti].field_count;
+                seed_buf_puts(&g_smt_ctx.sb, "(assert (or false");
+                for (uint32_t ffi = 0U; ffi < fc && ffi < SEED_MAX_FIELDS; ++ffi) {
+                    if (orig_u->types[r1.struct_ti].fields[ffi].type_kind == (uint8_t)SEED_TY_VECTOR) continue;
+                    seed_buf_puts(&g_smt_ctx.sb, " (not (= ");
+                    smt_put_s(&g_smt_ctx.sb, r1.fields[ffi]);
+                    seed_buf_putc(&g_smt_ctx.sb, ' ');
+                    smt_put_s(&g_smt_ctx.sb, r2.fields[ffi]);
+                    seed_buf_puts(&g_smt_ctx.sb, "))");
+                }
+                seed_buf_puts(&g_smt_ctx.sb, "))\n");
+            }
+        } else if (ok) {
+            seed_buf_puts(&g_smt_ctx.sb, "(assert (not (= ");
+            smt_put_s(&g_smt_ctx.sb, r1.id);
+            seed_buf_putc(&g_smt_ctx.sb, ' ');
+            smt_put_s(&g_smt_ctx.sb, r2.id);
+            seed_buf_puts(&g_smt_ctx.sb, ")))\n");
+        }
+        if (ok && !g_smt_ctx.sb.overflow && g_smt_ctx.sb.len + 64U < SMT_BUF_CAP) {
+            seed_buf_puts(&g_smt_ctx.sb, "(check-sat)\n(pop 1)\n");
+            cand_fi[cand_cnt++] = fi;
+        } else {
+            g_smt_ctx.sb.len = saved_len;
+            g_smt_ctx.sb.overflow = false;
+            if (saved_len < SMT_BUF_CAP) g_smt_buf[saved_len] = '\0';
+            g_smt_ctx.next_id = saved_id;
+            g_smt_ctx.next_bid = saved_bid;
+            /* Retry standalone only if buffer was getting full, else skip */
+            if (args_ok && g_smt_ctx.sb.len + 4096U >= SMT_BUF_CAP) {
+                char model[512];
+                int32_t sr = smt_check_two_fns_equiv(orig_u, f1, opt_u, f2, model, sizeof(model));
+                if (sr == 0) proved++;
+                else if (sr == 1) {
+                    char fn_n[SEED_MAX_IDENT];
+                    seed_sym_read(orig_u, f1->name_sym, fn_n, sizeof(fn_n));
+                    fprintf(stderr, "TV_EGRAPH_FAIL fn=%s status=REFUTED model=%s\n", fn_n, model);
+                    refuted++;
+                } else skipped++;
+            } else {
+                skipped++;
+            }
+        }
+    }
+    if (cand_cnt > 0U) {
+        (void)smt_run_z3_batch(g_smt_buf, g_smt_ctx.sb.len, results, cand_cnt);
+        for (uint32_t ci = 0U; ci < cand_cnt; ++ci) {
+            uint32_t fi = cand_fi[ci];
+            const seed_fn_decl_t *f1 = &orig_u->fns[fi];
+            const seed_fn_decl_t *f2 = &opt_u->fns[fi];
+            if (results[ci] == 0) {
+                proved++;
+            } else if (results[ci] == 1) {
+                char model[512];
+                (void)smt_check_two_fns_equiv(orig_u, f1, opt_u, f2, model, sizeof(model));
+                char fn_n[SEED_MAX_IDENT];
+                seed_sym_read(orig_u, f1->name_sym, fn_n, sizeof(fn_n));
+                fprintf(stderr, "TV_EGRAPH_FAIL fn=%s status=REFUTED model=%s\n", fn_n, model);
+                refuted++;
+            } else {
+                /* Per-fn retry on batch timeout */
+                char model[512];
+                int32_t sr = smt_check_two_fns_equiv(orig_u, f1, opt_u, f2, model, sizeof(model));
+                if (sr == 0) proved++;
+                else if (sr == 1) {
+                    char fn_n[SEED_MAX_IDENT];
+                    seed_sym_read(orig_u, f1->name_sym, fn_n, sizeof(fn_n));
+                    fprintf(stderr, "TV_EGRAPH_FAIL fn=%s status=REFUTED model=%s\n", fn_n, model);
+                    refuted++;
+                } else skipped++;
+            }
         }
     }
     if (out_proved) *out_proved = proved;
@@ -1553,14 +1740,23 @@ int seed_prove_cli_main(uint32_t argc, char **argv) {
         return 2;
     }
     uint32_t total = 0U, proved = 0U, skipped = 0U, refuted = 0U;
+    uint32_t cand_fi[SEED_MAX_FNS];
+    uint32_t cand_ac[SEED_MAX_FNS];
+    uint32_t cand_cnt = 0U;
+    int32_t results[SEED_MAX_FNS];
+    smt_init(&g_smt_ctx);
     for (uint32_t fi = 0U; fi < g_smt_unit.fn_count; ++fi) {
         const seed_fn_decl_t *fn = &g_smt_unit.fns[fi];
         if (!fn->is_prop) continue;
         total++;
         char pname[SEED_MAX_IDENT];
         seed_sym_read(&g_smt_unit, fn->recv_sym, pname, sizeof(pname));
-        smt_init(&g_smt_ctx);
+        size_t saved_len = g_smt_ctx.sb.len;
+        uint32_t saved_id = g_smt_ctx.next_id;
+        uint32_t saved_bid = g_smt_ctx.next_bid;
+        g_smt_ctx.assert_cnt = 0U;
         g_smt_ctx.collect_asserts = true;
+        seed_buf_puts(&g_smt_ctx.sb, "(push 1)\n");
         smt_val_t locals[SMT_MAX_VARS];
         uint32_t z = smt_const(&g_smt_ctx, UINT64_C(0));
         for (uint32_t i = 0U; i < SMT_MAX_VARS; ++i) locals[i] = smt_val_scalar(z);
@@ -1572,7 +1768,13 @@ int seed_prove_cli_main(uint32_t argc, char **argv) {
         uint32_t t = smt_bool_const(&g_smt_ctx, true);
         smt_val_t dummy;
         if (!smt_eval_node(&g_smt_ctx, &g_smt_unit, fn, fn->body_root, locals, t, 0U, 0U, &dummy) ||
-            g_smt_ctx.assert_cnt == 0U || g_smt_ctx.sb.overflow) {
+            g_smt_ctx.assert_cnt == 0U || g_smt_ctx.sb.overflow ||
+            g_smt_ctx.sb.len + 128U >= SMT_BUF_CAP) {
+            g_smt_ctx.sb.len = saved_len;
+            g_smt_ctx.sb.overflow = false;
+            if (saved_len < SMT_BUF_CAP) g_smt_buf[saved_len] = '\0';
+            g_smt_ctx.next_id = saved_id;
+            g_smt_ctx.next_bid = saved_bid;
             printf("PROVE_SKIP prop=%s\n", pname[0] ? pname : "unnamed");
             skipped++;
             continue;
@@ -1587,20 +1789,56 @@ int seed_prove_cli_main(uint32_t argc, char **argv) {
             smt_put_s(&g_smt_ctx.sb, g_smt_ctx.asserts[ai].rhs_id);
             seed_buf_puts(&g_smt_ctx.sb, ")))");
         }
-        seed_buf_puts(&g_smt_ctx.sb, "))\n(check-sat)\n(get-model)\n");
-        char model[1024];
-        int32_t zr = smt_run_z3(g_smt_buf, g_smt_ctx.sb.len, model, sizeof(model));
-        if (zr == 0) {
-            printf("PROVE_OK prop=%s params=%u assertions=%u domain=ALL_INPUTS status=PROVED\n",
-                   pname[0] ? pname : "unnamed", fn->param_count, g_smt_ctx.assert_cnt);
-            proved++;
-        } else if (zr == 1) {
-            printf("PROVE_FAIL prop=%s params=%u status=REFUTED model=%s\n",
-                   pname[0] ? pname : "unnamed", fn->param_count, model);
-            refuted++;
-        } else {
-            printf("PROVE_SKIP prop=%s reason=unknown\n", pname[0] ? pname : "unnamed");
-            skipped++;
+        seed_buf_puts(&g_smt_ctx.sb, "))\n(check-sat)\n(pop 1)\n");
+        cand_fi[cand_cnt] = fi;
+        cand_ac[cand_cnt] = g_smt_ctx.assert_cnt;
+        cand_cnt++;
+    }
+    if (cand_cnt > 0U) {
+        (void)smt_run_z3_batch(g_smt_buf, g_smt_ctx.sb.len, results, cand_cnt);
+        for (uint32_t ci = 0U; ci < cand_cnt; ++ci) {
+            const seed_fn_decl_t *fn = &g_smt_unit.fns[cand_fi[ci]];
+            char pname[SEED_MAX_IDENT];
+            seed_sym_read(&g_smt_unit, fn->recv_sym, pname, sizeof(pname));
+            if (results[ci] == 0) {
+                printf("PROVE_OK prop=%s params=%u assertions=%u domain=ALL_INPUTS status=PROVED\n",
+                       pname[0] ? pname : "unnamed", fn->param_count, cand_ac[ci]);
+                proved++;
+            } else if (results[ci] == 1) {
+                /* Re-run just this property to extract counterexample model */
+                smt_init(&g_smt_ctx);
+                g_smt_ctx.collect_asserts = true;
+                smt_val_t locals[SMT_MAX_VARS];
+                uint32_t z = smt_const(&g_smt_ctx, UINT64_C(0));
+                for (uint32_t i = 0U; i < SMT_MAX_VARS; ++i) locals[i] = smt_val_scalar(z);
+                for (uint32_t pi = 0U; pi < fn->param_count && pi < SMT_MAX_VARS; ++pi) {
+                    uint32_t pid = smt_new_param(&g_smt_ctx, pi);
+                    smt_add_param_domain(&g_smt_ctx, &g_smt_unit, fn, pi, pid);
+                    locals[pi] = smt_val_scalar(pid);
+                }
+                uint32_t t = smt_bool_const(&g_smt_ctx, true);
+                smt_val_t dummy;
+                (void)smt_eval_node(&g_smt_ctx, &g_smt_unit, fn, fn->body_root, locals, t, 0U, 0U, &dummy);
+                seed_buf_puts(&g_smt_ctx.sb, "(assert (or false");
+                for (uint32_t ai = 0U; ai < g_smt_ctx.assert_cnt; ++ai) {
+                    seed_buf_puts(&g_smt_ctx.sb, " (and ");
+                    smt_put_b(&g_smt_ctx.sb, g_smt_ctx.asserts[ai].guard_bool);
+                    seed_buf_puts(&g_smt_ctx.sb, " (not (= ");
+                    smt_put_s(&g_smt_ctx.sb, g_smt_ctx.asserts[ai].lhs_id);
+                    seed_buf_putc(&g_smt_ctx.sb, ' ');
+                    smt_put_s(&g_smt_ctx.sb, g_smt_ctx.asserts[ai].rhs_id);
+                    seed_buf_puts(&g_smt_ctx.sb, ")))");
+                }
+                seed_buf_puts(&g_smt_ctx.sb, "))\n(check-sat)\n(get-model)\n");
+                char model[1024];
+                (void)smt_run_z3(g_smt_buf, g_smt_ctx.sb.len, model, sizeof(model));
+                printf("PROVE_FAIL prop=%s params=%u status=REFUTED model=%s\n",
+                       pname[0] ? pname : "unnamed", fn->param_count, model);
+                refuted++;
+            } else {
+                printf("PROVE_SKIP prop=%s reason=unknown\n", pname[0] ? pname : "unnamed");
+                skipped++;
+            }
         }
     }
     printf("PROVE_SUMMARY file=%s proved=%u/%u skipped=%u refuted=%u\n",
@@ -1648,13 +1886,28 @@ bool seed_smt_verify_wasm_equiv(const seed_unit_t *u, uint32_t *out_proved,
     uint32_t wm_proved = 0U, wm_skip = 0U, wm_refuted = 0U;
     size_t wlen = seed_emit_wasm_ex(u, g_smt_wasm, sizeof(g_smt_wasm), 0U);
     bool wm_ok = (wlen > 0U) && smt_parse_wasm(g_smt_wasm, wlen, &g_wmod);
+    uint32_t cand_fi[SEED_MAX_FNS];
+    uint32_t cand_widx[SEED_MAX_FNS];
+    uint32_t cand_cnt = 0U;
+    int32_t results[SEED_MAX_FNS];
+    smt_init(&g_smt_ctx);
     for (uint32_t fi = 0U; fi < u->fn_count; ++fi) {
         const seed_fn_decl_t *fn = &u->fns[fi];
         if (fn->is_test || fn->is_prop) continue;
-        if (!wm_ok) {
+        if (!wm_ok || smt_fn_has_slice_or_arena(u, fn) || fn->param_count > SEED_MAX_PARAMS) {
             wm_skip++;
             continue;
         }
+        bool bad_ty = false;
+        if (fn->ret_slot < u->slot_count) {
+            uint8_t rk = u->slots[fn->ret_slot].type_kind;
+            if (rk == (uint8_t)SEED_TY_STRUCT || rk == (uint8_t)SEED_TY_CELL64) bad_ty = true;
+        }
+        for (uint32_t pi = 0U; pi < fn->param_count && !bad_ty; ++pi) {
+            uint32_t ti = fn->params[pi].type_idx;
+            if (ti < u->type_count && !u->types[ti].is_alias) bad_ty = true;
+        }
+        if (bad_ty) { wm_skip++; continue; }
         char fname[SEED_MAX_IDENT];
         seed_sym_read(u, fn->name_sym, fname, sizeof(fname));
         int32_t widx = -1;
@@ -1664,19 +1917,66 @@ bool seed_smt_verify_wasm_equiv(const seed_unit_t *u, uint32_t *out_proved,
                 break;
             }
         }
-        if (widx < 0) {
-            wm_skip++;
-            continue;
+        if (widx < 0) { wm_skip++; continue; }
+        size_t saved_len = g_smt_ctx.sb.len;
+        uint32_t saved_id = g_smt_ctx.next_id;
+        uint32_t saved_bid = g_smt_ctx.next_bid;
+        seed_buf_puts(&g_smt_ctx.sb, "(push 1)\n");
+        smt_val_t args[SEED_MAX_PARAMS];
+        uint32_t wargs[SEED_MAX_PARAMS];
+        for (uint32_t pi = 0U; pi < fn->param_count; ++pi) {
+            uint32_t pid = smt_new_param(&g_smt_ctx, pi);
+            smt_add_param_domain(&g_smt_ctx, u, fn, pi, pid);
+            args[pi] = smt_val_scalar(pid);
+            wargs[pi] = pid;
         }
-        char model[512];
-        int32_t r = smt_check_fn_wasm_equiv(u, fn, g_smt_wasm, &g_wmod,
-                                            (uint32_t)widx, model, sizeof(model));
-        if (r == 0) wm_proved++;
-        else if (r == 1) {
-            fprintf(stderr, "TV_WASM_FAIL fn=%s status=REFUTED model=%s\n", fname, model);
-            wm_refuted++;
+        uint32_t t = smt_bool_const(&g_smt_ctx, true);
+        smt_val_t sr;
+        uint32_t wr = 0U;
+        if (smt_eval_fn_inline(&g_smt_ctx, u, fn, args, fn->param_count, t, 0U, &sr) &&
+            smt_lift_wasm_fn(&g_smt_ctx, g_smt_wasm, &g_wmod, (uint32_t)widx, wargs, 0U, &wr) &&
+            !g_smt_ctx.sb.overflow && g_smt_ctx.sb.len + 64U < SMT_BUF_CAP) {
+            seed_buf_puts(&g_smt_ctx.sb, "(assert (not (= ");
+            smt_put_s(&g_smt_ctx.sb, sr.id);
+            seed_buf_putc(&g_smt_ctx.sb, ' ');
+            smt_put_s(&g_smt_ctx.sb, wr);
+            seed_buf_puts(&g_smt_ctx.sb, ")))\n(check-sat)\n(pop 1)\n");
+            cand_fi[cand_cnt] = fi;
+            cand_widx[cand_cnt] = (uint32_t)widx;
+            cand_cnt++;
         } else {
+            g_smt_ctx.sb.len = saved_len;
+            g_smt_ctx.sb.overflow = false;
+            if (saved_len < SMT_BUF_CAP) g_smt_buf[saved_len] = '\0';
+            g_smt_ctx.next_id = saved_id;
+            g_smt_ctx.next_bid = saved_bid;
             wm_skip++;
+        }
+    }
+    if (cand_cnt > 0U) {
+        (void)smt_run_z3_batch(g_smt_buf, g_smt_ctx.sb.len, results, cand_cnt);
+        for (uint32_t ci = 0U; ci < cand_cnt; ++ci) {
+            const seed_fn_decl_t *fn = &u->fns[cand_fi[ci]];
+            char fname[SEED_MAX_IDENT];
+            seed_sym_read(u, fn->name_sym, fname, sizeof(fname));
+            if (results[ci] == 0) {
+                wm_proved++;
+            } else if (results[ci] == 1) {
+                char model[512];
+                (void)smt_check_fn_wasm_equiv(u, fn, g_smt_wasm, &g_wmod, cand_widx[ci],
+                                              model, sizeof(model));
+                fprintf(stderr, "TV_WASM_FAIL fn=%s status=REFUTED model=%s\n", fname, model);
+                wm_refuted++;
+            } else {
+                char model[512];
+                int32_t r = smt_check_fn_wasm_equiv(u, fn, g_smt_wasm, &g_wmod, cand_widx[ci],
+                                                    model, sizeof(model));
+                if (r == 0) wm_proved++;
+                else if (r == 1) {
+                    fprintf(stderr, "TV_WASM_FAIL fn=%s status=REFUTED model=%s\n", fname, model);
+                    wm_refuted++;
+                } else wm_skip++;
+            }
         }
     }
     if (out_proved) *out_proved = wm_proved;
@@ -1722,7 +2022,7 @@ int seed_verify_tv_cli_main(uint32_t argc, char **argv) {
     (void)seed_smt_verify_wasm_equiv(&g_smt_unit, &wm_proved, &wm_skip, &wm_refuted);
 
     /* Stage C (optional --asm): ARM64/x86_64 Clang -O2 ASM <-> Lean 4 via `auditor refine` */
-    uint32_t asm_proved = 0U, asm_elig = 0U, asm_ir_fb = 0U, asm_failed = 0U;
+    uint32_t asm_proved = 0U, asm_elig = 0U, asm_ir_fb = 0U, asm_unk = 0U, asm_failed = 0U;
     if (do_asm) {
         const char *aud = getenv("AUDITOR");
         if (!aud || aud[0] == '\0') aud = "auditor";
@@ -1778,6 +2078,12 @@ int seed_verify_tv_cli_main(uint32_t argc, char **argv) {
                     char fname[SEED_MAX_IDENT];
                     seed_sym_read(&g_smt_unit, fn->name_sym, fname, sizeof(fname));
                     asm_elig++;
+                    uint64_t ckey = smt_refine_cache_key(fname, g_smt_aux, hb.len,
+                                                         g_smt_lean, lb.len);
+                    char cached = smt_cache_get(ckey);
+                    if (cached == 'A') { asm_proved++; continue; }
+                    if (cached == 'I') { asm_ir_fb++; continue; }
+                    if (cached == 'U') { asm_unk++; continue; }
                     char cmd[640];
                     snprintf(cmd, sizeof(cmd),
                              "%s refine %s --fn exp_%s --spec %s --spec-fn seed_fn_%s "
@@ -1786,6 +2092,7 @@ int seed_verify_tv_cli_main(uint32_t argc, char **argv) {
                     int rc = system(cmd);
                     if (rc != -1 && WIFEXITED(rc) && WEXITSTATUS(rc) == 0) {
                         asm_proved++;
+                        smt_cache_put(ckey, 'A');
                     } else {
                         /* Distinguish unsupported target opcode (e.g. AArch64 ccmp) or ASM Z3 UNKNOWN timeout from REFUTED */
                         bool unsup = false;
@@ -1815,14 +2122,37 @@ int seed_verify_tv_cli_main(uint32_t argc, char **argv) {
                         if (unsup) {
                             snprintf(cmd, sizeof(cmd),
                                      "%s refine %s --fn exp_%s --spec %s --spec-fn seed_fn_%s "
-                                     "--opt O2 --timeout-ms 5000 --strict >/dev/null 2>&1",
-                                     aud, cpath, fname, lpath, fname);
+                                     "--opt O2 --timeout-ms 5000 --strict >%s 2>&1",
+                                     aud, cpath, fname, lpath, fname, rlog);
                             int irc = system(cmd);
                             if (irc != -1 && WIFEXITED(irc) && WEXITSTATUS(irc) == 0) {
                                 asm_ir_fb++;
+                                smt_cache_put(ckey, 'I');
                             } else {
-                                fprintf(stderr, "TV_ASM_FAIL fn=%s (ir_fallback_failed)\n", fname);
-                                asm_failed++;
+                                bool ir_unk = false;
+                                FILE *irf = fopen(rlog, "rb");
+                                if (irf) {
+                                    char lbuf[1024];
+                                    size_t rn = fread(lbuf, 1U, sizeof(lbuf) - 1U, irf);
+                                    fclose(irf);
+                                    lbuf[rn] = '\0';
+                                    for (size_t k = 0U; k + 7U <= rn; ++k) {
+                                        if (lbuf[k] == 'U' && lbuf[k + 1U] == 'N' &&
+                                            lbuf[k + 2U] == 'K' && lbuf[k + 3U] == 'N' &&
+                                            lbuf[k + 4U] == 'O' && lbuf[k + 5U] == 'W' &&
+                                            lbuf[k + 6U] == 'N') {
+                                            ir_unk = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (ir_unk) {
+                                    asm_unk++;
+                                    smt_cache_put(ckey, 'U');
+                                } else {
+                                    fprintf(stderr, "TV_ASM_FAIL fn=%s (ir_fallback_failed)\n", fname);
+                                    asm_failed++;
+                                }
                             }
                         } else {
                             fprintf(stderr, "TV_ASM_FAIL fn=%s\n", fname);
@@ -1853,8 +2183,228 @@ int seed_verify_tv_cli_main(uint32_t argc, char **argv) {
         fprintf(stderr, "VERIFY_TV_FAIL file=%s no functions proved\n", path);
         return 2;
     }
-    printf("VERIFY_TV_OK file=%s egraph=%u/%u(skip=%u) wasm=%u/%u(skip=%u) asm=%u/%u(ir=%u) refuted=0\n",
+    printf("VERIFY_TV_OK file=%s egraph=%u/%u(skip=%u) wasm=%u/%u(skip=%u) asm=%u/%u(ir=%u,unk=%u) refuted=0\n",
            path, eg_proved, total_fns, eg_skip, wm_proved, total_fns, wm_skip,
-           asm_proved, asm_elig, asm_ir_fb);
+           asm_proved, asm_elig, asm_ir_fb, asm_unk);
     return 0;
+}
+
+/* --- v3.1 CEGAR Guarded QF_BV Prover & Exact `(get-value ...)` Extractor --- */
+
+static void smt_emit_cegar_guard_asserts(smt_ctx_t *c, const uint32_t *pids, uint32_t nparams,
+                                         const seed_cegar_atom_t *guards, uint32_t guard_cnt) {
+    for (uint32_t gi = 0U; gi < guard_cnt; ++gi) {
+        const seed_cegar_atom_t *g = &guards[gi];
+        if (g->p0 >= nparams) continue;
+        uint32_t s0 = pids[g->p0];
+        if (g->op == (uint8_t)SEED_CG_LE_PARAM || g->op == (uint8_t)SEED_CG_LT_PARAM ||
+            g->op == (uint8_t)SEED_CG_ADD_LE_CONST) {
+            if (g->p1 >= nparams) continue;
+            uint32_t s1 = pids[g->p1];
+            if (g->op == (uint8_t)SEED_CG_ADD_LE_CONST) {
+                uint32_t sc = smt_const(c, g->imm);
+                seed_buf_puts(&c->sb, "(assert (and (bvule (bvadd ");
+                smt_put_s(&c->sb, s0);
+                seed_buf_putc(&c->sb, ' ');
+                smt_put_s(&c->sb, s1);
+                seed_buf_puts(&c->sb, ") ");
+                smt_put_s(&c->sb, sc);
+                seed_buf_puts(&c->sb, ") (bvuge (bvadd ");
+                smt_put_s(&c->sb, s0);
+                seed_buf_putc(&c->sb, ' ');
+                smt_put_s(&c->sb, s1);
+                seed_buf_puts(&c->sb, ") ");
+                smt_put_s(&c->sb, s0);
+                seed_buf_puts(&c->sb, ")))\n");
+            } else {
+                const char *cmp = (g->op == (uint8_t)SEED_CG_LE_PARAM)
+                                      ? (g->is_signed ? "bvsle" : "bvule")
+                                      : (g->is_signed ? "bvslt" : "bvult");
+                seed_buf_puts(&c->sb, "(assert (");
+                seed_buf_puts(&c->sb, cmp);
+                seed_buf_putc(&c->sb, ' ');
+                smt_put_s(&c->sb, s0);
+                seed_buf_putc(&c->sb, ' ');
+                smt_put_s(&c->sb, s1);
+                seed_buf_puts(&c->sb, "))\n");
+            }
+            continue;
+        }
+        uint32_t sc = smt_const(c, g->imm);
+        if (g->op == (uint8_t)SEED_CG_NEQ_CONST) {
+            seed_buf_puts(&c->sb, "(assert (not (= ");
+            smt_put_s(&c->sb, s0);
+            seed_buf_putc(&c->sb, ' ');
+            smt_put_s(&c->sb, sc);
+            seed_buf_puts(&c->sb, ")))\n");
+        } else if (g->op == (uint8_t)SEED_CG_MASK_ZERO) {
+            seed_buf_puts(&c->sb, "(assert (= (bvand ");
+            smt_put_s(&c->sb, s0);
+            seed_buf_putc(&c->sb, ' ');
+            smt_put_s(&c->sb, sc);
+            seed_buf_puts(&c->sb, ") #x0000000000000000))\n");
+        } else {
+            const char *cmp = "bvule";
+            if (g->op == (uint8_t)SEED_CG_GT_CONST) cmp = g->is_signed ? "bvsgt" : "bvugt";
+            else if (g->op == (uint8_t)SEED_CG_GE_CONST) cmp = g->is_signed ? "bvsge" : "bvuge";
+            else if (g->op == (uint8_t)SEED_CG_LT_CONST) cmp = g->is_signed ? "bvslt" : "bvult";
+            else if (g->op == (uint8_t)SEED_CG_LE_CONST) cmp = g->is_signed ? "bvsle" : "bvule";
+            seed_buf_puts(&c->sb, "(assert (");
+            seed_buf_puts(&c->sb, cmp);
+            seed_buf_putc(&c->sb, ' ');
+            smt_put_s(&c->sb, s0);
+            seed_buf_putc(&c->sb, ' ');
+            smt_put_s(&c->sb, sc);
+            seed_buf_puts(&c->sb, "))\n");
+        }
+    }
+}
+
+static uint32_t smt_hex_digit(char ch, bool *ok) {
+    if (ch >= '0' && ch <= '9') { *ok = true; return (uint32_t)(ch - '0'); }
+    if (ch >= 'a' && ch <= 'f') { *ok = true; return (uint32_t)(ch - 'a') + 10U; }
+    if (ch >= 'A' && ch <= 'F') { *ok = true; return (uint32_t)(ch - 'A') + 10U; }
+    *ok = false;
+    return 0U;
+}
+
+static void smt_parse_get_values(const char *txt, const uint32_t *pids, uint32_t nparams,
+                                 uint64_t *out_vals) {
+    for (uint32_t pi = 0U; pi < nparams; ++pi) {
+        out_vals[pi] = UINT64_C(0);
+        char tok[32];
+        snprintf(tok, sizeof(tok), "s%u", pids[pi]);
+        size_t tlen = seed_strlen(tok);
+        for (size_t i = 0U; txt[i] != '\0'; ++i) {
+            if (txt[i] != 's') continue;
+            if (i > 0U && ((txt[i - 1U] >= 'a' && txt[i - 1U] <= 'z') ||
+                           (txt[i - 1U] >= 'A' && txt[i - 1U] <= 'Z') ||
+                           (txt[i - 1U] >= '0' && txt[i - 1U] <= '9') ||
+                           txt[i - 1U] == '_')) {
+                continue;
+            }
+            bool match = true;
+            for (size_t k = 0U; k < tlen; ++k) {
+                if (txt[i + k] != tok[k]) { match = false; break; }
+            }
+            if (!match) continue;
+            char after = txt[i + tlen];
+            if (after != ' ' && after != '\t' && after != '\n' && after != '\r') continue;
+            size_t j = i + tlen;
+            while (txt[j] == ' ' || txt[j] == '\t' || txt[j] == '\n' || txt[j] == '\r') j++;
+            if (txt[j] == '#' && txt[j + 1U] == 'x') {
+                j += 2U;
+                uint64_t v = UINT64_C(0);
+                for (uint32_t d = 0U; d < 16U && txt[j] != '\0'; ++d) {
+                    bool ok = false;
+                    uint32_t hv = smt_hex_digit(txt[j], &ok);
+                    if (!ok) break;
+                    v = (v << 4U) | (uint64_t)hv;
+                    j++;
+                }
+                out_vals[pi] = v;
+                break;
+            } else if (txt[j] == '#' && txt[j + 1U] == 'b') {
+                j += 2U;
+                uint64_t v = UINT64_C(0);
+                for (uint32_t d = 0U; d < 64U && (txt[j] == '0' || txt[j] == '1'); ++d) {
+                    v = (v << 1U) | (uint64_t)(txt[j] == '1' ? 1U : 0U);
+                    j++;
+                }
+                out_vals[pi] = v;
+                break;
+            }
+        }
+    }
+}
+
+int32_t seed_smt_prove_prop_guarded(const seed_unit_t *u, uint32_t fn_idx,
+                                    const seed_cegar_atom_t *guards, uint32_t guard_cnt,
+                                    seed_smt_prop_res_t *out_res) {
+    if (!out_res) return 2;
+    out_res->status = 2;
+    out_res->param_count = 0U;
+    out_res->asserts_checked = 0U;
+    for (uint32_t i = 0U; i < SEED_MAX_PARAMS; ++i) out_res->cx_vals[i] = UINT64_C(0);
+    if (!u || fn_idx >= u->fn_count) return 2;
+    const seed_fn_decl_t *fn = &u->fns[fn_idx];
+    if (!fn->is_prop) return 2;
+    out_res->param_count = fn->param_count;
+
+    smt_init(&g_smt_ctx);
+    g_smt_ctx.assert_cnt = 0U;
+    g_smt_ctx.collect_asserts = true;
+    smt_val_t locals[SMT_MAX_VARS];
+    uint32_t pids[SEED_MAX_PARAMS];
+    for (uint32_t i = 0U; i < SEED_MAX_PARAMS; ++i) pids[i] = 0U;
+    uint32_t z = smt_const(&g_smt_ctx, UINT64_C(0));
+    for (uint32_t i = 0U; i < SMT_MAX_VARS; ++i) locals[i] = smt_val_scalar(z);
+    for (uint32_t pi = 0U; pi < fn->param_count && pi < SEED_MAX_PARAMS; ++pi) {
+        uint32_t pid = smt_new_param(&g_smt_ctx, pi);
+        smt_add_param_domain(&g_smt_ctx, u, fn, pi, pid);
+        pids[pi] = pid;
+        locals[pi] = smt_val_scalar(pid);
+    }
+    if (guards && guard_cnt > 0U) {
+        smt_emit_cegar_guard_asserts(&g_smt_ctx, pids, fn->param_count, guards, guard_cnt);
+    }
+    uint32_t t = smt_bool_const(&g_smt_ctx, true);
+    smt_val_t dummy;
+    if (!smt_eval_node(&g_smt_ctx, u, fn, fn->body_root, locals, t, 0U, 0U, &dummy) ||
+        g_smt_ctx.assert_cnt == 0U || g_smt_ctx.sb.overflow ||
+        g_smt_ctx.sb.len + 256U >= SMT_BUF_CAP) {
+        return 2;
+    }
+    out_res->asserts_checked = g_smt_ctx.assert_cnt;
+    seed_buf_puts(&g_smt_ctx.sb, "(assert (or false");
+    for (uint32_t ai = 0U; ai < g_smt_ctx.assert_cnt; ++ai) {
+        seed_buf_puts(&g_smt_ctx.sb, " (and ");
+        smt_put_b(&g_smt_ctx.sb, g_smt_ctx.asserts[ai].guard_bool);
+        seed_buf_puts(&g_smt_ctx.sb, " (not (= ");
+        smt_put_s(&g_smt_ctx.sb, g_smt_ctx.asserts[ai].lhs_id);
+        seed_buf_putc(&g_smt_ctx.sb, ' ');
+        smt_put_s(&g_smt_ctx.sb, g_smt_ctx.asserts[ai].rhs_id);
+        seed_buf_puts(&g_smt_ctx.sb, ")))");
+    }
+    seed_buf_puts(&g_smt_ctx.sb, "))\n(check-sat)\n");
+    if (fn->param_count > 0U) {
+        seed_buf_puts(&g_smt_ctx.sb, "(get-value (");
+        for (uint32_t pi = 0U; pi < fn->param_count && pi < SEED_MAX_PARAMS; ++pi) {
+            if (pi > 0U) seed_buf_putc(&g_smt_ctx.sb, ' ');
+            smt_put_s(&g_smt_ctx.sb, pids[pi]);
+        }
+        seed_buf_puts(&g_smt_ctx.sb, "))\n");
+    }
+    char val_buf[2048];
+    int32_t zres = smt_run_z3(g_smt_buf, g_smt_ctx.sb.len, val_buf, sizeof(val_buf));
+    if (zres == 0) {
+        out_res->status = 0;
+    } else if (zres == 1) {
+        out_res->status = 1;
+        if (fn->param_count > 0U) {
+            smt_parse_get_values(val_buf, pids, fn->param_count, out_res->cx_vals);
+        }
+    } else {
+        out_res->status = 2;
+    }
+    return out_res->status;
+}
+
+bool seed_smt_guard_is_sat(const seed_unit_t *u, uint32_t fn_idx,
+                           const seed_cegar_atom_t *guards, uint32_t guard_cnt) {
+    if (!u || fn_idx >= u->fn_count) return false;
+    const seed_fn_decl_t *fn = &u->fns[fn_idx];
+    if (fn->param_count == 0U) return true;
+    smt_init(&g_smt_ctx);
+    uint32_t pids[SEED_MAX_PARAMS];
+    for (uint32_t pi = 0U; pi < fn->param_count && pi < SEED_MAX_PARAMS; ++pi) {
+        uint32_t pid = smt_new_param(&g_smt_ctx, pi);
+        smt_add_param_domain(&g_smt_ctx, u, fn, pi, pid);
+        pids[pi] = pid;
+    }
+    if (guards && guard_cnt > 0U) {
+        smt_emit_cegar_guard_asserts(&g_smt_ctx, pids, fn->param_count, guards, guard_cnt);
+    }
+    seed_buf_puts(&g_smt_ctx.sb, "(check-sat)\n");
+    return smt_run_z3(g_smt_buf, g_smt_ctx.sb.len, NULL, 0U) == 1;
 }

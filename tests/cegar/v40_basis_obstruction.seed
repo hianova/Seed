@@ -1,0 +1,26 @@
+namespace v40_basis_obstruction
+
+// Deliberate basis-obstruction benchmarks for Pillar 5 (`seed basis`).
+// Placed under tests/cegar/ because they are intentionally unguarded inputs.
+
+// 1. XOR-parity invariant: no single-axis interval box on (x, y) can separate
+//    ((x ^ y) & 1) == 0 without dropping valid witnesses like (0,0)/(1,1).
+property "xor_parity_coupled" (x: u64, y: u64) {
+    assert_eq((x ^ y) & 1, 0)
+}
+
+// 2. Diagonal sum invariant: no axis-aligned box separates x + y <= 16
+//    without dropping valid corners (16,0)/(0,16) or admitting (16,16).
+property "diagonal_sum_coupled" (x: u64, y: u64) {
+    let s = x wrap+ y
+    assert_eq(select((s <= 16) && (s >= x), 1, 0), 1)
+}
+
+// 3. Bounded quadratic norm invariant: x^2 + y^2 <= 16 requires a lifted
+//    non-linear feature with wrap-safe axis bounds.
+property "bounded_norm_coupled" (x: u64, y: u64) {
+    let nx = x wrap* x
+    let ny = y wrap* y
+    let r2 = nx wrap+ ny
+    assert_eq(select((x <= 4) && (y <= 4) && (r2 <= 16), 1, 0), 1)
+}

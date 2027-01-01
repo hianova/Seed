@@ -1,0 +1,232 @@
+namespace std_core_galois
+
+// Layer-2 Native Galois Extension Rings (Zero FP, Zero Div, Zero Observe):
+//   1. QuadInt   = Z[sqrt(D)] (covers Z[i], Z[sqrt(2)], Z[sqrt(3)], Z[sqrt(5)])
+//   2. GoldenInt = Z[phi]     (phi^2 = phi + 1, exact Fibonacci/icosahedral ring)
+//   3. Cyclo8    = Z[zeta_8]  = Z[x]/(x^4 + 1) (exact 45-degree drift-free rotation)
+
+pub struct QuadInt {
+    re: i64,
+    im: i64,
+}
+
+pub struct GoldenInt {
+    a: i64,
+    b: i64,
+}
+
+pub struct Cyclo8 {
+    c0: i64,
+    c1: i64,
+    c2: i64,
+    c3: i64,
+}
+
+// --- 1. Quadratic Integer Ring Z[sqrt(D)] ---
+
+pub fn quad_add(x: QuadInt, y: QuadInt) -> QuadInt {
+    QuadInt { re: x.re wrap+ y.re, im: x.im wrap+ y.im }
+}
+
+pub fn quad_sub(x: QuadInt, y: QuadInt) -> QuadInt {
+    QuadInt { re: x.re wrap- y.re, im: x.im wrap- y.im }
+}
+
+pub fn quad_mul(x: QuadInt, y: QuadInt, d: i64) -> QuadInt {
+    let r = (x.re wrap* y.re) wrap+ ((d wrap* x.im) wrap* y.im)
+    let m = (x.re wrap* y.im) wrap+ (x.im wrap* y.re)
+    QuadInt { re: r, im: m }
+}
+
+// Galois automorphism sigma(a + b*sqrt(D)) = a - b*sqrt(D)
+pub fn quad_conj(x: QuadInt) -> QuadInt {
+    QuadInt { re: x.re, im: 0 wrap- x.im }
+}
+
+// Exact Galois trace Tr(x) = x + sigma(x) = 2*re (lands strictly in Z)
+pub fn quad_trace(x: QuadInt) -> i64 {
+    x.re wrap+ x.re
+}
+
+// Exact Galois norm N(x) = x * sigma(x) = re^2 - D*im^2 (eliminates sqrt(D) completely)
+pub fn quad_norm(x: QuadInt, d: i64) -> i64 {
+    (x.re wrap* x.re) wrap- (d wrap* (x.im wrap* x.im))
+}
+
+// Pell unit step on Z[sqrt(2)]: multiply by (1 + sqrt(2)), norm flips by exactly -1
+pub fn pell_step_sqrt2(u: QuadInt) -> QuadInt {
+    let unit = QuadInt { re: 1, im: 1 }
+    quad_mul(u, unit, 2)
+}
+
+// Exact inverse Pell step on Z[sqrt(2)]: multiply by (-1 + sqrt(2))
+pub fn pell_inv_sqrt2(u: QuadInt) -> QuadInt {
+    let inv = QuadInt { re: -1, im: 1 }
+    quad_mul(u, inv, 2)
+}
+
+// --- 2. Golden Ring Z[phi], phi^2 = phi + 1 ---
+
+pub fn golden_add(x: GoldenInt, y: GoldenInt) -> GoldenInt {
+    GoldenInt { a: x.a wrap+ y.a, b: x.b wrap+ y.b }
+}
+
+pub fn golden_mul(x: GoldenInt, y: GoldenInt) -> GoldenInt {
+    let ac = x.a wrap* y.a
+    let bd = x.b wrap* y.b
+    let cross = (x.a wrap* y.b) wrap+ (x.b wrap* y.a)
+    GoldenInt { a: ac wrap+ bd, b: cross wrap+ bd }
+}
+
+// Galois conjugate sigma(phi) = 1 - phi => (a + b*phi) -> (a + b) - b*phi
+pub fn golden_conj(x: GoldenInt) -> GoldenInt {
+    GoldenInt { a: x.a wrap+ x.b, b: 0 wrap- x.b }
+}
+
+// Exact golden norm N(a + b*phi) = a^2 + a*b - b^2 in Z
+pub fn golden_norm(x: GoldenInt) -> i64 {
+    ((x.a wrap* x.a) wrap+ (x.a wrap* x.b)) wrap- (x.b wrap* x.b)
+}
+
+pub fn golden_fib_step(x: GoldenInt) -> GoldenInt {
+    let phi = GoldenInt { a: 0, b: 1 }
+    golden_mul(x, phi)
+}
+
+// --- 3. 8th Cyclotomic Ring Z[zeta_8] = Z[x]/(x^4 + 1) ---
+
+pub fn cyclo8_add(x: Cyclo8, y: Cyclo8) -> Cyclo8 {
+    Cyclo8 {
+        c0: x.c0 wrap+ y.c0,
+        c1: x.c1 wrap+ y.c1,
+        c2: x.c2 wrap+ y.c2,
+        c3: x.c3 wrap+ y.c3,
+    }
+}
+
+pub fn cyclo8_sub(x: Cyclo8, y: Cyclo8) -> Cyclo8 {
+    Cyclo8 {
+        c0: x.c0 wrap- y.c0,
+        c1: x.c1 wrap- y.c1,
+        c2: x.c2 wrap- y.c2,
+        c3: x.c3 wrap- y.c3,
+    }
+}
+
+// Exact drift-free 45-degree rotation: multiply by zeta_8 (zeta_8^4 = -1)
+pub fn cyclo8_mul_zeta(x: Cyclo8) -> Cyclo8 {
+    Cyclo8 {
+        c0: 0 wrap- x.c3,
+        c1: x.c0,
+        c2: x.c1,
+        c3: x.c2,
+    }
+}
+
+pub fn cyclo8_mul(x: Cyclo8, y: Cyclo8) -> Cyclo8 {
+    let r0 = (((x.c0 wrap* y.c0) wrap- (x.c1 wrap* y.c3)) wrap- (x.c2 wrap* y.c2)) wrap- (x.c3 wrap* y.c1)
+    let r1 = (((x.c0 wrap* y.c1) wrap+ (x.c1 wrap* y.c0)) wrap- (x.c2 wrap* y.c3)) wrap- (x.c3 wrap* y.c2)
+    let r2 = (((x.c0 wrap* y.c2) wrap+ (x.c1 wrap* y.c1)) wrap+ (x.c2 wrap* y.c0)) wrap- (x.c3 wrap* y.c3)
+    let r3 = (((x.c0 wrap* y.c3) wrap+ (x.c1 wrap* y.c2)) wrap+ (x.c2 wrap* y.c1)) wrap+ (x.c3 wrap* y.c0)
+    Cyclo8 { c0: r0, c1: r1, c2: r2, c3: r3 }
+}
+
+// Complex conjugation zeta_8 -> zeta_8^{-1} = -zeta_8^3
+pub fn cyclo8_conj(x: Cyclo8) -> Cyclo8 {
+    Cyclo8 {
+        c0: x.c0,
+        c1: 0 wrap- x.c3,
+        c2: 0 wrap- x.c2,
+        c3: 0 wrap- x.c1,
+    }
+}
+
+// 8 consecutive 45-degree rotations return exactly to origin (0 FP, 0 drift)
+pub fn cyclo8_rot8(x: Cyclo8) -> Cyclo8 {
+    let r1 = cyclo8_mul_zeta(x)
+    let r2 = cyclo8_mul_zeta(r1)
+    let r3 = cyclo8_mul_zeta(r2)
+    let r4 = cyclo8_mul_zeta(r3)
+    let r5 = cyclo8_mul_zeta(r4)
+    let r6 = cyclo8_mul_zeta(r5)
+    let r7 = cyclo8_mul_zeta(r6)
+    cyclo8_mul_zeta(r7)
+}
+
+pub fn quad_roundtrip_diff(re: i64, im: i64) -> i64 {
+    let u = QuadInt { re: re, im: im }
+    let v = pell_inv_sqrt2(pell_step_sqrt2(u))
+    (v.re wrap- u.re) ^ (v.im wrap- u.im)
+}
+
+pub fn cyclo8_rot8_diff(c0: i64, c1: i64, c2: i64, c3: i64) -> i64 {
+    let x = Cyclo8 { c0: c0, c1: c1, c2: c2, c3: c3 }
+    let y = cyclo8_rot8(x)
+    ((y.c0 wrap- x.c0) | (y.c1 wrap- x.c1)) | ((y.c2 wrap- x.c2) | (y.c3 wrap- x.c3))
+}
+
+// --- Built-in Unit Tests ---
+
+test "galois_rings_exact" {
+    let p0 = QuadInt { re: 1, im: 0 }
+    let p1 = pell_step_sqrt2(p0)
+    let p2 = pell_step_sqrt2(p1)
+    let p3 = pell_step_sqrt2(p2)
+    assert_eq(p1.re, 1)
+    assert_eq(p1.im, 1)
+    assert_eq(quad_norm(p1, 2), -1)
+    assert_eq(quad_norm(p2, 2), 1)
+    assert_eq(quad_norm(p3, 2), -1)
+    assert_eq(quad_roundtrip_diff(7, -13), 0)
+    assert_eq(quad_trace(p3), 14)
+
+    let phi = GoldenInt { a: 0, b: 1 }
+    let g2 = golden_fib_step(phi)
+    let g3 = golden_fib_step(g2)
+    let g4 = golden_fib_step(g3)
+    assert_eq(g4.a, 2)
+    assert_eq(g4.b, 3)
+    assert_eq(golden_norm(phi), -1)
+    assert_eq(golden_norm(g4), 1)
+
+    assert_eq(cyclo8_rot8_diff(11, -23, 37, -5), 0)
+}
+
+// --- Universal QF_BV Properties (Proved over ALL 2^(64k) inputs) ---
+
+property "quad_conj_involutive" (re: i64, im: i64) {
+    let x = QuadInt { re: re, im: im }
+    let y = quad_conj(quad_conj(x))
+    assert_eq(y.re, x.re)
+    assert_eq(y.im, x.im)
+}
+
+property "quad_conj_mul_hom" (a0: i64, a1: i64, b0: i64, b1: i64, d: i64) {
+    let x = QuadInt { re: a0, im: a1 }
+    let y = QuadInt { re: b0, im: b1 }
+    let lhs = quad_conj(quad_mul(x, y, d))
+    let rhs = quad_mul(quad_conj(x), quad_conj(y), d)
+    assert_eq(lhs.re, rhs.re)
+    assert_eq(lhs.im, rhs.im)
+}
+
+property "quad_norm_multiplicative" (a0: i64, a1: i64, b0: i64, b1: i64, d: i64) {
+    let x = QuadInt { re: a0, im: a1 }
+    let y = QuadInt { re: b0, im: b1 }
+    assert_eq(quad_norm(quad_mul(x, y, d), d), quad_norm(x, d) wrap* quad_norm(y, d))
+}
+
+property "pell_sqrt2_roundtrip" (re: i64, im: i64) {
+    assert_eq(quad_roundtrip_diff(re, im), 0)
+}
+
+property "golden_conj_involutive" (a: i64, b: i64) {
+    let x = GoldenInt { a: a, b: b }
+    let y = golden_conj(golden_conj(x))
+    assert_eq(y.a, x.a)
+    assert_eq(y.b, x.b)
+}
+
+property "cyclo8_rot8_identity" (c0: i64, c1: i64, c2: i64, c3: i64) {
+    assert_eq(cyclo8_rot8_diff(c0, c1, c2, c3), 0)
+}

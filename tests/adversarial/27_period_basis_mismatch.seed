@@ -1,0 +1,5 @@
+namespace adv27_period_basis_mismatch
+
+pub fn bad_add(a: Period<i64, -24, 1, 0, 0>, b: Period<i64, -24, 0, 1, 0>) -> i64 {
+    a wrap+ b
+}

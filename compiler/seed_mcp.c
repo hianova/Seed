@@ -1221,6 +1221,58 @@ static bool mcp_tool_seed_vcs_merge(const char *args, size_t alen, seed_buf_t *o
     return true;
 }
 
+static bool mcp_tool_seed_cegar_guard(const char *args, size_t alen, seed_buf_t *out,
+                                      bool *is_err) {
+    size_t plen = 0U;
+    if (!mcp_json_get_str(args, alen, "path", g_mcp_arg_path, sizeof(g_mcp_arg_path), &plen) ||
+        plen == 0U) {
+        seed_buf_puts(out, "E0105 mcp:0 missing required argument `path`\n");
+        *is_err = true;
+        return false;
+    }
+    const char *prop = NULL;
+    size_t prlen = 0U;
+    if (mcp_json_get_str(args, alen, "prop", g_mcp_arg_change, sizeof(g_mcp_arg_change), &prlen) &&
+        prlen > 0U) {
+        prop = g_mcp_arg_change;
+    }
+    uint32_t max_rounds = 8U;
+    uint64_t rval = UINT64_C(8);
+    if (mcp_json_get_u64(args, alen, "max_rounds", &rval) && rval >= UINT64_C(1) &&
+        rval <= UINT64_C(8)) {
+        max_rounds = (uint32_t)rval;
+    }
+    int rc = seed_cegar_guard_to_buf(g_mcp_arg_path, prop, max_rounds, NULL, NULL, out);
+    *is_err = (rc != 0);
+    return true;
+}
+
+static bool mcp_tool_seed_cegar_lean(const char *args, size_t alen, seed_buf_t *out,
+                                     bool *is_err) {
+    size_t clen = 0U, dlen = 0U;
+    if (!mcp_json_get_str(args, alen, "challenge_path", g_mcp_arg_path, sizeof(g_mcp_arg_path),
+                          &clen) ||
+        clen == 0U ||
+        !mcp_json_get_str(args, alen, "candidate_path", g_mcp_arg_path_b,
+                          sizeof(g_mcp_arg_path_b), &dlen) ||
+        dlen == 0U) {
+        seed_buf_puts(out,
+                      "E0105 mcp:0 missing required `challenge_path` or `candidate_path`\n");
+        *is_err = true;
+        return false;
+    }
+    const char *seed_path = NULL;
+    size_t slen = 0U;
+    if (mcp_json_get_str(args, alen, "seed_path", g_mcp_arg_dir, sizeof(g_mcp_arg_dir), &slen) &&
+        slen > 0U) {
+        seed_path = g_mcp_arg_dir;
+    }
+    int rc = seed_cegar_lean_to_buf(g_mcp_arg_path, g_mcp_arg_path_b, seed_path, UINT64_C(2500),
+                                    out);
+    *is_err = (rc != 0);
+    return true;
+}
+
 static void mcp_emit_response_prefix(seed_buf_t *resp, const char *id_raw) {
     seed_buf_puts(resp, "{\"jsonrpc\":\"2.0\",\"id\":");
     seed_buf_puts(resp, (id_raw && id_raw[0] != '\0') ? id_raw : "null");
@@ -1307,7 +1359,19 @@ static void mcp_emit_tools_list(seed_buf_t *resp, const char *id_raw) {
         "\"description\":\"Optimize a Seed program via bounded zero-heap SDAG E-Graph (MDL x Phase) and emit Lean 4 equiv cert\","
         "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
         "\"path\":{\"type\":\"string\"},\"out\":{\"type\":\"string\"},"
-        "\"lean_cert\":{\"type\":\"string\"}},\"required\":[\"path\",\"out\"]}}");
+        "\"lean_cert\":{\"type\":\"string\"}},\"required\":[\"path\",\"out\"]}},");
+    seed_buf_puts(resp,
+        "{\"name\":\"seed_cegar_guard\","
+        "\"description\":\"Synthesize minimal-MDL precondition guards via zero-heap bitmask CEGAR + exact Z3 QF_BV scars\","
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+        "\"path\":{\"type\":\"string\"},\"prop\":{\"type\":\"string\"},"
+        "\"max_rounds\":{\"type\":\"number\"}},\"required\":[\"path\"]}},");
+    seed_buf_puts(resp,
+        "{\"name\":\"seed_cegar_lean\","
+        "\"description\":\"Verify a Lean 4 proof against Anti-Lobotomy challenge signature lock, optional twin .seed QF_BV refutation, and Lean typechecker\","
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+        "\"challenge_path\":{\"type\":\"string\"},\"candidate_path\":{\"type\":\"string\"},"
+        "\"seed_path\":{\"type\":\"string\"}},\"required\":[\"challenge_path\",\"candidate_path\"]}}");
     seed_buf_puts(resp, "]}}\n");
 }
 
@@ -1356,7 +1420,7 @@ static void mcp_handle_line(const char *line, size_t len) {
         seed_buf_puts(&resp,
             ",\"result\":{\"protocolVersion\":\"2024-11-05\","
             "\"capabilities\":{\"tools\":{}},"
-            "\"serverInfo\":{\"name\":\"seed-mcp\",\"version\":\"2.0.0\"}}}\n");
+            "\"serverInfo\":{\"name\":\"seed-mcp\",\"version\":\"3.1.0\"}}}\n");
         fputs(g_mcp_resp, stdout);
         fflush(stdout);
         return;
@@ -1435,6 +1499,10 @@ static void mcp_handle_line(const char *line, size_t len) {
             (void)mcp_tool_seed_synth(args, alen, &txt, &is_err);
         } else if (seed_streq(g_mcp_tool, "seed_opt")) {
             (void)mcp_tool_seed_opt(args, alen, &txt, &is_err);
+        } else if (seed_streq(g_mcp_tool, "seed_cegar_guard")) {
+            (void)mcp_tool_seed_cegar_guard(args, alen, &txt, &is_err);
+        } else if (seed_streq(g_mcp_tool, "seed_cegar_lean")) {
+            (void)mcp_tool_seed_cegar_lean(args, alen, &txt, &is_err);
         } else {
             known = false;
         }

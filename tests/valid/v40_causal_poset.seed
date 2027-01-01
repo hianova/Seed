@@ -1,0 +1,54 @@
+namespace v40_causal_poset
+
+// Four independent Galois/Walsh lanes executing in parallel wavefront strata
+// with zero cross-lane data dependencies until the final balanced fold.
+pub fn galois_walsh_4lane(x0: i64, x1: i64, x2: i64, x3: i64) -> i64 {
+    let l0 = mul_shr(x0, 3, 1) wrap+ 1
+    let l1 = mul_shr(x1, 5, 1) wrap+ 2
+    let l2 = mul_shr(x2, 7, 1) wrap+ 3
+    let l3 = mul_shr(x3, 11, 1) wrap+ 4
+    let a = l0 wrap+ l1
+    let b = l2 wrap+ l3
+    a wrap+ b
+}
+
+// Disjoint slice-store lanes commute without serialization barriers.
+pub fn slice_4lane_store(mut d0: Slice<u8>, mut d1: Slice<u8>,
+                         mut d2: Slice<u8>, mut d3: Slice<u8>,
+                         v: u64) -> u64 {
+    let w0 = slice_store_u32_le(d0, 0, v wrap+ 1)
+    let w1 = slice_store_u32_le(d1, 0, v wrap+ 2)
+    let w2 = slice_store_u32_le(d2, 0, v wrap+ 3)
+    let w3 = slice_store_u32_le(d3, 0, v wrap+ 4)
+    (w0 wrap+ w1) wrap+ (w2 wrap+ w3)
+}
+
+// Contrasting serialized function: explicit Observe barriers force a total
+// causal order across stages (max_width = 1, commutable = 0).
+pub fn observe_serialized(x0: i64, x1: i64, x2: i64, x3: i64) needs [Observe] -> i64 {
+    let s0 = observe(x0 wrap+ 1)
+    let s1 = observe(s0 wrap+ x1)
+    let s2 = observe(s1 wrap+ x2)
+    observe(s2 wrap+ x3)
+}
+
+test "v40_causal_poset_witness" {
+    assert_eq(galois_walsh_4lane(10, 12, 14, 16), 192)
+    let mut a0: Arena<8>
+    let mut a1: Arena<8>
+    let mut a2: Arena<8>
+    let mut a3: Arena<8>
+    let mut s0: Slice<u8> = slice_of(a0, 8)
+    let mut s1: Slice<u8> = slice_of(a1, 8)
+    let mut s2: Slice<u8> = slice_of(a2, 8)
+    let mut s3: Slice<u8> = slice_of(a3, 8)
+    assert_eq(slice_4lane_store(s0, s1, s2, s3, 40), 16)
+    assert_eq(slice_load_u32_le(s0, 0), 41)
+    assert_eq(slice_load_u32_le(s1, 0), 42)
+    assert_eq(slice_load_u32_le(s2, 0), 43)
+    assert_eq(slice_load_u32_le(s3, 0), 44)
+}
+
+property "galois_walsh_4lane_zero_base" (x: i64) {
+    assert_eq(galois_walsh_4lane(0, 0, 0, 0), 10)
+}

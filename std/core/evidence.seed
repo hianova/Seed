@@ -1,0 +1,193 @@
+namespace std_core_evidence
+
+// Pillar 1: Constructive Evidence / Belnap-Dunn Bilattice B4 & Witness64
+// Ring-0 pure integer executable library (zero FP, zero div, zero heap, zero Observe).
+// Encoding [t:1 | f:1] matching std/core/logic.seed and spec/SeedEvidence.lean:
+//   0 = BOT (00: unknown / skipped)
+//   1 = F   (01: refuted / false evidence)
+//   2 = T   (10: proved  / true evidence)
+//   3 = TOP (11: conflict across oracles/backends)
+
+pub struct Witness64 {
+    val: i64,
+    err: u64,
+    status: u64,
+}
+
+// --- 1. Belnap-Dunn Bilattice B4 Operations ---
+
+pub fn b4_and(a: u64, b: u64) -> u64 {
+    let t = (a & 2) & (b & 2)
+    let f = (a & 1) | (b & 1)
+    (t | f) & 3
+}
+
+pub fn b4_or(a: u64, b: u64) -> u64 {
+    let t = (a & 2) | (b & 2)
+    let f = (a & 1) & (b & 1)
+    (t | f) & 3
+}
+
+pub fn b4_not(a: u64) -> u64 {
+    (((a & 1) << 1) | ((a >> 1) & 1)) & 3
+}
+
+pub fn b4_kjoin(a: u64, b: u64) -> u64 {
+    (a | b) & 3
+}
+
+pub fn b4_kmeet(a: u64, b: u64) -> u64 {
+    (a & b) & 3
+}
+
+pub fn b4_conflation(a: u64) -> u64 {
+    b4_not(a) ^ 3
+}
+
+pub fn b4_propagate(a: u64, b: u64) -> u64 {
+    let sa = a & 3
+    let sb = b & 3
+    let any_top = (sa == 3) || (sb == 3)
+    let any_bot = (sa == 0) || (sb == 0)
+    select(any_top, 3, select(any_bot, 0, b4_kjoin(sa, sb)))
+}
+
+// --- 2. Constructive Witness64 Constructors & Combinators ---
+
+pub fn witness_make(val: i64, err: u64, status: u64) -> Witness64 {
+    Witness64 {
+        val: val,
+        err: err,
+        status: status & 3,
+    }
+}
+
+// Unsigned 64-bit saturating add (Seed's built-in `sat+` is signed i64).
+pub fn u64_sat_add(a: u64, b: u64) -> u64 {
+    let s = a wrap+ b
+    select(s < a, 0xFFFFFFFFFFFFFFFF, s)
+}
+
+pub fn witness_add(a: Witness64, b: Witness64) -> Witness64 {
+    Witness64 {
+        val: a.val wrap+ b.val,
+        err: u64_sat_add(a.err, b.err),
+        status: b4_propagate(a.status, b.status),
+    }
+}
+
+pub fn witness_fuse(a: Witness64, b: Witness64) -> Witness64 {
+    let max_err = select(a.err >= b.err, a.err, b.err)
+    Witness64 {
+        val: a.val,
+        err: max_err,
+        status: b4_kjoin(a.status, b.status),
+    }
+}
+
+// --- 3. Built-in Executable Unit Tests ---
+
+test "evidence_b4_bilattice" {
+    // Truth lattice
+    assert_eq(b4_and(2, 2), 2)
+    assert_eq(b4_and(2, 1), 1)
+    assert_eq(b4_and(2, 0), 0)
+    assert_eq(b4_and(3, 0), 1)
+    assert_eq(b4_or(1, 2), 2)
+    assert_eq(b4_or(1, 0), 0)
+    assert_eq(b4_or(3, 0), 2)
+    // Involution & fixed points
+    assert_eq(b4_not(0), 0)
+    assert_eq(b4_not(1), 2)
+    assert_eq(b4_not(2), 1)
+    assert_eq(b4_not(3), 3)
+    // Knowledge lattice & fusion
+    assert_eq(b4_kjoin(0, 2), 2)
+    assert_eq(b4_kjoin(0, 1), 1)
+    assert_eq(b4_kjoin(2, 1), 3)
+    assert_eq(b4_kmeet(3, 2), 2)
+    assert_eq(b4_kmeet(2, 1), 0)
+    assert_eq(b4_conflation(0), 3)
+    assert_eq(b4_conflation(3), 0)
+    // Conservative propagation
+    assert_eq(b4_propagate(0, 2), 0)
+    assert_eq(b4_propagate(3, 0), 3)
+    assert_eq(b4_propagate(2, 1), 3)
+    assert_eq(b4_propagate(2, 2), 2)
+}
+
+test "evidence_witness64_ops" {
+    let w_t = witness_make(10, 2, 2)
+    let w_f = witness_make(10, 5, 1)
+    let w_bot = witness_make(7, 3, 0)
+    let w_sum = witness_add(w_t, w_bot)
+    assert_eq(w_sum.val, 17)
+    assert_eq(w_sum.err, 5)
+    assert_eq(w_sum.status, 0)
+
+    let w_conflict = witness_fuse(w_t, w_f)
+    assert_eq(w_conflict.err, 5)
+    assert_eq(w_conflict.status, 3)
+
+    let w_ref = witness_fuse(w_bot, w_t)
+    assert_eq(w_ref.status, 2)
+}
+
+// --- 4. Universal QF_BV Properties (Proved over ALL 2^(64k) inputs) ---
+
+property "b4_not_involutive" (a: u64) {
+    let x = a & 3
+    assert_eq(b4_not(b4_not(x)), x)
+}
+
+property "b4_demorgan_and" (a: u64, b: u64) {
+    let x = a & 3
+    let y = b & 3
+    assert_eq(b4_not(b4_and(x, y)), b4_or(b4_not(x), b4_not(y)))
+}
+
+property "b4_demorgan_or" (a: u64, b: u64) {
+    let x = a & 3
+    let y = b & 3
+    assert_eq(b4_not(b4_or(x, y)), b4_and(b4_not(x), b4_not(y)))
+}
+
+property "b4_and_or_comm_assoc" (a: u64, b: u64, c: u64) {
+    let x = a & 3
+    let y = b & 3
+    let z = c & 3
+    assert_eq(b4_and(x, y), b4_and(y, x))
+    assert_eq(b4_or(x, y), b4_or(y, x))
+    assert_eq(b4_and(b4_and(x, y), z), b4_and(x, b4_and(y, z)))
+    assert_eq(b4_or(b4_or(x, y), z), b4_or(x, b4_or(y, z)))
+}
+
+property "b4_k_absorption_and_fusion" (a: u64, b: u64) {
+    let x = a & 3
+    let y = b & 3
+    assert_eq(b4_kjoin(x, b4_kmeet(x, y)), x)
+    assert_eq(b4_kmeet(x, b4_kjoin(x, y)), x)
+    assert_eq(b4_kjoin(2, 1), 3)
+    assert_eq(b4_kjoin(0, x), x)
+}
+
+property "witness_add_preserves_err_and_unknown" (v1: i64, v2: i64, e1: u64, e2: u64) {
+    let a = Witness64 { val: v1, err: e1, status: 0 }
+    let b = Witness64 { val: v2, err: e2, status: 2 }
+    let s = witness_add(a, b)
+    assert_eq(s.status, 0)
+    assert_eq(select(s.err >= e1, 1, 0), 1)
+    assert_eq(select(s.err >= e2, 1, 0), 1)
+}
+
+property "witness_fuse_comm_and_conflict" (v: i64, e1: u64, e2: u64, s1: u64, s2: u64) {
+    let a = Witness64 { val: v, err: e1, status: s1 }
+    let b = Witness64 { val: v, err: e2, status: s2 }
+    let f1 = witness_fuse(a, b)
+    let f2 = witness_fuse(b, a)
+    assert_eq(f1.status, f2.status)
+    assert_eq(f1.err, f2.err)
+    let wt = Witness64 { val: v, err: e1, status: 2 }
+    let wf = Witness64 { val: v, err: e2, status: 1 }
+    assert_eq(witness_fuse(wt, wf).status, 3)
+}

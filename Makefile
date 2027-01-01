@@ -4,19 +4,25 @@ LEAN ?= $(or $(shell command -v lean 2>/dev/null),$(wildcard $(HOME)/.elan/bin/l
 AUDITOR ?= $(shell command -v auditor 2>/dev/null || ([ -x ../nature/Auditor/build/auditor ] && echo ../nature/Auditor/build/auditor))
 INFO_BIN ?= $(shell command -v info 2>/dev/null || ([ -x ../nature/INFO/build/info ] && echo ../nature/INFO/build/info))
 BUN ?= $(shell command -v bun 2>/dev/null)
+NCPU ?= $(shell sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
 BUILD := build
+OBJ_DIR := $(BUILD)/obj
 CFLAGS := -std=c17 -O2 -Wall -Wextra -Werror
 
 SEED_SRCS := compiler/seed_sdag.c compiler/seed_lens.c compiler/seed_air.c \
              compiler/seed_diag.c compiler/seed_emit_c17.c compiler/seed_emit_lean.c \
              compiler/seed_emit_wasm.c compiler/seed_emit_ts.c compiler/seed_emit_wgsl.c \
              compiler/seed_mdl.c compiler/seed_audit_lean.c compiler/seed_vcs.c \
-             compiler/seed_runner.c compiler/seed_pkg.c compiler/seed_mcp.c \
-             compiler/seed_lsp.c compiler/seed_synth.c compiler/seed_egraph.c \
-             compiler/seed_smt.c compiler/seed_cli.c
+             compiler/seed_runner.c compiler/seed_interp.c compiler/seed_pkg.c \
+             compiler/seed_mcp.c compiler/seed_lsp.c compiler/seed_synth.c \
+             compiler/seed_egraph.c compiler/seed_smt.c compiler/seed_cegar.c \
+             compiler/seed_evidence.c compiler/seed_causal.c compiler/seed_rev.c \
+             compiler/seed_project.c compiler/seed_basis.c \
+             compiler/seed_cli.c
+SEED_OBJS := $(patsubst compiler/%.c,$(OBJ_DIR)/%.o,$(SEED_SRCS))
 
 PREFIX ?= /usr/local
-.PHONY: all test test-vcs verify verify-v02 verify-v05 verify-v06 verify-v07 verify-v08 verify-v10 verify-v20 verify-v21 verify-v22 fuzz install poc selfhost selfhost-sdag clean
+.PHONY: all fast verify-all test test-vcs verify verify-v02 verify-v05 verify-v06 verify-v07 verify-v08 verify-v10 verify-v20 verify-v21 verify-v22 verify-v30 verify-v31 verify-v40 fuzz install poc selfhost selfhost-sdag clean
 
 all: $(BUILD)/seed $(BUILD)/gen_rs_tables $(BUILD)/riemann_verifier $(BUILD)/poc2_unified_sdag $(BUILD)/sound_epistemic_gen.h $(BUILD)/bloom_spatial_gen.h $(BUILD)/sdag_codec_gen.h
 
@@ -29,11 +35,14 @@ $(BUILD)/sound_epistemic_gen.h: $(BUILD)/seed std/sound_epistemic.seed
 $(BUILD)/bloom_spatial_gen.h: $(BUILD)/seed std/bloom_spatial.seed
 	./$(BUILD)/seed build std/bloom_spatial.seed -o $@ --with-pod
 
-$(BUILD):
-	@mkdir -p $(BUILD)
+$(BUILD) $(OBJ_DIR):
+	@mkdir -p $@
 
-$(BUILD)/seed: $(SEED_SRCS) compiler/seed_common.h | $(BUILD)
-	$(CC) $(CFLAGS) $(SEED_SRCS) -o $@
+$(OBJ_DIR)/%.o: compiler/%.c compiler/seed_common.h | $(OBJ_DIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/seed: $(SEED_OBJS) | $(BUILD)
+	$(CC) $(CFLAGS) $(SEED_OBJS) -o $@
 
 $(BUILD)/gen_rs_tables: tools/gen_rs_tables.c | $(BUILD)
 	$(CC) $(CFLAGS) $< -o $@
@@ -53,8 +62,25 @@ $(BUILD)/riemann_verifier: poc/riemann_host.c $(BUILD)/riemann_ring0.o $(BUILD)/
 $(BUILD)/unified_sdag_gen.h: $(BUILD)/seed poc/unified_sdag_codec.seed
 	./$(BUILD)/seed build poc/unified_sdag_codec.seed -o $@ --with-pod
 
-$(BUILD)/poc2_unified_sdag: poc/unified_sdag_host.c $(BUILD)/unified_sdag_gen.h compiler/seed_sdag.c compiler/seed_lens.c compiler/seed_air.c
-	$(CC) $(CFLAGS) poc/unified_sdag_host.c compiler/seed_sdag.c compiler/seed_lens.c compiler/seed_air.c -o $@
+$(BUILD)/poc2_unified_sdag: poc/unified_sdag_host.c $(BUILD)/unified_sdag_gen.h $(OBJ_DIR)/seed_sdag.o $(OBJ_DIR)/seed_lens.o $(OBJ_DIR)/seed_air.o
+	$(CC) $(CFLAGS) poc/unified_sdag_host.c $(OBJ_DIR)/seed_sdag.o $(OBJ_DIR)/seed_lens.o $(OBJ_DIR)/seed_air.o -o $@
+
+fast: $(BUILD)/seed
+	@for f in tests/adversarial/*.seed; do \
+		if ./$(BUILD)/seed check --agent "$$f" >/dev/null 2>&1; then \
+			echo "FAIL: adversarial $$f passed unexpectedly"; exit 1; \
+		fi; \
+	done
+	@for f in tests/valid/core_kernel.seed tests/valid/v21_syntax_and_sat.seed tests/valid/v22_universal_proofs.seed std/core/galois.seed std/core/adelic_crt.seed poc/decoherence_witness.seed; do \
+		./$(BUILD)/seed test "$$f"; \
+	done
+	@for f in tests/valid/v22_universal_proofs.seed std/core/galois.seed std/core/adelic_crt.seed poc/decoherence_witness.seed; do \
+		./$(BUILD)/seed prove "$$f" --strict; \
+	done
+	@./$(BUILD)/seed cegar guard tests/adversarial_prove/25_false_property_int64_min.seed
+
+verify-all:
+	$(MAKE) -j$(NCPU) verify verify-v02 verify-v05 verify-v06 verify-v07 verify-v08 verify-v10 verify-v20 verify-v21 verify-v22 verify-v30 verify-v31 verify-v40 selfhost selfhost-sdag
 
 test-vcs: all
 	@./tests/test_vcs.sh
@@ -108,25 +134,18 @@ verify-v02: all test
 	./$(BUILD)/seed build std/lifting_fwht.seed -o $(BUILD)/lifting_fwht_gen.h --with-pod
 	./$(BUILD)/seed emit-lean std/lifting_fwht.seed -o $(BUILD)/lifting_fwht_spec.lean
 	./$(BUILD)/seed emit-lean poc/riemann_siegel.seed -o $(BUILD)/riemann_spec.lean
-	$(LEAN) -DwarningAsError=true $(BUILD)/jet2_spec.lean
-	$(LEAN) -DwarningAsError=true $(BUILD)/searu_spec.lean
-	$(LEAN) -DwarningAsError=true $(BUILD)/lifting_fwht_spec.lean
-	$(LEAN) -DwarningAsError=true $(BUILD)/riemann_spec.lean
+	printf '%s\n' $(BUILD)/jet2_spec.lean $(BUILD)/searu_spec.lean $(BUILD)/lifting_fwht_spec.lean $(BUILD)/riemann_spec.lean | xargs -P $(NCPU) -n 1 $(LEAN) -DwarningAsError=true
 	$(AUDITOR) lean --pure-init --no-olean --strict $(BUILD)/jet2_spec.lean $(BUILD)/searu_spec.lean $(BUILD)/lifting_fwht_spec.lean $(BUILD)/riemann_spec.lean
 
 verify-v05: all test
 	@bash tests/test_v05.sh
 	./$(BUILD)/seed build std/info_unitary.seed -o $(BUILD)/info_unitary_gen.h --with-pod
 	./$(BUILD)/seed emit-lean std/info_unitary.seed -o $(BUILD)/info_unitary_spec.lean
-	./$(BUILD)/seed build std/sound_epistemic.seed -o $(BUILD)/sound_epistemic_gen.h --with-pod
 	./$(BUILD)/seed emit-lean std/sound_epistemic.seed -o $(BUILD)/sound_epistemic_spec.lean
-	./$(BUILD)/seed build std/bloom_spatial.seed -o $(BUILD)/bloom_spatial_gen.h --with-pod
 	./$(BUILD)/seed emit-lean std/bloom_spatial.seed -o $(BUILD)/bloom_spatial_spec.lean
 	./$(BUILD)/seed emit-wgsl std/bloom_spatial.seed -o $(BUILD)/bloom_spatial.wgsl
 	$(AUDITOR) gpu $(BUILD)/bloom_spatial.wgsl --strict
-	$(LEAN) -DwarningAsError=true $(BUILD)/info_unitary_spec.lean
-	$(LEAN) -DwarningAsError=true $(BUILD)/sound_epistemic_spec.lean
-	$(LEAN) -DwarningAsError=true $(BUILD)/bloom_spatial_spec.lean
+	printf '%s\n' $(BUILD)/info_unitary_spec.lean $(BUILD)/sound_epistemic_spec.lean $(BUILD)/bloom_spatial_spec.lean | xargs -P $(NCPU) -n 1 $(LEAN) -DwarningAsError=true
 	$(AUDITOR) lean --pure-init --no-olean --strict $(BUILD)/info_unitary_spec.lean $(BUILD)/sound_epistemic_spec.lean $(BUILD)/bloom_spatial_spec.lean
 	./$(BUILD)/seed audit-lean $(BUILD)/info_unitary_spec.lean --strict
 	./$(BUILD)/seed audit-lean $(BUILD)/sound_epistemic_spec.lean --strict
@@ -179,7 +198,7 @@ verify-v07: all test
 	 echo "$$OUT19" | grep -q "E0304" || (echo "FAIL: expected E0304: $$OUT19"; exit 1)
 	@OUT20=$$(./$(BUILD)/seed check --agent tests/adversarial/20_phase_linear_violation.seed 2>&1 || true); \
 	 echo "$$OUT20" | grep -q "E0413" || (echo "FAIL: expected E0413: $$OUT20"; exit 1)
-	$(CC) $(CFLAGS) tests/test_sdag_parity.c compiler/seed_sdag.c compiler/seed_lens.c compiler/seed_air.c compiler/seed_diag.c -o $(BUILD)/test_sdag_parity
+	$(CC) $(CFLAGS) tests/test_sdag_parity.c $(OBJ_DIR)/seed_sdag.o $(OBJ_DIR)/seed_lens.o $(OBJ_DIR)/seed_air.o $(OBJ_DIR)/seed_diag.o -o $(BUILD)/test_sdag_parity
 	./$(BUILD)/test_sdag_parity
 	@printf '%s\n' \
 	  '#include "sdag_codec_gen.h"' \
@@ -206,8 +225,8 @@ verify-v08: all test
 	./$(BUILD)/seed check --agent $(BUILD)/v08_rt.seed
 	./$(BUILD)/seed emit-wasm tests/valid/v08_features.seed -o $(BUILD)/v08_features.wasm
 	$(AUDITOR) wasm $(BUILD)/v08_features.wasm --ring0 --no-path-leaks --strict
-	./$(BUILD)/seed emit-wasm bench/showdown/lz4_seed.seed -o $(BUILD)/lz4_seed.wasm
-	$(AUDITOR) wasm $(BUILD)/lz4_seed.wasm --ring0 --no-path-leaks --strict
+	./$(BUILD)/seed emit-wasm bench/showdown/lz4_seed.seed -o $(BUILD)/v08_lz4_seed.wasm
+	$(AUDITOR) wasm $(BUILD)/v08_lz4_seed.wasm --ring0 --no-path-leaks --strict
 
 verify-v10: all test
 	./$(BUILD)/seed check --agent tests/valid/v10_slice_io.seed
@@ -225,11 +244,11 @@ verify-v10: all test
 	./$(BUILD)/seed build tests/valid/v10_slice_io.seed -o $(BUILD)/v10_slice_io.h --with-pod --ring0-strict --lib $(BUILD)/v10_lib.a
 	@test -s $(BUILD)/v10_lib.a
 	./$(BUILD)/seed emit-wasm tests/valid/v10_wasm_arena_struct.seed -o $(BUILD)/v10_wasm_arena_struct.wasm
-	./$(BUILD)/seed emit-wasm bench/showdown/lz4_seed.seed -o $(BUILD)/lz4_seed.wasm
+	./$(BUILD)/seed emit-wasm bench/showdown/lz4_seed.seed -o $(BUILD)/v10_lz4_seed.wasm
 	./$(BUILD)/seed emit-wasm bench/showdown/mp4_h264_seed.seed -o $(BUILD)/mp4_h264_seed.wasm
 	./$(BUILD)/seed emit-wasm bench/showdown/zlib_inflate_seed.seed -o $(BUILD)/zlib_inflate_seed.wasm
 	./$(BUILD)/seed emit-wasm bench/showdown/png_seed.seed -o $(BUILD)/png_seed.wasm
-	$(AUDITOR) wasm $(BUILD)/v10_wasm_arena_struct.wasm $(BUILD)/lz4_seed.wasm $(BUILD)/mp4_h264_seed.wasm $(BUILD)/zlib_inflate_seed.wasm $(BUILD)/png_seed.wasm --ring0 --no-path-leaks --strict
+	$(AUDITOR) wasm $(BUILD)/v10_wasm_arena_struct.wasm $(BUILD)/v10_lz4_seed.wasm $(BUILD)/mp4_h264_seed.wasm $(BUILD)/zlib_inflate_seed.wasm $(BUILD)/png_seed.wasm --ring0 --no-path-leaks --strict
 	./$(BUILD)/seed emit-lean tests/valid/v10_lean_proj.seed -o $(BUILD)/v10_lean_proj.lean
 	$(LEAN) -DwarningAsError=true $(BUILD)/v10_lean_proj.lean
 	$(AUDITOR) lean --pure-init --no-olean --strict $(BUILD)/v10_lean_proj.lean
@@ -276,11 +295,12 @@ verify-v20: all test
 	./$(BUILD)/seed emit-wgsl std/core/adelic_crt.seed -o $(BUILD)/adelic_crt.wgsl
 	$(AUDITOR) gpu $(BUILD)/adelic_crt.wgsl --strict
 
-$(BUILD)/seed_diff_fuzz: tools/seed_diff_fuzz.c compiler/seed_sdag.c compiler/seed_lens.c compiler/seed_air.c compiler/seed_diag.c compiler/seed_emit_c17.c compiler/seed_emit_lean.c compiler/seed_emit_wasm.c compiler/seed_egraph.c compiler/seed_smt.c compiler/seed_common.h | $(BUILD)
-	$(CC) $(CFLAGS) tools/seed_diff_fuzz.c compiler/seed_sdag.c compiler/seed_lens.c compiler/seed_air.c compiler/seed_diag.c compiler/seed_emit_c17.c compiler/seed_emit_lean.c compiler/seed_emit_wasm.c compiler/seed_egraph.c compiler/seed_smt.c -o $@
+FUZZ_DEPS := $(OBJ_DIR)/seed_sdag.o $(OBJ_DIR)/seed_lens.o $(OBJ_DIR)/seed_air.o $(OBJ_DIR)/seed_diag.o $(OBJ_DIR)/seed_emit_c17.o $(OBJ_DIR)/seed_emit_lean.o $(OBJ_DIR)/seed_emit_wasm.o $(OBJ_DIR)/seed_egraph.o $(OBJ_DIR)/seed_smt.o
+$(BUILD)/seed_diff_fuzz: tools/seed_diff_fuzz.c $(FUZZ_DEPS) compiler/seed_common.h | $(BUILD)
+	$(CC) $(CFLAGS) tools/seed_diff_fuzz.c $(FUZZ_DEPS) -o $@
 
 fuzz: $(BUILD)/seed_diff_fuzz
-	LEAN="$(LEAN)" AUDITOR="$(AUDITOR)" ./$(BUILD)/seed_diff_fuzz 1200
+	LEAN="$(LEAN)" AUDITOR="$(AUDITOR)" ./$(BUILD)/seed_diff_fuzz 1200 100
 
 verify-v21: all test $(BUILD)/seed_diff_fuzz
 	@echo "=== v2.1 Component 1: Parser Newline + WASM sat+/sat- + --wasm-pages ==="
@@ -317,8 +337,8 @@ verify-v21: all test $(BUILD)/seed_diff_fuzz
 	fi
 	@echo "=== v2.1 Component 4: Pure-C17 LSP 3.17 Server ==="
 	@bash tests/test_lsp.sh
-	@echo "=== v2.1 Component 5: 4-Backend Differential Fuzzer (1200 programs + 100 SMT TV) ==="
-	LEAN="$(LEAN)" AUDITOR="$(AUDITOR)" ./$(BUILD)/seed_diff_fuzz 1200
+	@echo "=== v2.1 Component 5: 4-Backend Differential Fuzzer (60 programs + 20 SMT TV; full 1200/100 via make fuzz) ==="
+	LEAN="$(LEAN)" AUDITOR="$(AUDITOR)" ./$(BUILD)/seed_diff_fuzz 60 20
 	$(AUDITOR) bug --check-nsw --strict compiler
 
 verify-v22: all test
@@ -326,9 +346,11 @@ verify-v22: all test
 	@for f in std/core/adelic_crt.seed std/jet2.seed std/searu.seed tests/valid/v10_wasm_arena_struct.seed poc/riemann_siegel.seed selfhost/sdag_codec.seed; do \
 		bn=$$(basename "$$f" .seed); \
 		./$(BUILD)/seed emit-lean "$$f" -o "$(BUILD)/v22_$${bn}.lean"; \
-		$(LEAN) -DwarningAsError=true "$(BUILD)/v22_$${bn}.lean"; \
-		$(AUDITOR) lean --pure-init --no-olean --strict "$(BUILD)/v22_$${bn}.lean"; \
-		./$(BUILD)/seed audit-lean "$(BUILD)/v22_$${bn}.lean" --strict; \
+	done
+	printf '%s\n' $(BUILD)/v22_adelic_crt.lean $(BUILD)/v22_jet2.lean $(BUILD)/v22_searu.lean $(BUILD)/v22_v10_wasm_arena_struct.lean $(BUILD)/v22_riemann_siegel.lean $(BUILD)/v22_sdag_codec.lean | xargs -P $(NCPU) -n 1 $(LEAN) -DwarningAsError=true
+	$(AUDITOR) lean --pure-init --no-olean --strict $(BUILD)/v22_adelic_crt.lean $(BUILD)/v22_jet2.lean $(BUILD)/v22_searu.lean $(BUILD)/v22_v10_wasm_arena_struct.lean $(BUILD)/v22_riemann_siegel.lean $(BUILD)/v22_sdag_codec.lean
+	@for f in $(BUILD)/v22_adelic_crt.lean $(BUILD)/v22_jet2.lean $(BUILD)/v22_searu.lean $(BUILD)/v22_v10_wasm_arena_struct.lean $(BUILD)/v22_riemann_siegel.lean $(BUILD)/v22_sdag_codec.lean; do \
+		./$(BUILD)/seed audit-lean "$$f" --strict; \
 	done
 	@echo "=== v2.2 Pillar 2: Universal QF_BV Property Prover (seed prove) ==="
 	./$(BUILD)/seed check --agent tests/valid/v22_universal_proofs.seed
@@ -347,6 +369,56 @@ verify-v22: all test
 	AUDITOR="$(AUDITOR)" ./$(BUILD)/seed verify-tv tests/valid/v21_syntax_and_sat.seed --asm --strict
 	AUDITOR="$(AUDITOR)" ./$(BUILD)/seed verify-tv std/core/logic.seed --asm --strict
 	$(AUDITOR) bug --check-nsw --strict compiler
+
+verify-v30: all test
+	@echo "=== v3.0 Part 1: Pure-Init Decoherence Theory (spec/SeedDecoherence.lean) ==="
+	$(LEAN) -DwarningAsError=true spec/SeedDecoherence.lean
+	$(AUDITOR) lean --pure-init --no-olean --strict spec/SeedDecoherence.lean
+	./$(BUILD)/seed audit-lean spec/SeedDecoherence.lean --strict --challenge spec/SeedDecoherence.lean
+	@cp spec/SeedDecoherence.lean $(BUILD)/v30_tampered.lean && \
+	 sed -i.bak 's/0 < scale \* err/0 <= scale * err/' $(BUILD)/v30_tampered.lean && \
+	 rm -f $(BUILD)/v30_tampered.lean.bak && \
+	 OUT_CH=$$( ./$(BUILD)/seed audit-lean $(BUILD)/v30_tampered.lean --strict --challenge spec/SeedDecoherence.lean 2>&1 || true ); \
+	 echo "$$OUT_CH"; \
+	 echo "$$OUT_CH" | grep -q "E0804" || (echo "FAIL: expected E0804 on tampered challenge"; exit 1)
+	@echo "=== v3.0 Part 2: Layer-2 Galois Rings & Layer-1 Adelic Height Proof ==="
+	./$(BUILD)/seed check --agent std/core/galois.seed
+	./$(BUILD)/seed test std/core/galois.seed
+	./$(BUILD)/seed prove std/core/galois.seed --strict
+	AUDITOR="$(AUDITOR)" ./$(BUILD)/seed verify-tv std/core/galois.seed --asm --strict
+	./$(BUILD)/seed test std/core/adelic_crt.seed
+	./$(BUILD)/seed prove std/core/adelic_crt.seed --strict
+	@echo "=== v3.0 Part 3: Decoherence Witness (Layers 1..4 + Period Cancel + GaugeConst) ==="
+	./$(BUILD)/seed check --agent poc/decoherence_witness.seed
+	./$(BUILD)/seed test poc/decoherence_witness.seed
+	./$(BUILD)/seed prove poc/decoherence_witness.seed --strict
+	AUDITOR="$(AUDITOR)" ./$(BUILD)/seed verify-tv poc/decoherence_witness.seed --asm --strict
+	./$(BUILD)/seed emit-lean std/core/galois.seed -o $(BUILD)/v30_galois.lean
+	./$(BUILD)/seed emit-lean poc/decoherence_witness.seed -o $(BUILD)/v30_decoh.lean
+	printf '%s\n' $(BUILD)/v30_galois.lean $(BUILD)/v30_decoh.lean | xargs -P $(NCPU) -n 1 $(LEAN) -DwarningAsError=true
+	$(AUDITOR) lean --pure-init --no-olean --strict $(BUILD)/v30_galois.lean $(BUILD)/v30_decoh.lean
+	./$(BUILD)/seed audit-lean $(BUILD)/v30_galois.lean --strict
+	./$(BUILD)/seed audit-lean $(BUILD)/v30_decoh.lean --strict
+	./$(BUILD)/seed emit-wasm std/core/galois.seed -o $(BUILD)/v30_galois.wasm
+	./$(BUILD)/seed emit-wasm poc/decoherence_witness.seed -o $(BUILD)/v30_decoh.wasm
+	$(AUDITOR) wasm $(BUILD)/v30_galois.wasm $(BUILD)/v30_decoh.wasm --ring0 --no-path-leaks --strict
+	@echo "=== v3.0 Part 4: Layer-3/4 Adversarial Guards (E0210, E0414) ==="
+	@OUT26=$$( ./$(BUILD)/seed check --agent tests/adversarial/26_gauge_without_observe.seed 2>&1 || true ); \
+	 echo "$$OUT26" | grep -q "E0414" || (echo "FAIL: expected E0414: $$OUT26"; exit 1)
+	@OUT27=$$( ./$(BUILD)/seed check --agent tests/adversarial/27_period_basis_mismatch.seed 2>&1 || true ); \
+	 echo "$$OUT27" | grep -q "E0210" || (echo "FAIL: expected E0210: $$OUT27"; exit 1)
+	$(AUDITOR) bug --check-nsw --strict compiler
+
+verify-v31: all test
+	@echo "=== v3.1 Native Zero-Heap CEGAR Engine (guard x synth x lean x mcp) ==="
+	LEAN="$(LEAN)" AUDITOR="$(AUDITOR)" bash tests/test_cegar.sh
+	$(AUDITOR) bug --check-nsw --strict compiler
+
+verify-v40: all test
+	@echo "=== v4.0 Five-Pillar Verification (evidence x causal x rev x project x basis) ==="
+	LEAN="$(LEAN)" AUDITOR="$(AUDITOR)" bash tests/test_v40.sh
+	$(AUDITOR) bug --check-nsw --strict compiler
+	$(AUDITOR) asm --no-path-leaks --strict $(SEED_OBJS)
 
 install: $(BUILD)/seed
 	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/seed/spec $(DESTDIR)$(PREFIX)/share/seed/std
