@@ -1,6 +1,6 @@
-# Seed v5.4.0 Agent Card (Core Profile)
+# Seed v6.0.0 Agent Card (Core Profile — Skill+CLI)
 
-> Fixed Core prefix (22 kw, canonical form). Truth: 3-fiber `SDAG`+`SDAG-V` (`seed vcs`); `.seed` is a reversible lens.
+> Fixed Core prefix (22 kw, canonical form). Truth: 3-fiber `SDAG`; `.seed` is a reversible lens.
 > Specialized algebraic/physics extensions: see `spec/agent_card_math.md`.
 
 ## 1. Keywords (22)
@@ -29,10 +29,10 @@
 - `needs [Scale(L)]` bounded/mutual rec on `d:Fin<L>` (`1<=L<=16`, leaves<=65536, stack<=8KB), stratified.
 - Value structs `S{f:e}`, exhaustive `match`, `test`/`property` blocks, scoped `provide cap=e{...}`.
 
-## 5. Essential CLI & Semantic VCS (`seed <cmd>`)
+## 5. Essential CLI (`seed <cmd>`, Skill+CLI)
 1. `catalog --compact` | `fmt [-o|--check]` | `fix --safe -o` | `check --agent [--strict-bounds --bounds-report]` | `test|run [--arm64]` | `prove [--strict]` | `thermo [--prove]` | `holo [--stratify-out]`
-2. `build [-o out.h --with-pod --ring0-strict --native-arm64 --egraph --lib out.a]` | `emit-arm64 [--exec --ring-vec] -o` | `audit-bin --arm64|--wasm|--gpu [--pure-gpr|--ring-vec|--branchless|--fn|--strict]` | `verify-tv [--arm64 --strict]` | `opt --egraph [--verify-smt]` | `emit-lean|wasm|ts|wgsl` | `mdl [--scan --strict]` | `audit-lean --strict`
-3. Std/Tools/VCS: `std/core/{math,crypto,transform,logic,spatial}.seed` | `pkg|mcp|lsp` | `selfhost/seedc.seed` | `vcs put|rm|snap|merge|manifest|diff|pin|refute|undo|export-git`
+2. `build [-o out.h --with-pod --ring0-strict --native-arm64 --egraph --lib out.a]` | `emit-arm64 [--exec --ring-vec] -o` | `emit-r1cs [--fn <n>] [--verify-smt] [-o out.r1cs]` | `audit-bin --arm64|--wasm|--gpu [--pure-gpr|--ring-vec|--branchless|--fn|--strict]`
+3. `verify-tv [--arm64 --strict]` | `opt --egraph [--verify-smt]` | `emit-lean|wasm|pod` | `cegar|evidence|causal|rev|project|basis` | `mdl [--scan --strict]` | `audit-lean --strict` | `lens to-sdag|to-seed` | `selfhost/seedc.seed`
 
 ## 6. Diagnostic Codes (`CODE subj:line msg | fix: ...`)
 - `E0101` `/` div | `E0102` NULL/heap | `E0103` float | `E0104` banned kw | `E0105` syntax

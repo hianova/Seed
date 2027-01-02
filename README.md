@@ -2,19 +2,23 @@
   <img src="assets/seed-icon.svg" alt="Seed Icon" width="112" height="112" />
 </p>
 
-<h1 align="center">Seed (v5.4.0)</h1>
+<h1 align="center">Seed (v6.0.0)</h1>
 
-**Seed** is a standalone, representation-erased, superposition-first, zero-heap, zero-float (Layer 0/1) **proof-carrying mathematical projection compiler** with a three-fiber binary SSOT (`SDAG`), **v5.4.0 proof-carrying static bounds elimination (`--strict-bounds` / `SEED_NODE_BOUNDS_PROVED`) & Direct-Product Ring `R4` (`r4_*` 4×u32 zero-carry ring, C17 `-O2` ChaCha20 `1,097 MB/s` & BLAKE3 `1,320 MB/s`, zero-clang ARM64 `--ring-vec`)**, **v5.3.0 architectural convergence** (shared-body `Scale(L)` emission, `Secret<T>` deterministic epilogue zeroization, compositional DAG-branch ARM64→Z3 TV, `--ring-vec` audit decoupling, and Core/Math Agent Card split), **Zero-C ARM64 self-hosting (`selfhost/seedc.seed`, bit-exact Stage 2 === Stage 3)**, **Landauer erasure accounting & Bennett clean uncomputation (`needs [Erase(k)]` / `uncompute(anc)` / `seed thermo`)**, **bounded holographic scale recursion with Page–Wootters stratification (`needs [Scale(L)]` / `seed holo`)**, **zero-clang Pure-GPR AArch64 backend & signed standalone `MH_EXECUTE` emitter (`emit-arm64 [--exec]`)**, **native binary self-verifier (`audit-bin`)**, **in-memory ARM64→Z3 `QF_BV` translation validator (`verify-tv --arm64`)**, **per-function α-MDL clone scanner (`mdl --scan`)**, **HoTT `Fin<K>` fiber-exhaustive `match` gate (`E0208`)**, **four-layer symbolic number tower** (`Adelic → Galois → Period → GaugeConst`), **native zero-heap CEGAR (`seed cegar`)**, **five meta pillars** (`evidence`, `causal`, `rev`, `project`, `basis`), **zero-clang SDAG interpreter**, **built-in semantic VCS (`SDAG-V` / `seed vcs`)**, **17-tool stdio JSON-RPC `mcp`**, **LSP 3.17**, and zero-`.olean` Pure-`Init` Lean 4 verification (**0 external `../nature` references**).
+**Seed** is a standalone, representation-erased, superposition-first, zero-heap, zero-float (Layer 0/1) **proof-carrying mathematical projection compiler** with a three-fiber binary SSOT (`SDAG`), **v6.0.0 Core Slimdown & Skill+CLI** (`-5,322` LOC by cutting peripheral `seed_vcs.c`, `seed_mcp.c`, `seed_pkg.c`, `seed_lsp.c`, `seed_emit_wgsl.c`, `seed_emit_ts.c` in favor of [`spec/agent_card.md`](spec/agent_card.md) + direct CLI), **bidirectional Z3 `QF_BV` ZK/R1CS arithmetic circuit projection (`emit-r1cs [--verify-smt]`)**, **clockless BFT consensus kernel ([`apps/consensus_kernel/`](apps/consensus_kernel/))**, **zero-ε exact computational geometry ([`apps/exact_geom/`](apps/exact_geom/))**, **reversible delta / zero-tombstone CRDT ([`apps/rev_crdt/`](apps/rev_crdt/))**, **policy sheaf (`H^1`) capability arbiter ([`apps/policy_sheaf/`](apps/policy_sheaf/))**, **v5.4.0 proof-carrying static bounds elimination (`--strict-bounds` / `SEED_NODE_BOUNDS_PROVED`) & Direct-Product Ring `R4`**, **v5.3.0 architectural convergence**, **Zero-C ARM64 self-hosting (`selfhost/seedc.seed`, bit-exact Stage 2 === Stage 3)**, **Landauer erasure accounting (`needs [Erase(k)]` / `uncompute(anc)` / `seed thermo`)**, **bounded holographic scale recursion (`needs [Scale(L)]` / `seed holo`)**, **zero-clang Pure-GPR AArch64 backend & signed standalone `MH_EXECUTE` emitter (`emit-arm64 [--exec]`)**, **native binary self-verifier (`audit-bin`)**, **in-memory ARM64→Z3 `QF_BV` translation validator (`verify-tv --arm64`)**, **per-function α-MDL clone scanner (`mdl --scan`)**, **HoTT `Fin<K>` fiber-exhaustive `match` gate (`E0208`)**, **native zero-heap CEGAR (`seed cegar`)**, **five meta pillars** (`evidence`, `causal`, `rev`, `project`, `basis`), and zero-`.olean` Pure-`Init` Lean 4 verification (**0 external `../nature` references**).
 
 ## Architecture
 
-- [`spec/`](spec/) — Frozen specs (**22 reserved keywords**, unchanged since v0.1) and **10 standalone Pure-`Init` Lean 4 theory modules** (**342** theorems, `0 import / 0 sorry / 0 axiom / 0 .olean`, `0` violations):
+- [`spec/`](spec/) — Frozen specs (**22 reserved keywords**, unchanged since v0.1) and **15 standalone Pure-`Init` Lean 4 theory modules** (`0 import / 0 sorry / 0 axiom / 0 .olean`, `0` violations):
   - [`spec/seed_grammar.ebnf`](spec/seed_grammar.ebnf) (`Seed v1.0.0`, LL(1)/PEG, constrained-decoding ready)
-  - [`spec/agent_card.md`](spec/agent_card.md) (`4,177 B`, Core Profile fixed KV-cache prefix, 22 keywords, all `E0101..E0804`) + [`spec/agent_card_math.md`](spec/agent_card_math.md) (`2,214 B`, specialized algebraic/physics extensions)
+  - [`spec/agent_card.md`](spec/agent_card.md) (`4,130 B`, Core Profile Skill+CLI fixed KV-cache prefix, 22 keywords, all `E0101..E0804`) + [`spec/agent_card_math.md`](spec/agent_card_math.md) (`2,214 B`, specialized algebraic/physics extensions)
   - [`spec/sdag_format.md`](spec/sdag_format.md) (`SDGR` / `SDGC` three-fiber DAG, `16 B` `seed_skel_node_t`)
   - [`spec/v1_api_freeze.md`](spec/v1_api_freeze.md) — Frozen Seed v1.0.0 API/ABI contracts + additive extensions
-  - [`spec/SeedCalculus.lean`](spec/SeedCalculus.lean) (**60** theorems), [`spec/SeedDecoherence.lean`](spec/SeedDecoherence.lean) (**19** theorems), [`spec/SeedEvidence.lean`](spec/SeedEvidence.lean) (**81** theorems), [`spec/SeedCausal.lean`](spec/SeedCausal.lean) (**17** theorems), [`spec/SeedReversible.lean`](spec/SeedReversible.lean) (**14** theorems), [`spec/SeedEquivSSOT.lean`](spec/SeedEquivSSOT.lean) (**40** theorems), [`spec/SeedBasisLift.lean`](spec/SeedBasisLift.lean) (**12** theorems), [`spec/SeedThermoHolo.lean`](spec/SeedThermoHolo.lean) (**24** theorems), [`spec/SeedConvergence.lean`](spec/SeedConvergence.lean) (**37** theorems), [`spec/SeedBoundsProof.lean`](spec/SeedBoundsProof.lean) (**38** theorems).
-- [`compiler/`](compiler/) — Zero-heap Pure-C17 compiler (**28 `.c` + 1 `.h`**, **`42,806` lines**, **`474` functions** scanned by `mdl --scan`, **`0` cross-file α-MDL clones**, `0 .olean`):
+  - [`spec/SeedCalculus.lean`](spec/SeedCalculus.lean) (**60**), [`spec/SeedDecoherence.lean`](spec/SeedDecoherence.lean) (**19**), [`spec/SeedEvidence.lean`](spec/SeedEvidence.lean) (**81**), [`spec/SeedCausal.lean`](spec/SeedCausal.lean) (**17**), [`spec/SeedReversible.lean`](spec/SeedReversible.lean) (**14**), [`spec/SeedEquivSSOT.lean`](spec/SeedEquivSSOT.lean) (**40**), [`spec/SeedBasisLift.lean`](spec/SeedBasisLift.lean) (**12**), [`spec/SeedThermoHolo.lean`](spec/SeedThermoHolo.lean) (**24**), [`spec/SeedConvergence.lean`](spec/SeedConvergence.lean) (**37**), [`spec/SeedBoundsProof.lean`](spec/SeedBoundsProof.lean) (**38**), [`spec/SeedConsensusTime.lean`](spec/SeedConsensusTime.lean), [`spec/SeedArithCircuit.lean`](spec/SeedArithCircuit.lean) (**23**), [`spec/SeedExactGeom.lean`](spec/SeedExactGeom.lean) (**87**), [`spec/SeedReversibleCRDT.lean`](spec/SeedReversibleCRDT.lean) (**46**), [`spec/SeedPolicySheaf.lean`](spec/SeedPolicySheaf.lean) (**40**).
+- [`compiler/`](compiler/) — Zero-heap Pure-C17 compiler (**23 `.c` + 1 `.h`**, **`39,742` lines**, **`434` functions** scanned by `mdl --scan`, **`0` cross-file α-MDL clones**, `0 .olean`):
+  - **v6.0.0 Core Slimdown & Bidirectional R1CS ([`compiler/seed_emit_r1cs.c`](compiler/seed_emit_r1cs.c), [`tests/test_v60.sh`](tests/test_v60.sh))**:
+    - **Core Slimdown (`-5,322` LOC)**: removed `seed_vcs.c`, `seed_mcp.c`, `seed_pkg.c`, `seed_lsp.c`, `seed_emit_wgsl.c`, `seed_emit_ts.c` (plus obsolete `tests/test_{vcs,lsp,pkg_mcp}.sh`, `bench/{vcs_swarm,agent_ab}/`, `bench/{AGENT_AB,VCS_CONCURRENCY}_REPORT.md`). Kept `seed_emit_wasm.c` and `audit-bin`. Skill+CLI via [`spec/agent_card.md`](spec/agent_card.md) replaces MCP.
+    - **ZK/R1CS Arithmetic Circuit Projection (`seed emit-r1cs <in.seed> [--fn <name>] [--verify-smt] [-o <out.r1cs>]`)**: compiles pure scalar SDAG functions into R1CS over $\mathbb{Z}/2^{64}\mathbb{Z}$ and independently proves both soundness and completeness in Z3 `QF_BV` (`11/11` `safety_kernel.seed` + `7/8` `v60_r1cs_circuit.seed`, `under_constrained=0`).
+    - **v6.0 Proof-Carrying Domain Kernels**: [`apps/consensus_kernel/`](apps/consensus_kernel/) (clockless BFT / HotStuff safety + sheaf `H^1` holonomy, [`tests/test_consensus.sh`](tests/test_consensus.sh)), [`apps/exact_geom/`](apps/exact_geom/) (zero-ε `orient2d`/`orient3d`/`inCircle2d` + reversible integer Velocity Verlet), [`apps/rev_crdt/`](apps/rev_crdt/) (zero-tombstone `Erase(0)` Abelian delta CRDT), [`apps/policy_sheaf/`](apps/policy_sheaf/) (`B4` Belnap-Dunn + Bell-LaPadula taint + 3/4-hop `H^1` capability arbiter with branchless `ct_cap_eval`).
   - **v5.4.0 Proof-Carrying Static Bounds Elimination & Direct-Product Ring `R4` ([`spec/SeedBoundsProof.lean`](spec/SeedBoundsProof.lean), [`tests/test_v54.sh`](tests/test_v54.sh))**:
     - **Static Bounds Proof & Zero-Overhead Lowering (`seed_air.c`, `seed_emit_c17.c`, `seed_emit_arm64.c`)**: AIR interval & guard verifier stamps `SEED_NODE_BOUNDS_PROVED` whenever `Fin<N>`, `step(N)`, `Arena<N>`, or `if off + w <= slice_len(s)` guarantees `off + width <= len` (`--strict-bounds` rejects unproved/OOB accesses with `E0302`, `--bounds-report` prints `proved/unproved/total/oob`); C17 and ARM64 emit zero-branch unchecked loads/stores for proved nodes while preserving safe bounds checks everywhere else. Without touching existing Showdown v1 `.seed` code, `lz4_seed` compress jumps **`572.87 → 646.33–649.01 MB/s`** (`+13.3%`), `mp4_h264_seed` drops **`0.21 → 0.18 µs/op`** (`-14.3%`), `zlib_inflate_seed` struct rises to **`1,096.49 MB/s`**, `png_seed` rises to **`175.27–176.95 MB/s`**, and all 4 engines pass `--ring0-strict` (`indirect_br=0, fp_simd=0, ok=true, findings=0`).
     - **Direct-Product Ring `R4` (0 new keywords, `SEED_TY_R4` + 9 `r4_*` intrinsics)**: 16-byte 4-lane `u32` zero-carry, zero-float, `Erase(0)` ring (`r4_pack`, `r4_lane`, `r4_add`, `r4_xor`, `r4_rotl`, `r4_rotr`, `r4_shuf`, `r4_load`, `r4_store`) across Lens, AIR, Interp, Thermo, C17 (`-O2` NEON auto-vectorization + automatic Pure-GPR fallback under `--ring0-strict`), and Zero-Clang ARM64 (`--pure-gpr` default `fp_simd=0` AND opt-in `--ring-vec` pure-integer NEON with 16 caller-saved leaf vector regs `V0..V7, V16..V23`, `fp_ops=0, int_vec>0, ok=true`).
@@ -66,8 +70,8 @@
     - **11 MCP Tools**: `seed mcp` (`serverInfo.version = "1.0.0"`) adds `seed_test`, `seed_fix`, `seed_vcs_put`, `seed_vcs_merge` (zero heap, zero shell; `ALL_MCP_ASSERTIONS_OK (11 tools)`).
   - **v0.2–v0.8 Foundations**: `step(MAX [, limit]) i [where cond]`, iterative `SEED_OP_BLOCK` unroll (`E0602`), `Slice<T>`/`Arena<N>` (`E0304`/`E0601`), `seed phase` (`E0413`), top-level `provide "path.seed"`, exhaustive `match` (`E0201`/`E0208`), `fmt`/`test`/`run`/`pkg`, `emit-wgsl`, `mdl`, `audit-lean` (`E0801..E0803`), `seed vcs` zero-text `SDAT`/`SDNS`/`SDOP`/`SDTB`/`SDMF`, `Scaled` (`E0205`), `Fin<N>` (`E0302`), signed `>>` ban (`E0303`), `Superpos` fusion.
 - [`std/`](std/) — Slimmed Ring-0 standard library: pure domain-named [`std/core/`](std/core/) (`math.seed`, `crypto.seed`, `transform.seed`, `logic.seed`, `spatial.seed`, `adelic_crt.seed`, `galois.seed`, `evidence.seed`) plus [`std/seed_ring0_stdlib.h`](std/seed_ring0_stdlib.h).
-- [`apps/`](apps/) — Standalone multi-module dogfood apps (`apps/ledger_engine/`, `apps/sdag_decoder_seed/sdag_verify.seed`, `apps/stream_codec/codec.seed`).
-- [`tests/`](tests/) — Regression suites (`test_v05..v54.sh`, `test_vcs.sh`, `test_cegar.sh`, `test_pkg_mcp.sh`), [`tests/seed_diff_fuzz.c`](tests/seed_diff_fuzz.c) (4-worker 4-backend differential fuzzer), [`tests/valid/decoherence_witness.seed`](tests/valid/decoherence_witness.seed), and [`tests/legacy/`](tests/legacy/) historical v0.1–v0.5 modules (`math_ring0.seed`, `superpos.seed`, `pod.seed`, `jet2.seed`, `searu.seed`, `lifting_fwht.seed`, `info_unitary.seed`, `sound_epistemic.seed`, `bloom_spatial.seed`, `luna1849_ledger.seed`).
+- [`apps/`](apps/) — Standalone proof-carrying apps (`apps/consensus_kernel/`, `apps/exact_geom/`, `apps/rev_crdt/`, `apps/policy_sheaf/`, `apps/ledger_engine/`, `apps/sdag_decoder_seed/sdag_verify.seed`, `apps/stream_codec/codec.seed`).
+- [`tests/`](tests/) — Regression suites (`test_v05..v60.sh`, `test_consensus.sh`, `test_cegar.sh`), [`tests/seed_diff_fuzz.c`](tests/seed_diff_fuzz.c) (4-worker 4-backend differential fuzzer), [`tests/valid/v60_r1cs_circuit.seed`](tests/valid/v60_r1cs_circuit.seed), [`tests/valid/decoherence_witness.seed`](tests/valid/decoherence_witness.seed), and [`tests/legacy/`](tests/legacy/) historical v0.1–v0.5 modules (`math_ring0.seed`, `superpos.seed`, `pod.seed`, `jet2.seed`, `searu.seed`, `lifting_fwht.seed`, `info_unitary.seed`, `sound_epistemic.seed`, `bloom_spatial.seed`, `luna1849_ledger.seed`).
 - [`bench/riemann/`](bench/riemann/) — Riemann-Siegel zero-point verifier & synthesis benchmark (`riemann_siegel.seed`, `riemann_synth.smath`, `riemann_synth_bridge.seed`, `riemann_ring0.c`, `riemann_host.c`, `riemann_tables.h`, `gen_rs_tables.c`; run with `make poc`).
 - [`selfhost/`](selfhost/) — Dogfooded binary SDAG codec [`sdag_codec.seed`](selfhost/sdag_codec.seed) (`SDAG_PARITY_PASS files=14 checks=140`, `build/seed_dogfood` bit-exact `.sdgc` SHA-256 parity via `make selfhost-sdag`) plus the minimal 3-stage bootstrap fixed-point harness [`seed_mini.seed`](selfhost/seed_mini.seed) (not the full 27-file compiler; Stage 3 SHA-256 === Stage 4 SHA-256: `2911197abf3ad8aa4bd16acf2381506f2dd9a039bf4ea20ccc46b6c1dd76b847`).
 - [`bench/SHOWDOWN_REPORT.md`](bench/SHOWDOWN_REPORT.md) — **Showdown v1 (v0.7 → v5.4.0)** (vs. C/Rust/Node `fflate`/Bun `fflate`/`pypng`):
@@ -79,14 +83,14 @@
 - [`bench/SHOWDOWN_V52_REPORT.md`](bench/SHOWDOWN_V52_REPORT.md) — **Showdown v5.2 → v5.4.0** (ChaCha20 × BLAKE3 × JSON × ripgrep):
   - C17 `-O2` (warmed): `chacha20_seed` **`1,097.36 MB/s`** (`1.74×` faster than C `libsodium`), `blake3_holo_seed` **`1,320.24 MB/s`** (`76.9%` of hand-written C/Rust NEON BLAKE3), `json_holo_seed` **`575.24 MB/s`** (`4.56×` faster than `cJSON`, `3.62×` faster than `serde_json`), `grep_zero_c_seed` **`2,643.57 MB/s`** (`2.47×` faster than C `memmem`).
   - Zero-Clang ARM64 `--exec [--ring-vec]`: `chacha20_vec_exec` (`16,694 B`, `2.66 ms`), `blake3_vec_exec` (`33,206 B`, `2.35–2.74 ms`), `seed_json_exec` (`16,694 B`, `2.55 ms`), `seed_grep_exec` (`16,694 B`, `2.37 ms`, `1.68×` faster than `rg`), `seed_grep_zero_c` (`16,694 B`, `2.57 ms`, `352.5×` smaller than `rg`) — all `codesign --verify` + `audit-bin --strict ok=true`.
-- [`bench/REPORT.md`](bench/REPORT.md), [`bench/AGENT_AB_REPORT.md`](bench/AGENT_AB_REPORT.md), [`bench/VCS_CONCURRENCY_REPORT.md`](bench/VCS_CONCURRENCY_REPORT.md).
+- [`bench/REPORT.md`](bench/REPORT.md).
 
 ## Quickstart & Install
 
 ```sh
 make all           # builds build/seed only (zero extra PoC/benchmark artifacts)
 make fast          # inner loop (< 1s): adversarial + zero-clang tests + QF_BV proofs + CEGAR guard
-make verify-all    # standalone parallel full suite (v0.1–v5.4 + selfhost + selfhost-sdag, 0 external Auditor)
+make verify-all    # standalone parallel full suite (v0.1–v6.0 + consensus + selfhost + selfhost-sdag, 0 external Auditor)
 make poc           # builds and runs bench/riemann verifier (10,000 critical-line zeros)
 make fuzz          # 4-worker parallel 1,200-program 4-backend diff fuzz + 100 SMT TV
 make install PREFIX=/usr/local
@@ -96,24 +100,21 @@ Daily CLI commands:
 
 ```sh
 seed check --agent std/core/math.seed
+seed emit-r1cs apps/consensus_kernel/safety_kernel.seed --fn sheaf_h1_holonomy3 --verify-smt
+seed emit-r1cs apps/consensus_kernel/safety_kernel.seed --fn sheaf_h1_holonomy3 -o build/holonomy3.r1cs
 seed thermo tests/valid/v51_landauer_bennett.seed --prove --strict
 seed holo tests/valid/v51_holo_scale.seed --stratify-out build/v51_holo_strat.seed
 seed test std/core/math.seed
 seed run apps/ledger_engine/main.seed
 seed fmt --check std/core/math.seed
-seed pkg check --dir apps/ledger_engine
-seed mcp
 seed fix --safe tests/valid/needs_autofix.seed -o build/fixed.seed
 seed catalog --compact std/core/transform.seed
 seed build tests/valid/v10_slice_io.seed -o build/v10_slice_io.h --with-pod --ring0-strict --lib build/v10_lib.a
 seed emit-lean tests/valid/v10_lean_proj.seed -o build/v10_lean_proj.lean
 seed emit-wasm tests/valid/v10_wasm_arena_struct.seed -o build/v10_wasm_arena_struct.wasm
-seed emit-wgsl std/core/spatial.seed -o build/core_spatial.wgsl
 seed lens to-sdag tests/legacy/jet2.seed -o build/jet2.sdgc --col --with-decls
 seed lens to-seed build/jet2.sdgc -o build/jet2_rt.seed
-seed vcs init && seed vcs put patch.seed --agent dev --change c1 --no-head
-seed vcs merge ch_a ch_b --resolve=mdl --strict
-seed mdl tests/legacy/info_unitary.seed tests/legacy/lifting_fwht.seed
+seed mdl --scan compiler --strict
 seed phase selfhost/sdag_codec.seed
 seed audit-lean spec/SeedCalculus.lean --strict
 ```

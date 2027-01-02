@@ -15,8 +15,6 @@ echo "=== [Gate 1/6] v5.2.0 Phase 1 prerequisites across all backends ==="
 "$SEED_BIN" prove tests/valid/v52_selfhost_prereqs.seed --strict
 "$SEED_BIN" emit-wasm tests/valid/v52_selfhost_prereqs.seed -o "$TMP_DIR/p.wasm"
 "$SEED_BIN" audit-bin --wasm --ring0 --no-path-leaks --strict "$TMP_DIR/p.wasm"
-"$SEED_BIN" emit-wgsl tests/valid/v52_selfhost_prereqs.seed -o "$TMP_DIR/p.wgsl"
-"$SEED_BIN" audit-bin --gpu --strict "$TMP_DIR/p.wgsl"
 "$SEED_BIN" emit-lean tests/valid/v52_selfhost_prereqs.seed -o "$TMP_DIR/p.lean"
 test -s "$TMP_DIR/p.lean"
 

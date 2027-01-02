@@ -66,19 +66,4 @@ echo "$OUT_3C"
 echo "$OUT_3C" | grep -q "CEGAR_LEAN_FAIL stage=prove code=REFUTED"
 echo "$OUT_3C" | grep -q "0x8000000000000000"
 
-echo "=== [MCP] seed_cegar_guard + seed_cegar_lean JSON-RPC 2.0 ==="
-MCP_OUT="$(printf '%s\n' \
-  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
-  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"seed_cegar_guard","arguments":{"path":"tests/adversarial_prove/25_false_property_int64_min.seed"}}}' \
-  '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"seed_cegar_lean","arguments":{"challenge_path":"spec/SeedDecoherence.lean","candidate_path":"build/v31_tampered.lean"}}}' \
-  '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"seed_cegar_lean","arguments":{"challenge_path":"spec/SeedDecoherence.lean","candidate_path":"spec/SeedDecoherence.lean"}}}' \
-  | "$SEED" mcp)"
-echo "$MCP_OUT" | grep -q '"version":"5.4.0"'
-echo "$MCP_OUT" | grep -q '"seed_cegar_guard"'
-echo "$MCP_OUT" | grep -q '"seed_cegar_lean"'
-echo "$MCP_OUT" | grep -q 'CEGAR_GUARD_OK'
-echo "$MCP_OUT" | grep -q 'E0804'
-echo "$MCP_OUT" | grep -q 'CEGAR_LEAN_OK'
-
 echo "V31_CEGAR_ALL_CHECKS_PASS"

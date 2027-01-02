@@ -74,7 +74,7 @@ echo "$HO_OUT" | grep -q "fn=holo_ame3_fold depth=4 branch=3 leaves=27 internal=
 echo "$HO_OUT" | grep -q "HOLO_STRATIFIED"
 "$SEED" check --agent build/v51_holo_strat.seed
 
-echo "=== [4/7] Cross-Backend Parity (Interp / ARM64 / TV / Prove / WASM / WGSL / Lean 4) ==="
+echo "=== [4/7] Cross-Backend Parity (Interp / ARM64 / TV / Prove / WASM / Lean 4) ==="
 for f in tests/valid/v51_landauer_bennett.seed tests/valid/v51_holo_scale.seed; do
   bn="$(basename "$f" .seed)"
   echo "--- $bn ---"
@@ -86,8 +86,6 @@ for f in tests/valid/v51_landauer_bennett.seed tests/valid/v51_holo_scale.seed; 
   "$SEED" prove "$f" --strict
   "$SEED" emit-wasm "$f" -o "build/${bn}.wasm"
   "$SEED" audit-bin --wasm --ring0 --no-path-leaks --strict "build/${bn}.wasm"
-  "$SEED" emit-wgsl "$f" -o "build/${bn}.wgsl"
-  "$SEED" audit-bin --gpu --strict "build/${bn}.wgsl"
   "$SEED" emit-lean "$f" -o "build/${bn}.lean"
   lean -DwarningAsError=true "build/${bn}.lean"
   "$SEED" audit-lean "build/${bn}.lean" --strict
@@ -108,8 +106,7 @@ for f in tests/valid/v51_landauer_bennett.seed tests/valid/v51_holo_scale.seed; 
   "$SEED" check --agent "build/${bn}_rt.seed"
 done
 
-echo "=== [7/7] Zero Compiler alpha-MDL Clones & MCP (17 Tools) ==="
+echo "=== [7/7] Zero Compiler alpha-MDL Clones ==="
 "$SEED" mdl --scan compiler --strict
-bash tests/test_pkg_mcp.sh
 
 echo "TEST_V51_PASS"

@@ -1,0 +1,447 @@
+namespace exact_geom
+
+// Zero-epsilon, bit-exact deterministic algebraic computational geometry kernel.
+// Zero float, zero epsilon, zero '/', zero heap, zero UB overflow.
+
+pub cell64 GeomBody64 {
+    pos_x: i64
+    pos_y: i64
+    vel_x: i64
+    vel_y: i64
+    half_x: u32
+    half_y: u32
+    id: u32
+    flags: u32
+    pad: Vector<u8, 16>
+}
+
+pub struct Phase2 {
+    x: i64,
+    v: i64,
+}
+
+pub struct VerletState {
+    x: i64,
+    v: i64,
+    a: i64,
+}
+
+pub struct Pair64 {
+    hi: u64,
+    lo: u64,
+}
+
+// ============================================================================
+// Exact unsigned 64x64 -> 128 multiply & signed 128-bit arithmetic (pure GPR)
+// ============================================================================
+
+priv fn mul_u64_wide(a: u64, b: u64) -> Pair64 {
+    let a0: u64 = a & 0xFFFFFFFF
+    let a1: u64 = a >> 32
+    let b0: u64 = b & 0xFFFFFFFF
+    let b1: u64 = b >> 32
+    let p00: u64 = a0 wrap* b0
+    let p01: u64 = a0 wrap* b1
+    let p10: u64 = a1 wrap* b0
+    let p11: u64 = a1 wrap* b1
+    let mid: u64 = ((p00 >> 32) wrap+ (p01 & 0xFFFFFFFF)) wrap+ (p10 & 0xFFFFFFFF)
+    let lo: u64 = (p00 & 0xFFFFFFFF) | (mid << 32)
+    let hi: u64 = ((p11 wrap+ (p01 >> 32)) wrap+ (p10 >> 32)) wrap+ (mid >> 32)
+    Pair64 { hi: hi, lo: lo }
+}
+
+priv fn abs_i64_u64(x: i64) -> u64 {
+    let ux: u64 = x
+    select(x < 0, 0 wrap- ux, ux)
+}
+
+priv fn is_neg_i64(x: i64) -> u64 {
+    select(x < 0, 1, 0)
+}
+
+// Compare two unsigned 128-bit magnitudes: -1 if a < b, 0 if equal, 1 if a > b.
+priv fn cmp_u128(ahi: u64, alo: u64, bhi: u64, blo: u64) -> i64 {
+    let hi_lt: u64 = select(ahi < bhi, 1, 0)
+    let hi_gt: u64 = select(ahi > bhi, 1, 0)
+    let lo_lt: u64 = select(alo < blo, 1, 0)
+    let lo_gt: u64 = select(alo > blo, 1, 0)
+    let lo_cmp: i64 = select(lo_gt == 1, 1, select(lo_lt == 1, -1, 0))
+    select(hi_gt == 1, 1, select(hi_lt == 1, -1, lo_cmp))
+}
+
+// Exact signed 128-bit value represented as two's complement (hi: u64, lo: u64).
+priv fn neg_u128(hi: u64, lo: u64) -> Pair64 {
+    let nlo: u64 = 0 wrap- lo
+    let borrow: u64 = select(lo != 0, 1, 0)
+    let nhi: u64 = (0 wrap- hi) wrap- borrow
+    Pair64 { hi: nhi, lo: nlo }
+}
+
+priv fn add_u128(ahi: u64, alo: u64, bhi: u64, blo: u64) -> Pair64 {
+    let lo: u64 = alo wrap+ blo
+    let carry: u64 = select(lo < alo, 1, 0)
+    let hi: u64 = (ahi wrap+ bhi) wrap+ carry
+    Pair64 { hi: hi, lo: lo }
+}
+
+priv fn mul_s64_to_tc128(a: i64, b: i64) -> Pair64 {
+    let mag: Pair64 = mul_u64_wide(abs_i64_u64(a), abs_i64_u64(b))
+    let neg: u64 = is_neg_i64(a) ^ is_neg_i64(b)
+    if neg == 1 {
+        neg_u128(mag.hi, mag.lo)
+    } else {
+        mag
+    }
+}
+
+priv fn sign_tc128(hi: u64, lo: u64) -> i64 {
+    let zero: u64 = select((hi == 0) && (lo == 0), 1, 0)
+    let is_neg: u64 = hi >> 63
+    select(zero == 1, 0, select(is_neg == 1, -1, 1))
+}
+
+// ============================================================================
+// 1. Exact Orientation Predicates (orient2d, orient3d, inCircle2d)
+// ============================================================================
+
+// Exact 64-bit signed 2D orientation determinant (zero wrap for |dx|, |dy| < 2^31).
+pub fn orient2d_exact(ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64) -> i64 {
+    let dx1: i64 = bx wrap- ax
+    let dy1: i64 = by wrap- ay
+    let dx2: i64 = cx wrap- ax
+    let dy2: i64 = cy wrap- ay
+    (dx1 wrap* dy2) wrap- (dy1 wrap* dx2)
+}
+
+// Exact 128-bit-precision sign of orient2d: -1 (CW), 0 (collinear), +1 (CCW).
+// Exact for ALL coordinate differences fitting in signed 64-bit (|dx|, |dy| < 2^63).
+pub fn orient2d_sign(ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64) -> i64 {
+    let dx1: i64 = bx wrap- ax
+    let dy1: i64 = by wrap- ay
+    let dx2: i64 = cx wrap- ax
+    let dy2: i64 = cy wrap- ay
+    let p_neg: u64 = is_neg_i64(dx1) ^ is_neg_i64(dy2)
+    let q_neg: u64 = is_neg_i64(dy1) ^ is_neg_i64(dx2)
+    let p: Pair64 = mul_u64_wide(abs_i64_u64(dx1), abs_i64_u64(dy2))
+    let q: Pair64 = mul_u64_wide(abs_i64_u64(dy1), abs_i64_u64(dx2))
+    let p_zero: u64 = select((p.hi == 0) && (p.lo == 0), 1, 0)
+    let q_zero: u64 = select((q.hi == 0) && (q.lo == 0), 1, 0)
+    let ps: u64 = select(p_zero == 1, 0, p_neg)
+    let qs: u64 = select(q_zero == 1, 0, q_neg)
+    if (p_zero == 1) && (q_zero == 1) {
+        0
+    } else {
+        if ps != qs {
+            if (p_zero == 0) && (ps == 1) {
+                -1
+            } else {
+                if (q_zero == 0) && (qs == 1) {
+                    1
+                } else {
+                    if p_zero == 1 { 1 } else { -1 }
+                }
+            }
+        } else {
+            let c: i64 = cmp_u128(p.hi, p.lo, q.hi, q.lo)
+            select(ps == 1, 0 wrap- c, c)
+        }
+    }
+}
+
+// Exact 3D orientation determinant (6 * signed tetrahedron volume).
+// Exact in i64 for |coord_diff| <= 2^20; wrapping-clean (zero UB) for all i64.
+pub fn orient3d_exact(
+    ax: i64, ay: i64, az: i64,
+    bx: i64, by: i64, bz: i64,
+    cx: i64, cy: i64, cz: i64,
+    dx: i64, dy: i64, dz: i64
+) -> i64 {
+    let bdx: i64 = bx wrap- ax
+    let bdy: i64 = by wrap- ay
+    let bdz: i64 = bz wrap- az
+    let cdx: i64 = cx wrap- ax
+    let cdy: i64 = cy wrap- ay
+    let cdz: i64 = cz wrap- az
+    let ddx: i64 = dx wrap- ax
+    let ddy: i64 = dy wrap- ay
+    let ddz: i64 = dz wrap- az
+    let m0: i64 = (cdy wrap* ddz) wrap- (cdz wrap* ddy)
+    let m1: i64 = (cdx wrap* ddz) wrap- (cdz wrap* ddx)
+    let m2: i64 = (cdx wrap* ddy) wrap- (cdy wrap* ddx)
+    ((bdx wrap* m0) wrap- (bdy wrap* m1)) wrap+ (bdz wrap* m2)
+}
+
+// Exact lifted 2D incircle sign (-1 outside, 0 cocircular, +1 inside for CCW a,b,c).
+// Uses exact two's-complement 128-bit sum of 3 products (exact for |coord_diff| <= 2^30).
+pub fn incircle2d_sign(
+    ax: i64, ay: i64,
+    bx: i64, by: i64,
+    cx: i64, cy: i64,
+    dx: i64, dy: i64
+) -> i64 {
+    let adx: i64 = ax wrap- dx
+    let ady: i64 = ay wrap- dy
+    let bdx: i64 = bx wrap- dx
+    let bdy: i64 = by wrap- dy
+    let cdx: i64 = cx wrap- dx
+    let cdy: i64 = cy wrap- dy
+
+    let alift: i64 = (adx wrap* adx) wrap+ (ady wrap* ady)
+    let blift: i64 = (bdx wrap* bdx) wrap+ (bdy wrap* bdy)
+    let clift: i64 = (cdx wrap* cdx) wrap+ (cdy wrap* cdy)
+
+    let bc_minor: i64 = (bdx wrap* cdy) wrap- (bdy wrap* cdx)
+    let ca_minor: i64 = (cdx wrap* ady) wrap- (cdy wrap* adx)
+    let ab_minor: i64 = (adx wrap* bdy) wrap- (ady wrap* bdx)
+
+    let t0: Pair64 = mul_s64_to_tc128(alift, bc_minor)
+    let t1: Pair64 = mul_s64_to_tc128(blift, ca_minor)
+    let t2: Pair64 = mul_s64_to_tc128(clift, ab_minor)
+
+    let s01: Pair64 = add_u128(t0.hi, t0.lo, t1.hi, t1.lo)
+    let s012: Pair64 = add_u128(s01.hi, s01.lo, t2.hi, t2.lo)
+    sign_tc128(s012.hi, s012.lo)
+}
+
+// ============================================================================
+// 2. Exact Segment Intersection & R4 AABB Overlap
+// ============================================================================
+
+priv fn on_segment_bbox(px: i64, py: i64, qx: i64, qy: i64, rx: i64, ry: i64) -> u64 {
+    let min_x: i64 = select(px < rx, px, rx)
+    let max_x: i64 = select(px > rx, px, rx)
+    let min_y: i64 = select(py < ry, py, ry)
+    let max_y: i64 = select(py > ry, py, ry)
+    select((min_x <= qx) && (qx <= max_x) && (min_y <= qy) && (qy <= max_y), 1, 0)
+}
+
+// Closed segment intersection [a,b] ∩ [c,d] ≠ ∅ (1 = hit, 0 = disjoint).
+pub fn seg_intersect_exact(
+    ax: i64, ay: i64, bx: i64, by: i64,
+    cx: i64, cy: i64, dx: i64, dy: i64
+) -> u64 {
+    let o1: i64 = orient2d_sign(ax, ay, bx, by, cx, cy)
+    let o2: i64 = orient2d_sign(ax, ay, bx, by, dx, dy)
+    let o3: i64 = orient2d_sign(cx, cy, dx, dy, ax, ay)
+    let o4: i64 = orient2d_sign(cx, cy, dx, dy, bx, by)
+    let proper: u64 = select(((o1 wrap* o2) < 0) && ((o3 wrap* o4) < 0), 1, 0)
+    let c1: u64 = select((o1 == 0) && (on_segment_bbox(ax, ay, cx, cy, bx, by) == 1), 1, 0)
+    let c2: u64 = select((o2 == 0) && (on_segment_bbox(ax, ay, dx, dy, bx, by) == 1), 1, 0)
+    let c3: u64 = select((o3 == 0) && (on_segment_bbox(cx, cy, ax, ay, dx, dy) == 1), 1, 0)
+    let c4: u64 = select((o4 == 0) && (on_segment_bbox(cx, cy, bx, by, dx, dy) == 1), 1, 0)
+    select((proper | c1 | c2 | c3 | c4) != 0, 1, 0)
+}
+
+// Exact 2D AABB overlap using Seed v5.4 Direct-Product Ring R4 = (min_x, max_x, min_y, max_y).
+pub fn aabb_overlap_r4(a: R4, b: R4) -> u64 {
+    let amin_x: u64 = r4_lane(a, 0)
+    let amax_x: u64 = r4_lane(a, 1)
+    let amin_y: u64 = r4_lane(a, 2)
+    let amax_y: u64 = r4_lane(a, 3)
+    let bmin_x: u64 = r4_lane(b, 0)
+    let bmax_x: u64 = r4_lane(b, 1)
+    let bmin_y: u64 = r4_lane(b, 2)
+    let bmax_y: u64 = r4_lane(b, 3)
+    select((amin_x <= bmax_x) && (bmin_x <= amax_x) && (amin_y <= bmax_y) && (bmin_y <= amax_y), 1, 0)
+}
+
+// Zero-carry lane-wise translation of an R4 AABB by (dx, dx, dy, dy).
+pub fn aabb_translate_r4(box_in: R4, dx: u64, dy: u64) -> R4 {
+    let d: R4 = r4_pack(dx, dx, dy, dy)
+    r4_add(box_in, d)
+}
+
+// Scalar 2D AABB overlap matching aabb_overlap_r4 lane-for-lane (for SMT proof).
+pub fn aabb_overlap_scalar(
+    ax0: u32, ax1: u32, ay0: u32, ay1: u32,
+    bx0: u32, bx1: u32, by0: u32, by1: u32
+) -> u64 {
+    select((ax0 <= bx1) && (bx0 <= ax1) && (ay0 <= by1) && (by0 <= ay1), 1, 0)
+}
+
+// ============================================================================
+// 3. Reversible Integer Symplectic / Velocity Verlet Integrator (Erase(0))
+// ============================================================================
+
+// Pure reversible drift shear on 2-field Phase2: (x, v) |-> (x + v, v).
+pub fn verlet_pos_step(s: Phase2) -> Phase2 {
+    let mut x: i64 = s.x
+    let mut v: i64 = s.v
+    x = x wrap+ v
+    Phase2 { x: x, v: v }
+}
+
+// Pure reversible kick shear on 2-field Phase2: (x, v) |-> (x, v + x).
+pub fn verlet_vel_step(s: Phase2) -> Phase2 {
+    let mut x: i64 = s.x
+    let mut v: i64 = s.v
+    v = v wrap+ x
+    Phase2 { x: x, v: v }
+}
+
+// Exact inverse drift shear: (x, v) |-> (x - v, v).
+pub fn verlet_pos_inv(s: Phase2) -> Phase2 {
+    let mut x: i64 = s.x
+    let mut v: i64 = s.v
+    x = x wrap- v
+    Phase2 { x: x, v: v }
+}
+
+// Exact inverse kick shear: (x, v) |-> (x, v - x).
+pub fn verlet_vel_inv(s: Phase2) -> Phase2 {
+    let mut x: i64 = s.x
+    let mut v: i64 = s.v
+    v = v wrap- x
+    Phase2 { x: x, v: v }
+}
+
+// Full Kick-Drift-Kick (Velocity Verlet) symplectic step:
+//   v1 = v + a; x1 = x + v1; v2 = v1 + a.
+pub fn verlet_kdk_step(s: VerletState) -> VerletState {
+    let v1: i64 = s.v wrap+ s.a
+    let x1: i64 = s.x wrap+ v1
+    let v2: i64 = v1 wrap+ s.a
+    VerletState { x: x1, v: v2, a: s.a }
+}
+
+// Exact inverse of verlet_kdk_step recovering genesis (x, v, a) bit-for-bit.
+pub fn verlet_kdk_inv(s: VerletState) -> VerletState {
+    let v1: i64 = s.v wrap- s.a
+    let x0: i64 = s.x wrap- v1
+    let v0: i64 = v1 wrap- s.a
+    VerletState { x: x0, v: v0, a: s.a }
+}
+
+// ============================================================================
+// 4. Proof-Carrying Bounded Batch AABB Collision Check (32B records, R4)
+// ============================================================================
+// Each 32-byte record holds two packed R4 boxes (u32 LE lanes: min_x, max_x, min_y, max_y):
+//   [0..16)  box_a
+//   [16..32) box_b
+
+pub fn geom_batch_collide(wire: Slice<u8>, count: u64) -> u64 {
+    let len: u64 = slice_len(wire)
+    let max_recs: u64 = len >> 5
+    let clamped: u64 = select(count > 64, 64, count)
+    let n: u64 = select(clamped > max_recs, max_recs, clamped)
+    let mut hits: u64 = 0
+    step(64) i {
+        if i < n {
+            let off_a: u64 = i << 5
+            let off_b: u64 = off_a wrap+ 16
+            if (off_a + 16 <= len) && (off_b + 16 <= len) {
+                let box_a: R4 = r4_load(wire, off_a)
+                let box_b: R4 = r4_load(wire, off_b)
+                if aabb_overlap_r4(box_a, box_b) == 1 {
+                    hits = hits wrap+ 1
+                }
+            }
+        }
+    }
+    hits
+}
+
+// ============================================================================
+// 5. Universal Formal Properties (SMT: seed prove --strict)
+// ============================================================================
+
+property "prop_orient2d_antisym_bc" (ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64) {
+    assert_eq(orient2d_exact(ax, ay, cx, cy, bx, by), 0 wrap- orient2d_exact(ax, ay, bx, by, cx, cy))
+}
+
+property "prop_orient2d_collinear_aa" (ax: i64, ay: i64, cx: i64, cy: i64) {
+    assert_eq(orient2d_exact(ax, ay, ax, ay, cx, cy), 0)
+}
+
+property "prop_orient2d_translate_inv" (ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64, tx: i64, ty: i64) {
+    assert_eq(
+        orient2d_exact(ax wrap+ tx, ay wrap+ ty, bx wrap+ tx, by wrap+ ty, cx wrap+ tx, cy wrap+ ty),
+        orient2d_exact(ax, ay, bx, by, cx, cy)
+    )
+}
+
+property "prop_verlet_pos_roundtrip" (x: i64, v: i64) {
+    let s0: Phase2 = Phase2 { x: x, v: v }
+    let s1: Phase2 = verlet_pos_step(s0)
+    let s2: Phase2 = verlet_pos_inv(s1)
+    assert_eq((s2.x == s0.x) && (s2.v == s0.v), true)
+}
+
+property "prop_verlet_vel_roundtrip" (v: i64, a: i64) {
+    let s0: Phase2 = Phase2 { x: v, v: a }
+    let s1: Phase2 = verlet_vel_step(s0)
+    let s2: Phase2 = verlet_vel_inv(s1)
+    assert_eq((s2.x == s0.x) && (s2.v == s0.v), true)
+}
+
+property "prop_verlet_kdk_roundtrip" (x: i64, v: i64, a: i64) {
+    let s0: VerletState = VerletState { x: x, v: v, a: a }
+    let s1: VerletState = verlet_kdk_step(s0)
+    let s2: VerletState = verlet_kdk_inv(s1)
+    assert_eq((s2.x == s0.x) && (s2.v == s0.v) && (s2.a == s0.a), true)
+}
+
+property "prop_aabb_scalar_symm" (ax0: u32, ax1: u32, ay0: u32, ay1: u32, bx0: u32, bx1: u32, by0: u32, by1: u32) {
+    assert_eq(aabb_overlap_scalar(ax0, ax1, ay0, ay1, bx0, bx1, by0, by1), aabb_overlap_scalar(bx0, bx1, by0, by1, ax0, ax1, ay0, ay1))
+}
+
+// ============================================================================
+// 6. Unit & Integration Tests (seed test & seed test --arm64)
+// ============================================================================
+
+test "geom_orient_and_incircle" {
+    assert_eq(orient2d_exact(0, 0, 1, 0, 0, 1), 1)
+    assert_eq(orient2d_exact(0, 0, 0, 1, 1, 0), -1)
+    assert_eq(orient2d_exact(0, 0, 5, 5, 9, 9), 0)
+    // Shewchuk-style large offset near-collinear exact sign
+    assert_eq(orient2d_sign(1000000000, 1000000000, 1000000004, 1000000003, 1000000007, 1000000005), -1)
+    assert_eq(orient2d_sign(0, 0, 1000000000, 1000000000, 1000000001, 1000000000), -1)
+    // Exact 3D orientation (right-handed basis = +1)
+    assert_eq(orient3d_exact(0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1), 1)
+    assert_eq(orient3d_exact(0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0), -1)
+    assert_eq(orient3d_exact(0, 0, 5, 1, 0, 5, 0, 1, 5, 7, 9, 5), 0)
+    // Exact incircle2d_sign (cocircular=0, inside=+1, outside=-1)
+    assert_eq(incircle2d_sign(1, 0, 0, 1, -1, 0, 0, -1), 0)
+    assert_eq(incircle2d_sign(1, 0, 0, 1, -1, 0, 0, 0), 1)
+    assert_eq(incircle2d_sign(1, 0, 0, 1, -1, 0, 5, 5), -1)
+    // Segment intersection (crossing, endpoint touch, disjoint)
+    assert_eq(seg_intersect_exact(0, 0, 10, 10, 0, 10, 10, 0), 1)
+    assert_eq(seg_intersect_exact(0, 0, 5, 5, 5, 5, 10, 0), 1)
+    assert_eq(seg_intersect_exact(0, 0, 5, 0, 6, 0, 10, 0), 0)
+}
+
+test "geom_verlet_and_batch_r4" {
+    let s0: VerletState = VerletState { x: 100, v: -7, a: 3 }
+    let s1: VerletState = verlet_kdk_step(s0)
+    let s2: VerletState = verlet_kdk_inv(s1)
+    assert_eq(s2.x, 100)
+    assert_eq(s2.v, -7)
+    assert_eq(s2.a, 3)
+
+    // R4 AABB overlap & translation
+    let a: R4 = r4_pack(10, 20, 10, 20)
+    let b: R4 = r4_pack(15, 25, 15, 25)
+    let c: R4 = r4_pack(30, 40, 30, 40)
+    assert_eq(aabb_overlap_r4(a, b), 1)
+    assert_eq(aabb_overlap_r4(a, c), 0)
+    assert_eq(aabb_overlap_scalar(10, 20, 10, 20, 15, 25, 15, 25), 1)
+    assert_eq(aabb_overlap_scalar(10, 20, 10, 20, 30, 40, 30, 40), 0)
+    let p0: Phase2 = Phase2 { x: 100, v: -7 }
+    let p1: Phase2 = verlet_pos_inv(verlet_pos_step(p0))
+    assert_eq(p1.x, 100)
+    assert_eq(p1.v, -7)
+    let ta: R4 = aabb_translate_r4(a, 100, 200)
+    let tb: R4 = aabb_translate_r4(b, 100, 200)
+    assert_eq(aabb_overlap_r4(ta, tb), 1)
+
+    // Batch collide over 3 fixed 32B records: hit, miss, touch-hit => 2
+    let mut mem: Arena<96>
+    let mut ws: Slice<u8> = slice_of(mem, 96)
+    let _w0: u64 = r4_store(ws, 0, a)
+    let _w1: u64 = r4_store(ws, 16, b)
+    let _w2: u64 = r4_store(ws, 32, a)
+    let _w3: u64 = r4_store(ws, 48, c)
+    let _w4: u64 = r4_store(ws, 64, r4_pack(0, 5, 0, 5))
+    let _w5: u64 = r4_store(ws, 80, r4_pack(5, 9, 5, 9))
+    assert_eq(geom_batch_collide(ws, 3), 2)
+}

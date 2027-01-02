@@ -1,0 +1,325 @@
+namespace policy_sheaf
+
+// Information-Flow x Policy Sheaf (H^1) Capability Arbiter Kernel
+// Zero heap, zero float, zero '/', zero unbounded loops, fail-closed B4,
+// constant-time Secret<u64> capability evaluation, strict static bounds proof.
+
+pub cell64 PolicyEdge64 {
+    src_id: u64
+    dst_id: u64
+    cap_mask: u64
+    src_label: u64
+    dst_label: u64
+    src_comp: u64
+    verdict: u32
+    holonomy: u32
+    edge_parity: u32
+    pad: Vector<u8, 4>
+}
+
+// B4 Belnap-Dunn policy verdict bilattice (matching std_core_logic):
+//   0 (00) = BOT   (unknown / no policy evidence -> fail closed)
+//   1 (01) = DENY  (explicit deny                -> dominates ALLOW)
+//   2 (10) = ALLOW (explicit allow               -> ONLY granted verdict)
+//   3 (11) = TOP   (contradiction / conflict     -> fail closed)
+pub fn b4_policy_fuse(a: u64, b: u64) -> u64 {
+    (a | b) & 3
+}
+
+// Fail-closed grant gate: returns 1 iff verdict == ALLOW (2); never BOT/DENY/TOP.
+pub fn b4_is_granted(verdict: u64) -> u64 {
+    select((verdict & 3) == 2, 1, 0)
+}
+
+// Discrete F_2 Cech 1-cocycle holonomy on a 3-hop capability triangle (H^1 != 0 iff 1).
+pub fn policy_h1_holonomy3(d01: u64, d12: u64, d20: u64) -> u64 {
+    ((d01 ^ d12) ^ d20) & 1
+}
+
+// Discrete F_2 Cech 1-cocycle holonomy on a 4-hop capability cycle (H^1 != 0 iff 1).
+pub fn policy_h1_holonomy4(d01: u64, d12: u64, d23: u64, d30: u64) -> u64 {
+    (((d01 ^ d12) ^ d23) ^ d30) & 1
+}
+
+// Bell-LaPadula / information-flow lattice check:
+//   - sensitivity non-decreasing (src_level <= dst_level)
+//   - source compartment mask is a subset of destination compartment mask
+pub fn taint_flow_allowed(src_level: u64, dst_level: u64, src_comp: u64, dst_comp: u64) -> u64 {
+    let lvl_ok: u64 = select(src_level <= dst_level, 1, 0)
+    let comp_ok: u64 = select((src_comp & dst_comp) == src_comp, 1, 0)
+    select((lvl_ok == 1) && (comp_ok == 1), 1, 0)
+}
+
+// Constant-time capability evaluator (100% branchless, zero Secret branches).
+// secret_cap layout:
+//   bits [0..3]  : clearance level (0..15)
+//   bits [4..63] : capability permission bits
+// Grants ((secret_cap & 0xFFFFFFFFFFFFFFF0) & policy_mask) | clearance iff:
+//   clearance >= req_level, req_level <= 15, and (policy_mask & 1) == 1.
+// Otherwise returns 0. Pure bitwise arithmetic (no conditional branches).
+pub fn ct_cap_eval(secret_cap: Secret<u64>, req_level: u64, policy_mask: u64) -> Secret<u64> {
+    let clearance: Secret<u64> = secret_cap & 0xF
+    let req_lo: u64 = req_level & 0xF
+    let diff: Secret<u64> = clearance wrap- req_lo
+    let ge_bit: Secret<u64> = ((diff >> 63) ^ 1) & 1
+    let req_hi: u64 = req_level >> 4
+    let req_hi_nz: u64 = (req_hi | (0 wrap- req_hi)) >> 63
+    let lvl_ok: u64 = (req_hi_nz ^ 1) & 1
+    let pol_ok: u64 = policy_mask & 1
+    let gate_bit: Secret<u64> = ge_bit & lvl_ok & pol_ok
+    let full_mask: Secret<u64> = 0 wrap- gate_bit
+    let perm_bits: Secret<u64> = (secret_cap & 0xFFFFFFFFFFFFFFF0) & policy_mask
+    (perm_bits | clearance) & full_mask
+}
+
+// Parse & audit up to 64 fixed 16-byte edge records with strict bounds guards:
+//   [0]      src_id (u8)
+//   [1]      dst_id (u8)
+//   [2]      src_level (u8)
+//   [3]      dst_level (u8)
+//   [4..8)   src_comp (u32 LE)
+//   [8..12)  dst_comp (u32 LE)
+//   [12]     b4_verdict (0=BOT, 1=DENY, 2=ALLOW, 3=TOP)
+//   [13]     edge_parity (low bit in F_2)
+//   [14]     flags (bit 0 = close 3-hop cycle w/ prev 2, bit 1 = close 4-hop cycle w/ prev 3)
+//   [15]     reserved
+// Returns bitmask of detected violations (0 = clean):
+//   bit 0 (0x01) = malformed count or buffer length
+//   bit 1 (0x02) = fail-closed B4 denial (BOT, DENY, or TOP)
+//   bit 2 (0x04) = information-flow / taint violation
+//   bit 3 (0x08) = 3-hop policy sheaf holonomy violation (H^1 != 0)
+//   bit 4 (0x10) = 4-hop policy sheaf holonomy violation (H^1 != 0)
+//   bit 5 (0x20) = B4 conflict (TOP) detected
+pub fn policy_audit_graph(edges: Slice<u8>, count: u64) -> u64 {
+    let len: u64 = slice_len(edges)
+    if (count == 0) || (count > 64) {
+        1
+    } else {
+        let need: u64 = count << 4
+        if need > len {
+            1
+        } else {
+            let mut flags_out: u64 = 0
+            let mut fused_all: u64 = 0
+            let mut p1: u64 = 0
+            let mut p2: u64 = 0
+            let mut p3: u64 = 0
+            step(64) i {
+                if i < count {
+                    let off: u64 = i << 4
+                    let off_slv: u64 = off wrap+ 2
+                    let off_dlv: u64 = off wrap+ 3
+                    let off_sc: u64 = off wrap+ 4
+                    let off_dc: u64 = off wrap+ 8
+                    let off_ver: u64 = off wrap+ 12
+                    let off_par: u64 = off wrap+ 13
+                    let off_flg: u64 = off wrap+ 14
+
+                    let mut src_lv: u64 = 0
+                    let mut dst_lv: u64 = 0
+                    let mut src_comp: u64 = 0
+                    let mut dst_comp: u64 = 0
+                    let mut verdict: u64 = 0
+                    let mut parity: u64 = 0
+                    let mut rec_flags: u64 = 0
+
+                    if off_slv < len {
+                        src_lv = edges[off_slv]
+                    } else {
+                        flags_out = flags_out | 1
+                    }
+                    if off_dlv < len {
+                        dst_lv = edges[off_dlv]
+                    } else {
+                        flags_out = flags_out | 1
+                    }
+                    if off_sc + 4 <= len {
+                        src_comp = slice_load_u32_le(edges, off_sc)
+                    } else {
+                        flags_out = flags_out | 1
+                    }
+                    if off_dc + 4 <= len {
+                        dst_comp = slice_load_u32_le(edges, off_dc)
+                    } else {
+                        flags_out = flags_out | 1
+                    }
+                    if off_ver < len {
+                        verdict = edges[off_ver]
+                    } else {
+                        flags_out = flags_out | 1
+                    }
+                    if off_par < len {
+                        parity = edges[off_par] & 1
+                    } else {
+                        flags_out = flags_out | 1
+                    }
+                    if off_flg < len {
+                        rec_flags = edges[off_flg]
+                    } else {
+                        flags_out = flags_out | 1
+                    }
+
+                    fused_all = b4_policy_fuse(fused_all, verdict)
+                    if b4_is_granted(verdict) == 0 {
+                        flags_out = flags_out | 2
+                    }
+                    if (verdict & 3) == 3 {
+                        flags_out = flags_out | 32
+                    }
+                    if taint_flow_allowed(src_lv, dst_lv, src_comp, dst_comp) == 0 {
+                        flags_out = flags_out | 4
+                    }
+                    if ((rec_flags & 1) == 1) && (i >= 2) {
+                        if policy_h1_holonomy3(p2, p1, parity) != 0 {
+                            flags_out = flags_out | 8
+                        }
+                    }
+                    if ((rec_flags & 2) == 2) && (i >= 3) {
+                        if policy_h1_holonomy4(p3, p2, p1, parity) != 0 {
+                            flags_out = flags_out | 16
+                        }
+                    }
+                    p3 = p2
+                    p2 = p1
+                    p1 = parity
+                }
+            }
+            if (fused_all & 3) == 3 {
+                flags_out = flags_out | 32
+            }
+            flags_out
+        }
+    }
+}
+
+// Universal formal properties (proved over ALL inputs via seed prove --strict).
+property "prop_b4_deny_dominates" (a: u64) {
+    assert_eq(b4_is_granted(b4_policy_fuse(a, 1)), 0)
+}
+
+property "prop_b4_top_absorbing" (a: u64) {
+    assert_eq(b4_policy_fuse(a, 3), 3)
+}
+
+property "prop_b4_bot_never_grants" (_x: u64) {
+    assert_eq(b4_is_granted(0), 0)
+}
+
+property "prop_b4_allow_fuse_deny_top" (_x: u64) {
+    assert_eq(b4_policy_fuse(2, 1), 3)
+}
+
+property "prop_h1_coboundary3_zero" (s0: u64, s1: u64, s2: u64) {
+    assert_eq(policy_h1_holonomy3((s0 ^ s1) & 1, (s1 ^ s2) & 1, (s2 ^ s0) & 1), 0)
+}
+
+property "prop_h1_coboundary4_zero" (s0: u64, s1: u64, s2: u64, s3: u64) {
+    assert_eq(
+        policy_h1_holonomy4((s0 ^ s1) & 1, (s1 ^ s2) & 1, (s2 ^ s3) & 1, (s3 ^ s0) & 1),
+        0
+    )
+}
+
+property "prop_taint_reflexive" (lvl: u64, comp: u64) {
+    assert_eq(taint_flow_allowed(lvl, lvl, comp, comp), 1)
+}
+
+property "prop_taint_blocks_downgrade" (src_lv: u64, dst_lv: u64, comp: u64) {
+    let ok = if dst_lv < src_lv {
+        select(taint_flow_allowed(src_lv, dst_lv, comp, comp) == 0, 1, 0)
+    } else {
+        1
+    }
+    assert_eq(ok, 1)
+}
+
+test "policy_sheaf_unit_primitives" {
+    // B4 bilattice & fail-closed checks
+    assert_eq(b4_policy_fuse(0, 2), 2)
+    assert_eq(b4_policy_fuse(2, 1), 3)
+    assert_eq(b4_policy_fuse(3, 2), 3)
+    assert_eq(b4_is_granted(0), 0)
+    assert_eq(b4_is_granted(1), 0)
+    assert_eq(b4_is_granted(2), 1)
+    assert_eq(b4_is_granted(3), 0)
+
+    // H^1 holonomy checks (3-hop and 4-hop)
+    assert_eq(policy_h1_holonomy3(0, 0, 0), 0)
+    assert_eq(policy_h1_holonomy3(1, 0, 1), 0)
+    assert_eq(policy_h1_holonomy3(0, 0, 1), 1)
+    assert_eq(policy_h1_holonomy4(1, 0, 1, 0), 0)
+    assert_eq(policy_h1_holonomy4(1, 0, 0, 0), 1)
+
+    // Bell-LaPadula taint lattice checks
+    assert_eq(taint_flow_allowed(1, 3, 0x3, 0x7), 1)
+    assert_eq(taint_flow_allowed(3, 2, 0x3, 0x3), 0)
+    assert_eq(taint_flow_allowed(1, 2, 0x5, 0x3), 0)
+}
+
+test "policy_sheaf_audit_graph" {
+    let mut buf: Arena<64>
+    let mut s: Slice<u8> = slice_of(buf, 64)
+
+    // Edge 0: 0->1, lv 0->1, comp 1->3, ALLOW(2), parity 0, flags 0
+    s[0] = 0
+    s[1] = 1
+    s[2] = 0
+    s[3] = 1
+    let _c0: u64 = slice_store_u32_le(s, 4, 1)
+    let _d0: u64 = slice_store_u32_le(s, 8, 3)
+    s[12] = 2
+    s[13] = 0
+    s[14] = 0
+
+    // Edge 1: 1->2, lv 1->2, comp 3->7, ALLOW(2), parity 0, flags 0
+    s[16] = 1
+    s[17] = 2
+    s[18] = 1
+    s[19] = 2
+    let _c1: u64 = slice_store_u32_le(s, 20, 3)
+    let _d1: u64 = slice_store_u32_le(s, 24, 7)
+    s[28] = 2
+    s[29] = 0
+    s[30] = 0
+
+    // Edge 2: 2->0, lv 2->2, comp 7->7, ALLOW(2), parity 0, flags 1 (close 3-cycle)
+    s[32] = 2
+    s[33] = 0
+    s[34] = 2
+    s[35] = 2
+    let _c2: u64 = slice_store_u32_le(s, 36, 7)
+    let _d2: u64 = slice_store_u32_le(s, 40, 7)
+    s[44] = 2
+    s[45] = 0
+    s[46] = 1
+
+    // Clean 3-cycle (H^1 == 0)
+    assert_eq(policy_audit_graph(s, 3), 0)
+
+    // Inject twisted parity on edge 2 -> H^1 != 0 (bit 3 = 8)
+    s[45] = 1
+    assert_eq(policy_audit_graph(s, 3), 8)
+
+    // Inject DENY(1) on edge 1 -> bit 1 (2) | bit 3 (8) | bit 5 (32, ALLOW+DENY=TOP) = 42
+    s[28] = 1
+    assert_eq(policy_audit_graph(s, 3), 42)
+
+    // Restore edge 1, edge 2 parity, add edge 3 closing 4-cycle with twisted parity
+    s[28] = 2
+    s[45] = 0
+    s[46] = 0
+    s[48] = 3
+    s[49] = 0
+    s[50] = 2
+    s[51] = 3
+    let _c3: u64 = slice_store_u32_le(s, 52, 7)
+    let _d3: u64 = slice_store_u32_le(s, 56, 7)
+    s[60] = 2
+    s[61] = 1
+    s[62] = 2
+    assert_eq(policy_audit_graph(s, 4), 16)
+
+    // Oversized count -> malformed bit 0 (1)
+    assert_eq(policy_audit_graph(s, 5), 1)
+    assert_eq(policy_audit_graph(s, 0), 1)
+}

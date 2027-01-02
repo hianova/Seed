@@ -328,18 +328,7 @@ static uint32_t smt_sh(smt_ctx_t *c, const char *op, uint32_t a, uint32_t k) {
 }
 
 static uint32_t smt_ite(smt_ctx_t *c, uint32_t cond_b, uint32_t tv, uint32_t fv) {
-    if (tv == fv) return tv;
-    uint32_t id = c->next_id++;
-    seed_buf_puts(&c->sb, "(define-const ");
-    smt_put_s(&c->sb, id);
-    seed_buf_puts(&c->sb, " (_ BitVec 64) (ite ");
-    smt_put_b(&c->sb, cond_b);
-    seed_buf_putc(&c->sb, ' ');
-    smt_put_s(&c->sb, tv);
-    seed_buf_putc(&c->sb, ' ');
-    smt_put_s(&c->sb, fv);
-    seed_buf_puts(&c->sb, "))\n");
-    return id;
+    return seed_smt_emit_ite(&c->sb, &c->next_id, cond_b, tv, fv);
 }
 
 static smt_val_t smt_val_scalar(uint32_t id) {
@@ -504,19 +493,7 @@ static bool smt_eval_node(smt_ctx_t *c, const seed_unit_t *u, const seed_fn_decl
                           uint32_t call_depth, uint32_t ast_depth, smt_val_t *out);
 
 static uint32_t smt_flatten_block(const seed_unit_t *u, uint32_t node, uint32_t *stmts, uint32_t cap) {
-    uint32_t rev[256];
-    uint32_t rc = 0U;
-    uint32_t cur = node;
-    while (cur > 0U && cur < u->skel_count && u->skel[cur].op == SEED_OP_BLOCK && rc < 255U) {
-        rev[rc++] = u->skel[cur].b;
-        cur = u->skel[cur].a;
-    }
-    if (cur > 0U && cur < u->skel_count && rc < 255U) rev[rc++] = cur;
-    uint32_t oc = 0U;
-    for (uint32_t i = rc; i > 0U && oc < cap; --i) {
-        stmts[oc++] = rev[i - 1U];
-    }
-    return oc;
+    return seed_sdag_flatten_block(u, node, stmts, cap);
 }
 
 static bool smt_eval_fn_inline(smt_ctx_t *c, const seed_unit_t *u, const seed_fn_decl_t *fn,

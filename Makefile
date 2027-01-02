@@ -10,18 +10,17 @@ CFLAGS := -std=c17 -O2 -Wall -Wextra -Werror
 
 SEED_SRCS := compiler/seed_sdag.c compiler/seed_lens.c compiler/seed_air.c \
              compiler/seed_diag.c compiler/seed_emit_c17.c compiler/seed_emit_lean.c \
-             compiler/seed_emit_wasm.c compiler/seed_emit_ts.c compiler/seed_emit_wgsl.c \
+             compiler/seed_emit_wasm.c compiler/seed_emit_r1cs.c \
              compiler/seed_emit_arm64.c compiler/seed_audit_bin.c \
-             compiler/seed_mdl.c compiler/seed_audit_lean.c compiler/seed_vcs.c \
-             compiler/seed_runner.c compiler/seed_interp.c compiler/seed_pkg.c \
-             compiler/seed_mcp.c compiler/seed_lsp.c compiler/seed_synth.c \
+             compiler/seed_mdl.c compiler/seed_audit_lean.c \
+             compiler/seed_runner.c compiler/seed_interp.c compiler/seed_synth.c \
              compiler/seed_egraph.c compiler/seed_smt.c compiler/seed_cegar.c \
              compiler/seed_evidence.c compiler/seed_causal.c compiler/seed_rev.c \
              compiler/seed_thermo.c compiler/seed_cli.c
 SEED_OBJS := $(patsubst compiler/%.c,$(OBJ_DIR)/%.o,$(SEED_SRCS))
 
 PREFIX ?= /usr/local
-.PHONY: all fast verify-all test test-vcs verify verify-v02 verify-v05 verify-v06 verify-v07 verify-v08 verify-v10 verify-v20 verify-v21 verify-v22 verify-v30 verify-v31 verify-v40 verify-v50 verify-v51 verify-v52 verify-v53 verify-v54 audit-host fuzz install poc selfhost selfhost-sdag selfhost-zero-c clean
+.PHONY: all fast verify-all test verify verify-v02 verify-v05 verify-v06 verify-v07 verify-v08 verify-v10 verify-v20 verify-v21 verify-v22 verify-v30 verify-v31 verify-v40 verify-v50 verify-v51 verify-v52 verify-v53 verify-v54 verify-consensus verify-v60 audit-host fuzz install poc selfhost selfhost-sdag selfhost-zero-c clean
 
 all: $(BUILD)/seed
 
@@ -67,12 +66,9 @@ fast: $(BUILD)/seed
 	@./$(BUILD)/seed cegar guard tests/adversarial_prove/25_false_property_int64_min.seed
 
 verify-all:
-	$(MAKE) -j$(NCPU) verify verify-v02 verify-v05 verify-v06 verify-v07 verify-v08 verify-v10 verify-v20 verify-v21 verify-v22 verify-v30 verify-v31 verify-v40 verify-v50 verify-v51 verify-v52 verify-v53 verify-v54 selfhost selfhost-sdag
+	$(MAKE) -j$(NCPU) verify verify-v02 verify-v05 verify-v06 verify-v07 verify-v08 verify-v10 verify-v20 verify-v21 verify-v22 verify-v30 verify-v31 verify-v40 verify-v50 verify-v51 verify-v52 verify-v53 verify-v54 verify-consensus verify-v60 selfhost selfhost-sdag
 
-test-vcs: all
-	@./tests/test_vcs.sh
-
-test: all test-vcs
+test: all
 	@./$(BUILD)/seed >/dev/null 2>&1 || true
 	@for f in tests/adversarial/*.seed; do \
 		if ./$(BUILD)/seed check --agent "$$f" >/dev/null 2>&1; then \
@@ -108,8 +104,6 @@ verify: all test $(BUILD)/riemann_ring0.o
 	./$(BUILD)/seed mdl --scan compiler --strict
 	./$(BUILD)/seed audit-bin --arm64 --pure-gpr --no-path-leaks --strict $(BUILD)/riemann_ring0.o
 	./$(BUILD)/seed audit-bin --wasm --ring0 --no-path-leaks --strict $(BUILD)/std_math.wasm $(BUILD)/std_superpos.wasm $(BUILD)/std_jet2.wasm $(BUILD)/std_searu.wasm $(BUILD)/std_lifting_fwht.wasm $(BUILD)/std_info_unitary.wasm $(BUILD)/std_sound_epistemic.wasm $(BUILD)/std_bloom_spatial.wasm $(BUILD)/luna1849_ledger.wasm $(BUILD)/riemann_siegel.wasm
-	./$(BUILD)/seed emit-wgsl std/core/spatial.seed -o $(BUILD)/verify_spatial.wgsl
-	./$(BUILD)/seed audit-bin --gpu --strict $(BUILD)/verify_spatial.wgsl
 
 audit-host: all
 	@if [ -n "$(AUDITOR)" ] && command -v "$(AUDITOR)" >/dev/null 2>&1; then \
@@ -139,8 +133,6 @@ verify-v05: all test
 	./$(BUILD)/seed emit-lean tests/legacy/info_unitary.seed -o $(BUILD)/info_unitary_spec.lean
 	./$(BUILD)/seed emit-lean tests/legacy/sound_epistemic.seed -o $(BUILD)/sound_epistemic_spec.lean
 	./$(BUILD)/seed emit-lean tests/legacy/bloom_spatial.seed -o $(BUILD)/bloom_spatial_spec.lean
-	./$(BUILD)/seed emit-wgsl tests/legacy/bloom_spatial.seed -o $(BUILD)/bloom_spatial.wgsl
-	./$(BUILD)/seed audit-bin --gpu --strict $(BUILD)/bloom_spatial.wgsl
 	printf '%s\n' $(BUILD)/info_unitary_spec.lean $(BUILD)/sound_epistemic_spec.lean $(BUILD)/bloom_spatial_spec.lean | xargs -P $(NCPU) -n 1 $(LEAN) -DwarningAsError=true
 	./$(BUILD)/seed audit-lean $(BUILD)/info_unitary_spec.lean --strict
 	./$(BUILD)/seed audit-lean $(BUILD)/sound_epistemic_spec.lean --strict
@@ -157,7 +149,6 @@ verify-v05: all test
 	./$(BUILD)/seed verify-tv tests/legacy/bloom_spatial.seed --arm64 --strict
 
 verify-v06: all test
-	@bash tests/test_pkg_mcp.sh
 	@for f in std/core/*.seed; do \
 		echo "=== seed test $$f ==="; \
 		./$(BUILD)/seed test "$$f"; \
@@ -168,13 +159,10 @@ verify-v06: all test
 	done
 	@echo "=== seed run apps/ledger_engine/main.seed ==="
 	./$(BUILD)/seed run apps/ledger_engine/main.seed
-	./$(BUILD)/seed pkg check --dir apps/ledger_engine
 	./$(BUILD)/seed fmt apps/ledger_engine/main.seed -o $(BUILD)/fmt_check_v06.seed
 	./$(BUILD)/seed fmt $(BUILD)/fmt_check_v06.seed --check
 	./$(BUILD)/seed emit-wasm apps/sdag_decoder_seed/sdag_verify.seed -o $(BUILD)/sdag_verify.wasm
 	./$(BUILD)/seed audit-bin --wasm --ring0 --no-path-leaks --strict $(BUILD)/sdag_verify.wasm
-	./$(BUILD)/seed emit-wgsl std/core/spatial.seed -o $(BUILD)/core_spatial.wgsl
-	./$(BUILD)/seed audit-bin --gpu --strict $(BUILD)/core_spatial.wgsl
 
 verify-v07: all test $(BUILD)/sdag_codec_gen.h
 	./$(BUILD)/seed check --agent selfhost/sdag_codec.seed
@@ -281,8 +269,6 @@ verify-v20: all test
 	./$(BUILD)/seed test std/core/adelic_crt.seed
 	./$(BUILD)/seed emit-wasm std/core/adelic_crt.seed -o $(BUILD)/adelic_crt.wasm
 	./$(BUILD)/seed audit-bin --wasm --ring0 --no-path-leaks --strict $(BUILD)/adelic_crt.wasm
-	./$(BUILD)/seed emit-wgsl std/core/adelic_crt.seed -o $(BUILD)/adelic_crt.wgsl
-	./$(BUILD)/seed audit-bin --gpu --strict $(BUILD)/adelic_crt.wgsl
 
 FUZZ_DEPS := $(OBJ_DIR)/seed_sdag.o $(OBJ_DIR)/seed_lens.o $(OBJ_DIR)/seed_air.o $(OBJ_DIR)/seed_diag.o $(OBJ_DIR)/seed_emit_c17.o $(OBJ_DIR)/seed_emit_lean.o $(OBJ_DIR)/seed_emit_wasm.o $(OBJ_DIR)/seed_emit_arm64.o $(OBJ_DIR)/seed_audit_bin.o $(OBJ_DIR)/seed_egraph.o $(OBJ_DIR)/seed_smt.o
 $(BUILD)/seed_diff_fuzz: tests/seed_diff_fuzz.c $(FUZZ_DEPS) compiler/seed_common.h | $(BUILD)
@@ -315,16 +301,7 @@ verify-v21: all test $(BUILD)/seed_diff_fuzz
 	./$(BUILD)/seed emit-lean tests/valid/v21_fuzz_regressions.seed -o $(BUILD)/v21_fuzz_regressions.lean
 	$(LEAN) -DwarningAsError=true $(BUILD)/v21_fuzz_regressions.lean
 	./$(BUILD)/seed audit-lean $(BUILD)/v21_fuzz_regressions.lean --strict
-	@echo "=== v2.1 Component 3: Zero-Glue TypeScript Host SDK (emit-ts) ==="
-	./$(BUILD)/seed emit-ts tests/valid/v21_syntax_and_sat.seed -o $(BUILD)/v21_sat_sdk.ts
-	./$(BUILD)/seed emit-ts tests/valid/v10_wasm_arena_struct.seed --wasm-pages 8 -o $(BUILD)/v21_arena_sdk.ts
-	@if [ -n "$(BUN)" ] && command -v "$(BUN)" >/dev/null 2>&1; then \
-		"$(BUN)" -e "import { createIsolatedInstance, WASM_PAGES, HOST_MEM_LIMIT } from './$(BUILD)/v21_arena_sdk.ts'; const inst = createIsolatedInstance(); if (WASM_PAGES !== 8 || HOST_MEM_LIMIT !== 458752) throw new Error('pages mismatch'); const u8 = inst.viewU8(0, 16); u8[0] = 7; if (inst.exports.memory.buffer.byteLength !== 8 * 65536) throw new Error('mem bytes mismatch'); console.log('EMIT_TS_ARENA_OK pages=' + WASM_PAGES + ' host_limit=' + HOST_MEM_LIMIT);"; \
-		"$(BUN)" -e "import { createIsolatedInstance } from './$(BUILD)/v21_sat_sdk.ts'; const e = createIsolatedInstance().exports; const imax = 9223372036854775807n; const imin = -9223372036854775808n; if (e.newline_paren_test(15n, 6n) !== 7n) throw new Error('newline'); if (e.sat_add_i64(imax, 1n) !== imax) throw new Error('sat_add max'); if (e.sat_sub_i64(imin, 1n) !== imin) throw new Error('sat_sub min'); console.log('EMIT_TS_SAT_OK');"; \
-	fi
-	@echo "=== v2.1 Component 4: Pure-C17 LSP 3.17 Server ==="
-	@bash tests/test_lsp.sh
-	@echo "=== v2.1 Component 5: 4-Backend Differential Fuzzer (60 programs + 20 SMT TV; full 1200/100 via make fuzz) ==="
+	@echo "=== v2.1 Component 3: 4-Backend Differential Fuzzer (60 programs + 20 SMT TV; full 1200/100 via make fuzz) ==="
 	LEAN="$(LEAN)" ./$(BUILD)/seed_diff_fuzz 60 20
 
 verify-v22: all test
@@ -419,6 +396,14 @@ verify-v54: all test
 	@echo "=== v5.4 Proof-Carrying Static Bounds (E0302) x Direct-Product Ring R4 ==="
 	@bash tests/test_v54.sh
 
+verify-consensus: all test
+	@echo "=== Consensus Time Iron Laws x Clockless BFT Safety Kernel ==="
+	@bash tests/test_consensus.sh
+
+verify-v60: all test
+	@echo "=== Seed v6.0.0 Core Slimdown x R1CS x Exact Geom x Reversible CRDT x Policy Sheaf ==="
+	@bash tests/test_v60.sh
+
 selfhost-zero-c: all
 	./$(BUILD)/seed emit-arm64 selfhost/seedc.seed --exec --fn main -o $(BUILD)/seedc_stage1
 	codesign --verify --verbose $(BUILD)/seedc_stage1
@@ -452,7 +437,6 @@ selfhost-sdag: $(BUILD)/seed $(BUILD)/sdag_codec_gen.h
 	 echo "SDGC_SOUND_REF=$$R1"; echo "SDGC_SOUND_DOG=$$N1"; \
 	 echo "SDGC_CODEC_REF=$$R2"; echo "SDGC_CODEC_DOG=$$N2"; \
 	 test "$$R1" = "$$N1" && test "$$R2" = "$$N2"
-	SEED_BIN=./$(BUILD)/seed_dogfood ./tests/test_vcs.sh
 
 poc: $(BUILD)/riemann_verifier
 	./$(BUILD)/riemann_verifier 10000

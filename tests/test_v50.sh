@@ -154,12 +154,10 @@ echo "EXEC_OUT=$EXEC_OUT EXEC_RC=$EXEC_RC"
 test "$EXEC_OUT" = "SEED_V5_ARM64"
 test "$EXEC_RC" -eq 13
 
-echo "=== [7/7] seed build --native-arm64 + audit-bin --wasm/--gpu ==="
+echo "=== [7/7] seed build --native-arm64 + audit-bin --wasm ==="
 "$SEED" build std/core/logic.seed --native-arm64 -o build/v50_native_logic.o
 "$SEED" audit-bin --arm64 --pure-gpr --zero-undef --no-path-leaks --branchless --strict build/v50_native_logic.o
 "$SEED" emit-wasm std/core/logic.seed -o build/v50_logic.wasm
 "$SEED" audit-bin --wasm --ring0 --no-path-leaks --strict build/v50_logic.wasm
-"$SEED" emit-wgsl std/core/spatial.seed -o build/v50_spatial.wgsl
-"$SEED" audit-bin --gpu --strict build/v50_spatial.wgsl
 
 echo "V50_ALL_CHECKS_PASS"

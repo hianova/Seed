@@ -886,137 +886,17 @@ bool seed_emit_lean_spec(const seed_unit_t *u, seed_buf_t *out);
 bool seed_emit_lean_spec_ex(const seed_unit_t *u, seed_buf_t *out, bool emit_eval_main);
 size_t seed_emit_wasm(const seed_unit_t *u, uint8_t *out, size_t cap);
 size_t seed_emit_wasm_ex(const seed_unit_t *u, uint8_t *out, size_t cap, uint32_t req_pages);
-bool seed_emit_ts(const seed_unit_t *u, seed_buf_t *out, uint32_t wasm_pages);
 
-/* --- Seed v0.3 SDAG-V Semantic Version Control Structures (Zero-Heap) --- */
-#define SEED_SDAT_MAGIC UINT32_C(0x54414453) /* "SDAT" LE */
-#define SEED_SDNS_MAGIC UINT32_C(0x534E4453) /* "SDNS" LE */
-#define SEED_SDOP_MAGIC UINT32_C(0x504F4453) /* "SDOP" LE */
-#define SEED_SDTB_MAGIC UINT32_C(0x42544453) /* "SDTB" LE */
-#define SEED_SDMF_MAGIC UINT32_C(0x464D4453) /* "SDMF" LE */
-#define SEED_VCS_MAX_ENTRIES 256U
-#define SEED_VCS_MAX_NS      32U
-#define SEED_VCS_MAX_LINKS   64U
+/* v6.0 Bidirectional-Equivalent ZK/R1CS Arithmetic Circuit Projection */
+bool seed_emit_r1cs(const seed_unit_t *u, const char *fn_name, seed_buf_t *out,
+                    uint32_t *out_vars, uint32_t *out_cons);
+int seed_r1cs_verify_equiv(const seed_unit_t *u, const char *fn_name, seed_buf_t *report);
 
-#define SEED_VCS_KIND_FN     1U
-#define SEED_VCS_KIND_TYPE   2U
-#define SEED_VCS_KIND_CELL64 3U
-
-#define SEED_VCS_OP_INIT   1U
-#define SEED_VCS_OP_SNAP   2U
-#define SEED_VCS_OP_MERGE  3U
-#define SEED_VCS_OP_PIN    4U
-#define SEED_VCS_OP_UNDO   5U
-#define SEED_VCS_OP_REFUTE 6U
-
-#define SEED_RCPT_CHECK UINT32_C(1U << 0)
-#define SEED_RCPT_BUG   UINT32_C(1U << 1)
-#define SEED_RCPT_ASM   UINT32_C(1U << 2)
-#define SEED_RCPT_CT    UINT32_C(1U << 3)
-#define SEED_RCPT_WASM  UINT32_C(1U << 4)
-#define SEED_RCPT_LEAN  UINT32_C(1U << 5)
-#define SEED_RCPT_TEST  UINT32_C(1U << 6)
-
-typedef struct {
-    uint64_t hi;
-    uint64_t lo;
-} seed_hash128_t;
-
-typedef struct {
-    uint32_t magic;
-    uint16_t version;
-    uint8_t kind;
-    uint8_t flags;
-    seed_hash128_t atom_id;
-    uint64_t skel_hash;
-    uint64_t slot_hash;
-    uint64_t abi_hash;
-    uint16_t magic_used;
-    uint16_t magic_cap;
-    uint16_t effect_mask;
-    uint16_t reserved0;
-    uint32_t sdgc_bytes;
-    uint32_t src_bytes;
-    uint32_t name_len;
-    uint32_t crc32;
-    uint64_t reserved1;
-} seed_vcs_atom_hdr_t;
-
-typedef struct {
-    char name[32];
-    uint8_t kind;
-    uint8_t kan_pin;
-    uint8_t conflict_cnt;
-    uint8_t pad0;
-    uint16_t magic_used;
-    uint16_t pad1;
-    uint32_t sdgc_bytes;
-    uint32_t reserved0;
-    seed_hash128_t atom_id;
-    seed_hash128_t alt_atom_id;
-    uint64_t skel_hash;
-    uint64_t abi_hash;
-} seed_vcs_ns_entry_t;
-
-typedef struct {
-    uint32_t magic;
-    uint16_t version;
-    uint16_t op_kind;
-    seed_hash128_t op_id;
-    seed_hash128_t parent0;
-    seed_hash128_t parent1;
-    seed_hash128_t ns_hash;
-    uint32_t receipt_mask;
-    uint32_t seq;
-    char agent_id[24];
-    char change_id[24];
-    char ns_name[24];
-    uint32_t conflict_cnt;
-    uint32_t crc32;
-} seed_vcs_op_t;
-
-typedef struct {
-    uint64_t sym_hash;
-    uint64_t bad_skel_hash;
-    uint32_t fail_code;
-    uint32_t op_seq;
-    uint64_t reserved;
-} seed_vcs_tombstone_t;
-
-_Static_assert(sizeof(seed_hash128_t) == 16U, "seed_hash128_t must be 16B");
-_Static_assert(sizeof(seed_vcs_atom_hdr_t) == 80U, "seed_vcs_atom_hdr_t must be 80B");
-_Static_assert(sizeof(seed_vcs_ns_entry_t) == 96U, "seed_vcs_ns_entry_t must be 96B");
-_Static_assert(sizeof(seed_vcs_op_t) == 160U, "seed_vcs_op_t must be 160B");
-_Static_assert(sizeof(seed_vcs_tombstone_t) == 32U, "seed_vcs_tombstone_t must be 32B");
-
-typedef struct {
-    char ns_name[24];
-    seed_hash128_t ns_hash;
-    seed_hash128_t op_id;
-    uint64_t abi_hash;
-} seed_vcs_mf_ns_t;
-
-typedef struct {
-    char caller_ns[24];
-    char callee_ns[24];
-    uint64_t pinned_abi;
-    uint32_t flags;
-    uint32_t reserved;
-} seed_vcs_mf_link_t;
-
-_Static_assert(sizeof(seed_vcs_mf_ns_t) == 64U, "seed_vcs_mf_ns_t must be 64B");
-_Static_assert(sizeof(seed_vcs_mf_link_t) == 64U, "seed_vcs_mf_link_t must be 64B");
-
-int seed_vcs_cli_main(uint32_t argc, char **argv);
-bool seed_emit_wgsl(const seed_unit_t *u, seed_buf_t *out);
 int seed_mdl_cli_main(uint32_t argc, char **argv);
 int seed_audit_lean_cli_main(uint32_t argc, char **argv);
 int seed_fmt_cli_main(uint32_t argc, char **argv);
 int seed_test_cli_main(uint32_t argc, char **argv);
 int seed_run_cli_main(uint32_t argc, char **argv);
-int seed_pkg_cli_main(uint32_t argc, char **argv);
-int seed_mcp_cli_main(uint32_t argc, char **argv);
-int seed_lsp_cli_main(uint32_t argc, char **argv);
 bool seed_phase_format_to_buf(const seed_unit_t *u, const char *path, uint32_t max_betti1,
                               bool strict_phase, seed_buf_t *out, uint32_t *out_violations);
 int seed_phase_cli_main(uint32_t argc, char **argv);
@@ -1138,6 +1018,43 @@ static inline uint32_t seed_fn_ret_struct_idx(const seed_unit_t *u, const seed_f
         return s->aux;
     }
     return UINT32_C(0xFFFFFFFF);
+}
+
+static inline uint32_t seed_sdag_flatten_block(const seed_unit_t *u, uint32_t node,
+                                               uint32_t *stmts, uint32_t cap) {
+    uint32_t rev[256];
+    uint32_t rc = 0U;
+    uint32_t cur = node;
+    while (cur > 0U && cur < u->skel_count && u->skel[cur].op == SEED_OP_BLOCK && rc < 255U) {
+        rev[rc++] = u->skel[cur].b;
+        cur = u->skel[cur].a;
+    }
+    if (cur > 0U && cur < u->skel_count && rc < 255U) {
+        rev[rc++] = cur;
+    }
+    uint32_t oc = 0U;
+    for (uint32_t i = rc; i > 0U && oc < cap; --i) {
+        stmts[oc++] = rev[i - 1U];
+    }
+    return oc;
+}
+
+static inline uint32_t seed_smt_emit_ite(seed_buf_t *sb, uint32_t *next_id,
+                                         uint32_t cond_b, uint32_t tv, uint32_t fv) {
+    if (tv == fv) {
+        return tv;
+    }
+    uint32_t id = (*next_id)++;
+    seed_buf_puts(sb, "(define-const s");
+    seed_buf_put_u64(sb, (uint64_t)id);
+    seed_buf_puts(sb, " (_ BitVec 64) (ite b");
+    seed_buf_put_u64(sb, (uint64_t)cond_b);
+    seed_buf_puts(sb, " s");
+    seed_buf_put_u64(sb, (uint64_t)tv);
+    seed_buf_puts(sb, " s");
+    seed_buf_put_u64(sb, (uint64_t)fv);
+    seed_buf_puts(sb, "))\n");
+    return id;
 }
 
 #endif /* SEED_COMMON_H */
