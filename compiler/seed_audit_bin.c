@@ -11,7 +11,7 @@
  *   - seed audit-bin --gpu   [--strict] <file.wgsl...>
  * ============================================================================ */
 
-static uint8_t g_ab_buf[524288];
+static uint8_t g_ab_buf[2097152];
 
 static uint32_t ab_rd_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8U) |
@@ -27,12 +27,30 @@ static uint64_t ab_rd_uleb(const uint8_t *buf, size_t len, size_t *pos, bool *ok
     uint32_t sh = 0U;
     while (*pos < len && sh < 64U) {
         uint8_t b = buf[(*pos)++];
+        if (sh == 63U && (b & 0x7EU) != 0U) {
+            *ok = false;
+            return UINT64_C(0);
+        }
         res |= ((uint64_t)(b & 0x7FU) << sh);
         if ((b & 0x80U) == 0U) return res;
         sh += 7U;
     }
     *ok = false;
     return UINT64_C(0);
+}
+
+static void ab_skip_sleb(const uint8_t *buf, size_t len, size_t *pos, bool *ok) {
+    uint32_t sh = 0U;
+    while (*pos < len && sh < 64U) {
+        uint8_t b = buf[(*pos)++];
+        if (sh == 63U && b != 0x00U && b != 0x7FU) {
+            *ok = false;
+            return;
+        }
+        if ((b & 0x80U) == 0U) return;
+        sh += 7U;
+    }
+    *ok = false;
 }
 
 static size_t ab_read_file(const char *path) {
@@ -79,7 +97,7 @@ static uint32_t ab_count_path_leaks(const uint8_t *buf, size_t len) {
     for (size_t i = 0U; i < len; ++i) {
         for (uint32_t k = 0U; k < 4U; ++k) {
             size_t pl = kLens[k];
-            if (i + pl <= len && ab_match_icase_xor(buf + i, kPats[k], pl)) {
+            if (pl <= len - i && ab_match_icase_xor(buf + i, kPats[k], pl)) {
                 leaks++;
                 i += pl - 1U;
                 break;
@@ -91,12 +109,77 @@ static uint32_t ab_count_path_leaks(const uint8_t *buf, size_t len) {
 
 /* --- 1. Native ARM64 Mach-O Decoder & Verifier --- */
 
+static bool ab_is_arm64_int_vec_ls(uint32_t w) {
+    uint32_t grp = (w >> 27U) & 0x7U;
+    /* 128-bit Q-register LDR/STR (imm, unscaled, reg-off): bits[29:27]=111, size=00, opc[1]=1 */
+    if (grp == 0x7U && (w >> 30U) == 0U && ((w >> 23U) & 1U) == 1U) {
+        return true;
+    }
+    /* 128-bit Q-register LDP/STP: bits[29:27]=101, opc=10 */
+    if (grp == 0x5U && (w >> 30U) == 2U) {
+        return true;
+    }
+    /* Advanced SIMD LD1/ST1..LD4/ST4 raw lane transfer: bit31=0, bits[29:27]=001, bits[24:23]=00 */
+    if (grp == 0x1U && (w >> 31U) == 0U && ((w >> 23U) & 3U) == 0U) {
+        return true;
+    }
+    return false;
+}
+
+static bool ab_is_arm64_int_vec_dp(uint32_t w) {
+    /* op0 == 0x7 (bits[28:25] == 0111): Advanced SIMD Vector & Crypto (allowlist exact int R^k) */
+    uint32_t bit31 = (w >> 31U) & 1U;
+    uint32_t bit24 = (w >> 24U) & 1U;
+    if (bit31 == 1U) {
+        /* ARMv8.2-A Crypto EOR3/BCAX/RAX1/XAR (0xCE..) */
+        return bit24 == 0U;
+    }
+    if (bit24 == 1U) {
+        if (((w >> 10U) & 1U) == 0U) return false;
+        uint32_t immh = (w >> 19U) & 0x1FU;
+        if (immh == 0U) {
+            /* Modified immediate: MOVI/MVNI/ORR/BIC (cmode == 0xF is FMOV -> FP!) */
+            uint32_t cmode = (w >> 12U) & 0xFU;
+            return cmode != 0xFU;
+        }
+        /* Shift by immediate: exact integer SHL/USHR/SSHR/USRA/SSRA/SLI/SRI/SHRN/SSHLL/USHLL */
+        uint32_t sop = (w >> 11U) & 0x1FU;
+        return sop == 0x00U || sop == 0x02U || sop == 0x08U || sop == 0x0AU ||
+               sop == 0x10U || sop == 0x14U;
+    }
+    /* bit31 == 0, bit24 == 0 */
+    if (((w >> 21U) & 1U) == 1U && ((w >> 10U) & 1U) == 1U) {
+        /* Three-same exact integer vector ops (FP ops all have opc >= 0x18) */
+        uint32_t opc = (w >> 11U) & 0x1FU;
+        return opc == 0x01U || opc == 0x03U || (opc >= 0x05U && opc <= 0x08U) ||
+               (opc >= 0x0CU && opc <= 0x13U) || (opc == 0x17U && ((w >> 29U) & 1U) == 0U);
+    }
+    if (((w >> 21U) & 0xFU) == 0U && ((w >> 15U) & 1U) == 0U) {
+        /* Copy (DUP/INS/UMOV/SMOV), EXT, TBL/TBX */
+        if (((w >> 10U) & 1U) == 1U) return true;
+        if (((w >> 29U) & 1U) == 1U) return true;
+        if (((w >> 11U) & 1U) == 0U) return true;
+    }
+    if (((w >> 29U) & 1U) == 0U && ((w >> 21U) & 1U) == 0U &&
+        ((w >> 15U) & 1U) == 0U && ((w >> 11U) & 1U) == 1U && ((w >> 10U) & 1U) == 0U) {
+        /* Permute: UZP1/2, TRN1/2, ZIP1/2 */
+        return true;
+    }
+    if (((w >> 17U) & 0x1FU) == 0x10U && ((w >> 10U) & 3U) == 2U) {
+        /* Two-reg misc exact integer: REV64/32/16, CLS/CLZ, CNT/NOT/RBIT, ABS/NEG */
+        uint32_t opc2 = (w >> 12U) & 0x1FU;
+        return opc2 == 0x00U || opc2 == 0x01U || opc2 == 0x04U ||
+               opc2 == 0x05U || opc2 == 0x0BU;
+    }
+    return false;
+}
+
 static bool ab_audit_arm64_mem(const uint8_t *buf, size_t len,
-                               bool pure_gpr, bool zero_undef,
+                               bool pure_gpr, bool ring_vec, bool zero_undef,
                                bool no_path_leaks, bool branchless,
                                const char *filter_fn,
                                uint32_t *out_funcs, uint32_t *out_insns,
-                               uint32_t *out_fp, uint32_t *out_div,
+                               uint32_t *out_fp, uint32_t *out_int_vec, uint32_t *out_div,
                                uint32_t *out_ind, uint32_t *out_cond,
                                uint32_t *out_undef, uint32_t *out_leaks) {
     if (len < 32U || ab_rd_le32(buf) != UINT32_C(0xFEEDFACF) ||
@@ -104,10 +187,13 @@ static bool ab_audit_arm64_mem(const uint8_t *buf, size_t len,
         return false;
     }
     uint32_t ncmds = ab_rd_le32(buf + 16U);
+    uint32_t sizeofcmds = ab_rd_le32(buf + 20U);
+    if ((size_t)sizeofcmds > len - 32U) return false;
     size_t pos = 32U;
     uint32_t text_off = 0U, text_sz = 0U, text_sect_idx = 0U, sect_idx = 0U;
     uint32_t symoff = 0U, nsyms = 0U, stroff = 0U, strsize = 0U;
-    for (uint32_t ci = 0U; ci < ncmds && pos + 8U <= len; ++ci) {
+    for (uint32_t ci = 0U; ci < ncmds; ++ci) {
+        if (pos > len || len - pos < 8U) return false;
         uint32_t cmd = ab_rd_le32(buf + pos);
         uint32_t cmdsize = ab_rd_le32(buf + pos + 4U);
         if (cmdsize < 8U || cmdsize > len - pos) return false;
@@ -115,7 +201,8 @@ static bool ab_audit_arm64_mem(const uint8_t *buf, size_t len,
             uint32_t nsects = ab_rd_le32(buf + pos + 64U);
             size_t sp = pos + 72U;
             size_t cmd_end = pos + (size_t)cmdsize;
-            for (uint32_t si = 0U; si < nsects && sp + 80U <= cmd_end; ++si) {
+            if ((size_t)nsects > (cmd_end - sp) / 80U) return false;
+            for (uint32_t si = 0U; si < nsects; ++si) {
                 sect_idx++;
                 if (buf[sp] == '_' && buf[sp + 1U] == '_' && buf[sp + 2U] == 't' &&
                     buf[sp + 3U] == 'e' && buf[sp + 4U] == 'x' && buf[sp + 5U] == 't' &&
@@ -193,19 +280,24 @@ static bool ab_audit_arm64_mem(const uint8_t *buf, size_t len,
         funcs = 1U;
     }
 
-    uint32_t insns = 0U, fp_simd = 0U, div_c = 0U, ind_br = 0U, cond_br = 0U;
+    uint32_t insns = 0U, fp_ops = 0U, int_vec = 0U, div_c = 0U, ind_br = 0U, cond_br = 0U;
     if (text_off > 0U && text_sz > 0U) {
         for (uint32_t i = fn_start_w; i < fn_end_w; ++i) {
             uint32_t w = ab_rd_le32(buf + (size_t)text_off + (size_t)i * 4U);
             insns++;
             uint32_t op0 = (w >> 25U) & 0xFU;
-            /* Data-processing SIMD/FP (op0 = 0111, 1111) or SVE (op0 = 0010) */
-            if (op0 == 0x7U || op0 == 0xFU || op0 == 0x2U) {
-                fp_simd++;
+            /* Decouple true FP/SVE decoherence from exact integer direct-product ring R^k NEON */
+            if (op0 == 0x7U) {
+                if (ab_is_arm64_int_vec_dp(w)) int_vec++;
+                else fp_ops++;
+            } else if (op0 == 0xFU || op0 == 0x2U) {
+                /* Scalar FP / AdvSIMD Scalar (op0=1111) or SVE (op0=0010): always forbidden in Ring-0 */
+                fp_ops++;
             } else if ((op0 & 0x5U) == 0x4U && ((w >> 26U) & 1U) == 1U &&
                        ((w >> 27U) & 1U) == 1U) {
-                /* SIMD/FP load/store class (op0 = 0110 or 1110: LDUR/STUR/LDP/STP/LD1/ST1/LDR lit) */
-                fp_simd++;
+                /* SIMD/FP load/store class (op0 = 0110 or 1110) */
+                if (ab_is_arm64_int_vec_ls(w)) int_vec++;
+                else fp_ops++;
             }
             /* UDIV (0x1AC00800) / SDIV (0x1AC00C00), 32- and 64-bit */
             if ((w & UINT32_C(0x7FE0F800)) == UINT32_C(0x1AC00800)) {
@@ -228,7 +320,8 @@ static bool ab_audit_arm64_mem(const uint8_t *buf, size_t len,
     uint32_t leaks = ab_count_path_leaks(buf, len);
     *out_funcs += funcs;
     *out_insns += insns;
-    *out_fp += fp_simd;
+    *out_fp += fp_ops;
+    *out_int_vec += int_vec;
     *out_div += div_c;
     *out_ind += ind_br;
     *out_cond += cond_br;
@@ -236,7 +329,8 @@ static bool ab_audit_arm64_mem(const uint8_t *buf, size_t len,
     *out_leaks += leaks;
 
     bool ok = true;
-    if (pure_gpr && (fp_simd > 0U || div_c > 0U || ind_br > 0U)) ok = false;
+    if (pure_gpr && (fp_ops > 0U || int_vec > 0U || div_c > 0U || ind_br > 0U)) ok = false;
+    if (ring_vec && (fp_ops > 0U || div_c > 0U || ind_br > 0U)) ok = false;
     if (zero_undef && undef > 0U) ok = false;
     if (no_path_leaks && leaks > 0U) ok = false;
     if (branchless && cond_br > 0U) ok = false;
@@ -304,9 +398,13 @@ bool seed_audit_wasm_buf(const uint8_t *buf, size_t len, bool ring0, bool no_pat
                         op == 0xFBU || op == 0xFEU) {
                         bad_ops++;
                         saw_end = true;
+                        gi = gcnt; /* stop decoding subsequent globals conservatively */
                         break;
                     }
-                    if (op == 0x41U || op == 0x42U || op == 0x23U) {
+                    if (op == 0x41U || op == 0x42U) {
+                        ab_skip_sleb(buf, sec_end, &sp, &ok);
+                        if (!ok) return false;
+                    } else if (op == 0x23U) {
                         (void)ab_rd_uleb(buf, sec_end, &sp, &ok);
                         if (!ok) return false;
                     }
@@ -352,8 +450,10 @@ bool seed_audit_wasm_buf(const uint8_t *buf, size_t len, bool ring0, bool no_pat
                         }
                         (void)ab_rd_uleb(buf, fend, &sp, &ok);
                         if (!ok) return false;
-                    } else if (op == 0x41U || op == 0x42U ||
-                               op == 0x0CU || op == 0x0DU || op == 0x10U || op == 0x20U || op == 0x21U ||
+                    } else if (op == 0x41U || op == 0x42U) {
+                        ab_skip_sleb(buf, fend, &sp, &ok);
+                        if (!ok) return false;
+                    } else if (op == 0x0CU || op == 0x0DU || op == 0x10U || op == 0x20U || op == 0x21U ||
                                op == 0x22U || op == 0x23U || op == 0x24U || op == 0x3FU) {
                         (void)ab_rd_uleb(buf, fend, &sp, &ok);
                         if (!ok) return false;
@@ -568,7 +668,7 @@ int seed_audit_bin_cli_main(uint32_t argc, char **argv) {
         return 1;
     }
     uint32_t mode = 0U; /* 1=arm64, 2=wasm, 3=gpu */
-    bool pure_gpr = false, zero_undef = false, no_path_leaks = false;
+    bool pure_gpr = false, ring_vec = false, zero_undef = false, no_path_leaks = false;
     bool branchless = false, ring0 = false, strict = false;
     const char *filter_fn = NULL;
     const char *files[128];
@@ -579,6 +679,7 @@ int seed_audit_bin_cli_main(uint32_t argc, char **argv) {
         else if (seed_streq(argv[i], "--wasm")) mode = 2U;
         else if (seed_streq(argv[i], "--gpu")) mode = 3U;
         else if (seed_streq(argv[i], "--pure-gpr")) pure_gpr = true;
+        else if (seed_streq(argv[i], "--ring-vec")) ring_vec = true;
         else if (seed_streq(argv[i], "--zero-undef")) zero_undef = true;
         else if (seed_streq(argv[i], "--no-path-leaks")) no_path_leaks = true;
         else if (seed_streq(argv[i], "--branchless")) branchless = true;
@@ -594,17 +695,22 @@ int seed_audit_bin_cli_main(uint32_t argc, char **argv) {
 
     bool all_ok = true;
     if (mode == 1U) {
-        uint32_t funcs = 0U, insns = 0U, fp = 0U, div_c = 0U, ind = 0U, cond = 0U, undef = 0U, leaks = 0U;
+        uint32_t funcs = 0U, insns = 0U, fp = 0U, int_vec = 0U, div_c = 0U, ind = 0U, cond = 0U, undef = 0U, leaks = 0U;
         for (uint32_t i = 0U; i < nfiles; ++i) {
             size_t n = ab_read_file(files[i]);
-            if (n == 0U || !ab_audit_arm64_mem(g_ab_buf, n, pure_gpr, zero_undef, no_path_leaks,
-                                                branchless, filter_fn, &funcs, &insns, &fp, &div_c, &ind,
+            if (n == 0U || !ab_audit_arm64_mem(g_ab_buf, n, pure_gpr, ring_vec, zero_undef, no_path_leaks,
+                                                branchless, filter_fn, &funcs, &insns, &fp, &int_vec, &div_c, &ind,
                                                 &cond, &undef, &leaks)) {
                 all_ok = false;
             }
         }
-        printf("AUDIT_ARM64 files=%u funcs=%u insns=%u fp_simd=%u div=%u ind_br=%u cond_br=%u undef=%u path_leaks=%u ok=%s\n",
-               nfiles, funcs, insns, fp, div_c, ind, cond, undef, leaks, all_ok ? "true" : "false");
+        if (ring_vec) {
+            printf("AUDIT_ARM64 files=%u funcs=%u insns=%u fp_ops=%u int_vec=%u div=%u ind_br=%u cond_br=%u undef=%u path_leaks=%u ok=%s\n",
+                   nfiles, funcs, insns, fp, int_vec, div_c, ind, cond, undef, leaks, all_ok ? "true" : "false");
+        } else {
+            printf("AUDIT_ARM64 files=%u funcs=%u insns=%u fp_simd=%u div=%u ind_br=%u cond_br=%u undef=%u path_leaks=%u ok=%s\n",
+                   nfiles, funcs, insns, fp + int_vec, div_c, ind, cond, undef, leaks, all_ok ? "true" : "false");
+        }
     } else if (mode == 2U) {
         uint32_t imp = 0U, bad = 0U, leaks = 0U;
         for (uint32_t i = 0U; i < nfiles; ++i) {

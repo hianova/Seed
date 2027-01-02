@@ -146,3 +146,18 @@ All multi-agent VCS objects are content-addressed using pure-C17 zero-heap SHA-2
 - **Finite Adelic CRT (`std/core/adelic_crt.seed`)**: 4 pairwise-coprime shift-reducible prime slices (`p0=2^31-1`, `p1=2^31-19`, `p2=2^31-61`, `p3=2^31-69`, ~124-bit carry-free ring ops in `cell64 AdelicVal64`), `needs [Gpu]` Mersenne lane kernel, and `needs [Observe]` Garner reconstruction (0 runtime division).
 - **`seed mcp`**: **13** zero-heap stdio JSON-RPC 2.0 tools (`serverInfo.version = "2.0.0"`, adding `seed_synth`, `seed_opt`).
 - **`spec/SeedCalculus.lean`**: **60** Pure-`Init` declarations (`0 .olean`).
+
+## v5.1 Landauer Erasure Accounting & Bounded Holographic Scale Recursion
+- **0 new keywords (22 total), 16B `seed_skel_node_t` / `seed_slot_rec_t` unchanged, 0 heap**.
+- **Effect bits**: `SEED_EFF_ERASE` (`1 << 6`, `needs [Erase(k)]`) and `SEED_EFF_SCALE` (`1 << 7`, `needs [Scale(L)]`).
+- **Opcode**: `SEED_OP_UNCOMPUTE` (`a=anc_bvar_node, b=0, c=line; flags&1 = static-zero proved`), lowered to 0 runtime instructions in C17/ARM64/WASM/WGSL/Lean and runtime-asserted in `seed_interp.c`.
+- **Backward-compatible `SDGC --with-decls` & `abi_hash`**: `fn->erase_cap` and `fn->scale_depth_max` are serialized and hashed **only** when their corresponding effect bit (`SEED_EFF_ERASE` / `SEED_EFF_SCALE`) is set, preserving bit-exact `.sdgc` SHA-256 parity across all v0.1–v5.0 modules.
+- **Page–Wootters Stratification**: `seed_air_stratify_scale()` runs lazily before execution/codegen/SMT to lower `Scale(L)` functions into acyclic `f__s0 .. f__s{L-1}` plus a total `Fin<L>` dispatcher `f`, while `check`/`fmt`/`lens`/`vcs`/`mdl` retain the single compact source form.
+
+## v5.2 Zero-C Self-Hosting Prerequisites & Fixed Point
+- **0 new keywords (22 total), 16B `seed_skel_node_t` / `seed_slot_rec_t` unchanged, 0 heap**.
+- **Raised Static Capacities**: `SEED_MAX_TOKS=65536`, `SEED_MAX_SKEL=32768`, `SEED_MAX_SLOTS=16384`, `SEED_MAX_FNS=1024`, `SEED_MAX_EDGES=2048`, `A64_MAX_INSNS=262144`, `A64_MAX_FN_INSNS=32768`, `A64_MAX_PATCHES=16384`, `g_ab_buf=2097152`.
+- **New Intrinsics/Ops**: `SEED_OP_SLICE_STORE_U64` (`slice_store_u64_le`), compile-time `pack_u64("<=8B")` folding, and Layer-2 `host_workspace()` returning a 4 MiB RW `__DATA/__bss` `S_ZEROFILL` `mut Slice<u8>` (`SEED_EFF_HOST_IO`).
+- **ARM64 ABI Upgrades**: `mut struct` caller-pointer aliasing (write-back parity), AAPCS64 `>8` register slot stack-arg passing, and 13-load-command `MH_EXECUTE` layout (`__PAGEZERO`, `__TEXT/__text`, 4 MiB `__DATA/__bss`, `__LINKEDIT`, FIPS 180-4 SHA-256 `LC_CODE_SIGNATURE`).
+- **Mutual `Scale(L)` Stratification**: `seed_air_stratify_scale()` supports strictly-decreasing mutual peer recursion across same-`L` `Scale(L)` functions (`g(...) -> g__s{tk}(...)`).
+- **Zero-C Bootstrap (`selfhost/seedc.seed`)**: pure Seed compiler (`76,369 B`, `118` fns, `0` clang/`ld`/`codesign`/`libc`/heap/float/div) achieving bit-exact `SHA-256(seedc_stage2) === SHA-256(seedc_stage3) = 134b345eeab76c5222455211d0b7cd18ec6b12cf7c235a4bec594d4762208345` (`99,254 B`, `23,662` audited insns) and compiling independent non-quine programs (`arith=305`, `upper=302`, `fnv=320` insns).

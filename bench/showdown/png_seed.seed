@@ -14,15 +14,27 @@ pub struct PngRes {
     ok: u64,
 }
 
+pub fn png_crc32_nibble(n: u64) -> u64 {
+    let mut c: u64 = n & 15
+    step(4) _k {
+        let mask: u64 = 0 wrap- (c & 1)
+        c = (c >> 1) ^ (0xEDB88320 & mask)
+    }
+    c
+}
+
 pub fn png_crc32_ieee(data: Slice<u8>) -> u64 {
     let n: u64 = slice_len(data)
+    let mut lut: Arena<64>
+    let mut l: Slice<u8> = slice_of(lut, 64)
+    step(16) j {
+        let _w: u64 = slice_store_u32_le(l, j << 2, png_crc32_nibble(j))
+    }
     let mut crc: u64 = 0xFFFFFFFF
     step(262144, n) i {
         crc = crc ^ (data[i] & 0xFF)
-        step(8) k {
-            let mask: u64 = 0 wrap- (crc & 1)
-            crc = (crc >> 1) ^ (0xEDB88320 & mask)
-        }
+        crc = (crc >> 4) ^ slice_load_u32_le(l, (crc & 15) << 2)
+        crc = (crc >> 4) ^ slice_load_u32_le(l, (crc & 15) << 2)
     }
     crc ^ 0xFFFFFFFF
 }
@@ -77,27 +89,56 @@ pub fn png_unfilter_row(
     let ftype: u64 = raw[row_off] & 0xFF
     let dst_off: u64 = y wrap* stride
     let src_off: u64 = row_off wrap+ 1
-    let mut bad: u64 = 0
 
-    step(16384, stride) x {
-        let r: u64 = raw[src_off wrap+ x] & 0xFF
-        let a: u64 = if x >= bpp { out_px[dst_off wrap+ x wrap- bpp] & 0xFF } else { 0 }
-        let b: u64 = if y > 0 { out_px[(dst_off wrap- stride) wrap+ x] & 0xFF } else { 0 }
-        let c: u64 = if (y > 0) && (x >= bpp) { out_px[(dst_off wrap- stride) wrap+ x wrap- bpp] & 0xFF } else { 0 }
-        let val: u64 = match ftype {
-            0 => r,
-            1 => (r wrap+ a) & 0xFF,
-            2 => (r wrap+ b) & 0xFF,
-            3 => (r wrap+ ((a wrap+ b) >> 1)) & 0xFF,
-            4 => (r wrap+ png_paeth(a, b, c)) & 0xFF,
-            _ => 0,
-        }
-        if ftype > 4 {
-            bad = 1
-        }
-        out_px[dst_off wrap+ x] = val
+    match ftype {
+        0 => {
+            let _cp: u64 = slice_copy(out_px, dst_off, raw, src_off, stride)
+            1
+        },
+        1 => {
+            step(16384, stride) x {
+                let r: u64 = raw[src_off wrap+ x] & 0xFF
+                let a: u64 = if x >= bpp { out_px[dst_off wrap+ x wrap- bpp] & 0xFF } else { 0 }
+                out_px[dst_off wrap+ x] = (r wrap+ a) & 0xFF
+            }
+            1
+        },
+        2 => {
+            if y > 0 {
+                let prev_off: u64 = dst_off wrap- stride
+                step(16384, stride) x {
+                    let r: u64 = raw[src_off wrap+ x] & 0xFF
+                    let b: u64 = out_px[prev_off wrap+ x] & 0xFF
+                    out_px[dst_off wrap+ x] = (r wrap+ b) & 0xFF
+                }
+            } else {
+                let _cp: u64 = slice_copy(out_px, dst_off, raw, src_off, stride)
+            }
+            1
+        },
+        3 => {
+            let prev_off: u64 = dst_off wrap- stride
+            step(16384, stride) x {
+                let r: u64 = raw[src_off wrap+ x] & 0xFF
+                let a: u64 = if x >= bpp { out_px[dst_off wrap+ x wrap- bpp] & 0xFF } else { 0 }
+                let b: u64 = if y > 0 { out_px[prev_off wrap+ x] & 0xFF } else { 0 }
+                out_px[dst_off wrap+ x] = (r wrap+ ((a wrap+ b) >> 1)) & 0xFF
+            }
+            1
+        },
+        4 => {
+            let prev_off: u64 = dst_off wrap- stride
+            step(16384, stride) x {
+                let r: u64 = raw[src_off wrap+ x] & 0xFF
+                let a: u64 = if x >= bpp { out_px[dst_off wrap+ x wrap- bpp] & 0xFF } else { 0 }
+                let b: u64 = if y > 0 { out_px[prev_off wrap+ x] & 0xFF } else { 0 }
+                let c: u64 = if (y > 0) && (x >= bpp) { out_px[prev_off wrap+ x wrap- bpp] & 0xFF } else { 0 }
+                out_px[dst_off wrap+ x] = (r wrap+ png_paeth(a, b, c)) & 0xFF
+            }
+            1
+        },
+        _ => 0,
     }
-    select(bad == 0, 1, 0)
 }
 
 pub fn png_decode(

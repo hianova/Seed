@@ -10,7 +10,7 @@
 #include "riemann_tables.h"
 
 /* ============================================================================
- * examples/riemann/riemann_ring0.c — Zero-Float, Zero-Heap, Zero-Div, Pure-GPR Hardy Z(t)
+ * bench/riemann/riemann_ring0.c — Zero-Float, Zero-Heap, Zero-Div, Pure-GPR Hardy Z(t)
  * ============================================================================
  * Strictly certified interval enclosure [Z_lo, Z_hi] at scale 2^36 (Q36):
  *   - t in [10, 200)  : Exact integer-interval Euler-Maclaurin (N=16, M=4)

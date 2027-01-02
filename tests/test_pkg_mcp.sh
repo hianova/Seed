@@ -138,8 +138,10 @@ cat <<EOF | "$SEED" mcp > "$MCP_OUT"
 {"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"seed_vcs_put","arguments":{"path":"$TMP_DIR/vcs_a.seed","agent":"agentA","change":"c_a","repo":"$VCS_REPO"}}}
 {"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"seed_vcs_put","arguments":{"path":"$TMP_DIR/vcs_b.seed","agent":"agentB","change":"c_b","repo":"$VCS_REPO"}}}
 {"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"seed_vcs_merge","arguments":{"a":"c_a","b":"c_b","strict":true,"repo":"$VCS_REPO"}}}
-{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"seed_synth","arguments":{"path":"examples/riemann/riemann_synth.smath","out":"$TMP_DIR/mcp_synth.seed","lean_cert":"$TMP_DIR/mcp_synth_cert.lean"}}}
+{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"seed_synth","arguments":{"path":"bench/riemann/riemann_synth.smath","out":"$TMP_DIR/mcp_synth.seed","lean_cert":"$TMP_DIR/mcp_synth_cert.lean"}}}
 {"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"seed_opt","arguments":{"path":"tests/valid/v20_egraph_opt.seed","out":"$TMP_DIR/mcp_opt.seed","lean_cert":"$TMP_DIR/mcp_opt_cert.lean"}}}
+{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"seed_thermo","arguments":{"path":"tests/valid/v51_landauer_bennett.seed","prove":true}}}
+{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"seed_holo","arguments":{"path":"tests/valid/v51_holo_scale.seed"}}}
 EOF
 
 # Validate every line is valid JSON with python3 -m json.tool
@@ -149,8 +151,8 @@ while IFS= read -r line; do
     echo "$line" | python3 -m json.tool > /dev/null
 done < "$MCP_OUT"
 
-if [[ "$LINE_NO" -ne 15 ]]; then
-    echo "FAIL: expected 15 JSON-RPC responses (notification skipped), got $LINE_NO" >&2
+if [[ "$LINE_NO" -ne 17 ]]; then
+    echo "FAIL: expected 17 JSON-RPC responses (notification skipped), got $LINE_NO" >&2
     cat "$MCP_OUT" >&2
     exit 1
 fi
@@ -163,16 +165,17 @@ with open(sys.argv[1], "r", encoding="utf-8") as f:
     resps = {json.loads(line)["id"]: json.loads(line) for line in f}
 
 assert resps[1]["result"]["serverInfo"]["name"] == "seed-mcp", resps[1]
-assert resps[1]["result"]["serverInfo"]["version"] == "5.0.0", resps[1]
+assert resps[1]["result"]["serverInfo"]["version"] == "5.4.0", resps[1]
 tools = {t["name"] for t in resps[2]["result"]["tools"]}
 expected = {
     "seed_check", "seed_catalog", "seed_mdl", "seed_audit_lean",
     "seed_fmt", "seed_pkg_check", "seed_phase",
     "seed_test", "seed_fix", "seed_vcs_put", "seed_vcs_merge",
     "seed_synth", "seed_opt", "seed_cegar_guard", "seed_cegar_lean",
+    "seed_thermo", "seed_holo",
 }
 assert tools == expected, f"tools mismatch: {tools}"
-assert len(resps[2]["result"]["tools"]) == 15, f"expected 15 tools, got {len(resps[2]['result']['tools'])}"
+assert len(resps[2]["result"]["tools"]) == 17, f"expected 17 tools, got {len(resps[2]['result']['tools'])}"
 
 t3 = resps[3]["result"]["content"][0]["text"]
 assert not resps[3]["result"]["isError"] and t3.startswith("OK "), resps[3]
@@ -213,7 +216,13 @@ assert not resps[14]["result"]["isError"] and "SYNTH_OK" in t14, resps[14]
 t15 = resps[15]["result"]["content"][0]["text"]
 assert not resps[15]["result"]["isError"] and "EGRAPH_OK" in t15, resps[15]
 
-print("ALL_MCP_ASSERTIONS_OK (15 tools)")
+t16 = resps[16]["result"]["content"][0]["text"]
+assert not resps[16]["result"]["isError"] and "THERMO_OK" in t16 and "UNCOMPUTE_PROVED" in t16, resps[16]
+
+t17 = resps[17]["result"]["content"][0]["text"]
+assert not resps[17]["result"]["isError"] and "HOLO_OK" in t17 and "leaves=27" in t17, resps[17]
+
+print("ALL_MCP_ASSERTIONS_OK (17 tools)")
 PY
 
 echo "TEST_PKG_MCP_PASS"

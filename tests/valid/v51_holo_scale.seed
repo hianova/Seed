@@ -1,0 +1,50 @@
+namespace v51_holo_scale
+
+pub fn holo_binary_count(d: Fin<4>, x: u64) needs [Scale(4)] -> u64 {
+    match d {
+        0 => 1,
+        _ => holo_binary_count(d wrap- 1, x) wrap+ holo_binary_count(d wrap- 1, x)
+    }
+}
+
+pub fn holo_ame3_fold(d: Fin<4>, x: u64) needs [Scale(4), Erase(0)] -> u64 {
+    match d {
+        0 => x,
+        _ => holo_ame3_fold(d wrap- 1, x ^ 1) ^ holo_ame3_fold(d wrap- 1, x ^ 2) ^ holo_ame3_fold(d wrap- 1, x ^ 4)
+    }
+}
+
+pub fn holo_if_unfold(d: Fin<5>, x: u64) needs [Scale(5)] -> u64 {
+    if d == 0 {
+        x
+    } else {
+        holo_if_unfold(d wrap- 1, x wrap+ 1) ^ 3
+    }
+}
+
+test "holo_binary_counts" {
+    assert_eq(holo_binary_count(0, 0), 1)
+    assert_eq(holo_binary_count(1, 0), 2)
+    assert_eq(holo_binary_count(2, 0), 4)
+    assert_eq(holo_binary_count(3, 0), 8)
+}
+
+test "holo_ame3_values" {
+    assert_eq(holo_ame3_fold(0, 42), 42)
+    assert_eq(holo_ame3_fold(1, 0), 7)
+    assert_eq(holo_ame3_fold(2, 0), 0)
+    assert_eq(holo_ame3_fold(3, 9), 9 ^ 7)
+}
+
+test "holo_if_unfold_values" {
+    assert_eq(holo_if_unfold(0, 10), 10)
+    assert_eq(holo_if_unfold(4, 10), 14)
+}
+
+property "holo_ame3_linear_parity" (x: u64) {
+    assert_eq(holo_ame3_fold(3, x), x ^ 7)
+}
+
+property "holo_if_depth4_exact" (x: u64) {
+    assert_eq(holo_if_unfold(4, x), x wrap+ 4)
+}

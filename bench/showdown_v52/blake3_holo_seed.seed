@@ -1,0 +1,561 @@
+namespace blake3_holo_seed
+
+// ============================================================================
+// BLAKE3 Cryptographic Merkle Tree (Holographic Scale(7) + mut struct + Zero-Clang)
+// ============================================================================
+// Official BLAKE3 IV, 7-round G-function, message permutation, chunk CV,
+// parent CV merge, and binary Merkle tree over 64 x 1024 B chunks (64 KiB)
+// modeled directly with `needs [Scale(7)]` (Page-Wootters DAG stratified).
+//
+// Memory map inside ws:
+//   0x000000..0x020000  input bytes (up to 128 KiB)
+//   0x020000..0x020040  block scratch (64 B)
+//   0x020040..0x020080  state v[16] (64 B)
+//   0x020080..0x0200C0  msg m[16] (64 B)
+//   0x0200C0..0x020100  tmp m2[16] (64 B)
+//   0x020100..0x020120  IV[8] (32 B)
+//   0x020200..0x020220  parent_blk (64 B at 0x020200..0x020240)
+//   0x020400..0x021400  per-node CV workspace (0x020400 + level*256 + side*32)
+//   0x022000..0x022100  CV stack for non-power-of-2 chunk counts (depth <= 8)
+//   0x023000..0x023080  hex output buffer
+
+pub struct Cv32 {
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    w3: u64,
+}
+
+pub fn rotr32(x: u64, n: u64) -> u64 {
+    let v: u64 = x & 0xFFFFFFFF
+    ((v >> n) | (v << (32 wrap- n))) & 0xFFFFFFFF
+}
+
+pub fn b3_init_iv(mut ws: Slice<u8>, off: u64) -> u64 {
+    let _i0 = slice_store_u32_le(ws, off wrap+ 0, 0x6A09E667)
+    let _i1 = slice_store_u32_le(ws, off wrap+ 4, 0xBB67AE85)
+    let _i2 = slice_store_u32_le(ws, off wrap+ 8, 0x3C6EF372)
+    let _i3 = slice_store_u32_le(ws, off wrap+ 12, 0xA54FF53A)
+    let _i4 = slice_store_u32_le(ws, off wrap+ 16, 0x510E527F)
+    let _i5 = slice_store_u32_le(ws, off wrap+ 20, 0x9B05688C)
+    let _i6 = slice_store_u32_le(ws, off wrap+ 24, 0x1F83D9AB)
+    slice_store_u32_le(ws, off wrap+ 28, 0x5BE0CD19)
+}
+
+pub fn b3_g(mut ws: Slice<u8>, vb: u64, mb: u64, ia: u64, ib: u64, ic: u64, id: u64, mx: u64, my: u64) -> u64 {
+    let oa: u64 = vb wrap+ (ia << 2)
+    let ob: u64 = vb wrap+ (ib << 2)
+    let oc: u64 = vb wrap+ (ic << 2)
+    let od: u64 = vb wrap+ (id << 2)
+    let mut a: u64 = slice_load_u32_le(ws, oa)
+    let mut b: u64 = slice_load_u32_le(ws, ob)
+    let mut c: u64 = slice_load_u32_le(ws, oc)
+    let mut d: u64 = slice_load_u32_le(ws, od)
+    let x: u64 = slice_load_u32_le(ws, mb wrap+ (mx << 2))
+    let y: u64 = slice_load_u32_le(ws, mb wrap+ (my << 2))
+    a = ((a wrap+ b) wrap+ x) & 0xFFFFFFFF
+    d = rotr32(d ^ a, 16)
+    c = (c wrap+ d) & 0xFFFFFFFF
+    b = rotr32(b ^ c, 12)
+    a = ((a wrap+ b) wrap+ y) & 0xFFFFFFFF
+    d = rotr32(d ^ a, 8)
+    c = (c wrap+ d) & 0xFFFFFFFF
+    b = rotr32(b ^ c, 7)
+    let _sa = slice_store_u32_le(ws, oa, a)
+    let _sb = slice_store_u32_le(ws, ob, b)
+    let _sc = slice_store_u32_le(ws, oc, c)
+    slice_store_u32_le(ws, od, d)
+}
+
+pub fn b3_permute(mut ws: Slice<u8>, mb: u64, tb: u64) -> u64 {
+    // [2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8]
+    let _p0 = slice_store_u32_le(ws, tb wrap+ 0, slice_load_u32_le(ws, mb wrap+ 8))
+    let _p1 = slice_store_u32_le(ws, tb wrap+ 4, slice_load_u32_le(ws, mb wrap+ 24))
+    let _p2 = slice_store_u32_le(ws, tb wrap+ 8, slice_load_u32_le(ws, mb wrap+ 12))
+    let _p3 = slice_store_u32_le(ws, tb wrap+ 12, slice_load_u32_le(ws, mb wrap+ 40))
+    let _p4 = slice_store_u32_le(ws, tb wrap+ 16, slice_load_u32_le(ws, mb wrap+ 28))
+    let _p5 = slice_store_u32_le(ws, tb wrap+ 20, slice_load_u32_le(ws, mb wrap+ 0))
+    let _p6 = slice_store_u32_le(ws, tb wrap+ 24, slice_load_u32_le(ws, mb wrap+ 16))
+    let _p7 = slice_store_u32_le(ws, tb wrap+ 28, slice_load_u32_le(ws, mb wrap+ 52))
+    let _p8 = slice_store_u32_le(ws, tb wrap+ 32, slice_load_u32_le(ws, mb wrap+ 4))
+    let _p9 = slice_store_u32_le(ws, tb wrap+ 36, slice_load_u32_le(ws, mb wrap+ 44))
+    let _p10 = slice_store_u32_le(ws, tb wrap+ 40, slice_load_u32_le(ws, mb wrap+ 48))
+    let _p11 = slice_store_u32_le(ws, tb wrap+ 44, slice_load_u32_le(ws, mb wrap+ 20))
+    let _p12 = slice_store_u32_le(ws, tb wrap+ 48, slice_load_u32_le(ws, mb wrap+ 36))
+    let _p13 = slice_store_u32_le(ws, tb wrap+ 52, slice_load_u32_le(ws, mb wrap+ 56))
+    let _p14 = slice_store_u32_le(ws, tb wrap+ 56, slice_load_u32_le(ws, mb wrap+ 60))
+    let _p15 = slice_store_u32_le(ws, tb wrap+ 60, slice_load_u32_le(ws, mb wrap+ 32))
+    step(16) i {
+        let o: u64 = i << 2
+        let _c = slice_store_u32_le(ws, mb wrap+ o, slice_load_u32_le(ws, tb wrap+ o))
+    }
+    0
+}
+
+pub fn b3_compress(
+    mut ws: Slice<u8>,
+    cv_off: u64,
+    blk_off: u64,
+    ctr: u64,
+    blk_len: u64,
+    flags: u64,
+    out_off: u64,
+) -> u64 {
+    let mut m0: u64 = slice_load_u32_le(ws, blk_off)
+    let mut m1: u64 = slice_load_u32_le(ws, blk_off wrap+ 4)
+    let mut m2: u64 = slice_load_u32_le(ws, blk_off wrap+ 8)
+    let mut m3: u64 = slice_load_u32_le(ws, blk_off wrap+ 12)
+    let mut m4: u64 = slice_load_u32_le(ws, blk_off wrap+ 16)
+    let mut m5: u64 = slice_load_u32_le(ws, blk_off wrap+ 20)
+    let mut m6: u64 = slice_load_u32_le(ws, blk_off wrap+ 24)
+    let mut m7: u64 = slice_load_u32_le(ws, blk_off wrap+ 28)
+    let mut m8: u64 = slice_load_u32_le(ws, blk_off wrap+ 32)
+    let mut m9: u64 = slice_load_u32_le(ws, blk_off wrap+ 36)
+    let mut m10: u64 = slice_load_u32_le(ws, blk_off wrap+ 40)
+    let mut m11: u64 = slice_load_u32_le(ws, blk_off wrap+ 44)
+    let mut m12: u64 = slice_load_u32_le(ws, blk_off wrap+ 48)
+    let mut m13: u64 = slice_load_u32_le(ws, blk_off wrap+ 52)
+    let mut m14: u64 = slice_load_u32_le(ws, blk_off wrap+ 56)
+    let mut m15: u64 = slice_load_u32_le(ws, blk_off wrap+ 60)
+    let mut v0: R4 = r4_load(ws, cv_off)
+    let mut v1: R4 = r4_load(ws, cv_off wrap+ 16)
+    let mut v2: R4 = r4_pack(0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A)
+    let mut v3: R4 = r4_pack(ctr & 0xFFFFFFFF, ctr >> 32, blk_len & 0xFFFFFFFF, flags & 0xFFFFFFFF)
+    let mut tmp: u64 = 0
+    step(7) r {
+        // Column round (4 columns simultaneously in R4)
+        v0 = r4_add(r4_add(v0, v1), r4_pack(m0, m2, m4, m6))
+        v3 = r4_rotr(r4_xor(v3, v0), 16)
+        v2 = r4_add(v2, v3)
+        v1 = r4_rotr(r4_xor(v1, v2), 12)
+        v0 = r4_add(r4_add(v0, v1), r4_pack(m1, m3, m5, m7))
+        v3 = r4_rotr(r4_xor(v3, v0), 8)
+        v2 = r4_add(v2, v3)
+        v1 = r4_rotr(r4_xor(v1, v2), 7)
+        // Diagonal shift
+        v1 = r4_shuf(v1, 1); v2 = r4_shuf(v2, 2); v3 = r4_shuf(v3, 3)
+        // Diagonal round (4 diagonals simultaneously in R4)
+        v0 = r4_add(r4_add(v0, v1), r4_pack(m8, m10, m12, m14))
+        v3 = r4_rotr(r4_xor(v3, v0), 16)
+        v2 = r4_add(v2, v3)
+        v1 = r4_rotr(r4_xor(v1, v2), 12)
+        v0 = r4_add(r4_add(v0, v1), r4_pack(m9, m11, m13, m15))
+        v3 = r4_rotr(r4_xor(v3, v0), 8)
+        v2 = r4_add(v2, v3)
+        v1 = r4_rotr(r4_xor(v1, v2), 7)
+        // Un-shift back to row order
+        v1 = r4_shuf(v1, 3); v2 = r4_shuf(v2, 2); v3 = r4_shuf(v3, 1)
+        if r < 6 {
+            tmp = m0; m0 = m2; m2 = m3; m3 = m10; m10 = m12; m12 = m9; m9 = m11; m11 = m5; m5 = tmp
+            tmp = m1; m1 = m6; m6 = m4; m4 = m7; m7 = m13; m13 = m14; m14 = m15; m15 = m8; m8 = tmp
+        }
+    }
+    let _o0: u64 = r4_store(ws, out_off, r4_xor(v0, v2))
+    r4_store(ws, out_off wrap+ 16, r4_xor(v1, v3))
+}
+
+// Pure-leaf 4-chunk SIMD-parallel R4 BLAKE3 compression:
+// holds all 16 state words of 4 contiguous 1024 B chunks in 16 R4 vectors
+// (lane k = chunk base_chunk + k) with ZERO lane shuffles, unrolled 7-round
+// static schedule (zero permute copies), and BOUNDS_PROVED loads/stores!
+pub fn b3_chunk4_cv(
+    mut ws: Slice<u8>,
+    base_chunk: u64,
+    out0: u64,
+    out1: u64,
+    out2: u64,
+    out3: u64,
+) -> u64 {
+    let c0: u64 = base_chunk << 10
+    let c1: u64 = c0 wrap+ 1024
+    let c2: u64 = c0 wrap+ 2048
+    let c3: u64 = c0 wrap+ 3072
+    let mut v0: R4 = r4_pack(0x6A09E667, 0x6A09E667, 0x6A09E667, 0x6A09E667)
+    let mut v1: R4 = r4_pack(0xBB67AE85, 0xBB67AE85, 0xBB67AE85, 0xBB67AE85)
+    let mut v2: R4 = r4_pack(0x3C6EF372, 0x3C6EF372, 0x3C6EF372, 0x3C6EF372)
+    let mut v3: R4 = r4_pack(0xA54FF53A, 0xA54FF53A, 0xA54FF53A, 0xA54FF53A)
+    let mut v4: R4 = r4_pack(0x510E527F, 0x510E527F, 0x510E527F, 0x510E527F)
+    let mut v5: R4 = r4_pack(0x9B05688C, 0x9B05688C, 0x9B05688C, 0x9B05688C)
+    let mut v6: R4 = r4_pack(0x1F83D9AB, 0x1F83D9AB, 0x1F83D9AB, 0x1F83D9AB)
+    let mut v7: R4 = r4_pack(0x5BE0CD19, 0x5BE0CD19, 0x5BE0CD19, 0x5BE0CD19)
+    let mut v8: R4 = v0
+    let mut v9: R4 = v1
+    let mut v10: R4 = v2
+    let mut v11: R4 = v3
+    let mut v12: R4 = r4_pack(base_chunk, base_chunk wrap+ 1, base_chunk wrap+ 2, base_chunk wrap+ 3)
+    let mut v13: R4 = r4_pack(0, 0, 0, 0)
+    let mut v14: R4 = r4_pack(64, 64, 64, 64)
+    let mut v15: R4 = v13
+    let mut m0: R4 = v13; let mut m1: R4 = v13; let mut m2: R4 = v13; let mut m3: R4 = v13
+    let mut m4: R4 = v13; let mut m5: R4 = v13; let mut m6: R4 = v13; let mut m7: R4 = v13
+    let mut m8: R4 = v13; let mut m9: R4 = v13; let mut m10: R4 = v13; let mut m11: R4 = v13
+    let mut m12: R4 = v13; let mut m13: R4 = v13; let mut m14: R4 = v13; let mut m15: R4 = v13
+    let mut _st: u64 = 0
+    step(16) bi {
+        let bo: u64 = bi << 6
+        let b0: u64 = c0 wrap+ bo
+        let b1: u64 = c1 wrap+ bo
+        let b2: u64 = c2 wrap+ bo
+        let b3: u64 = c3 wrap+ bo
+        if (b0 + 64 <= slice_len(ws)) && (b1 + 64 <= slice_len(ws)) && (b2 + 64 <= slice_len(ws)) && (b3 + 64 <= slice_len(ws)) {
+            m0 = r4_pack(slice_load_u32_le(ws, b0), slice_load_u32_le(ws, b1), slice_load_u32_le(ws, b2), slice_load_u32_le(ws, b3))
+            m1 = r4_pack(slice_load_u32_le(ws, b0 wrap+ 4), slice_load_u32_le(ws, b1 wrap+ 4), slice_load_u32_le(ws, b2 wrap+ 4), slice_load_u32_le(ws, b3 wrap+ 4))
+            m2 = r4_pack(slice_load_u32_le(ws, b0 wrap+ 8), slice_load_u32_le(ws, b1 wrap+ 8), slice_load_u32_le(ws, b2 wrap+ 8), slice_load_u32_le(ws, b3 wrap+ 8))
+            m3 = r4_pack(slice_load_u32_le(ws, b0 wrap+ 12), slice_load_u32_le(ws, b1 wrap+ 12), slice_load_u32_le(ws, b2 wrap+ 12), slice_load_u32_le(ws, b3 wrap+ 12))
+            m4 = r4_pack(slice_load_u32_le(ws, b0 wrap+ 16), slice_load_u32_le(ws, b1 wrap+ 16), slice_load_u32_le(ws, b2 wrap+ 16), slice_load_u32_le(ws, b3 wrap+ 16))
+            m5 = r4_pack(slice_load_u32_le(ws, b0 wrap+ 20), slice_load_u32_le(ws, b1 wrap+ 20), slice_load_u32_le(ws, b2 wrap+ 20), slice_load_u32_le(ws, b3 wrap+ 20))
+            m6 = r4_pack(slice_load_u32_le(ws, b0 wrap+ 24), slice_load_u32_le(ws, b1 wrap+ 24), slice_load_u32_le(ws, b2 wrap+ 24), slice_load_u32_le(ws, b3 wrap+ 24))
+            m7 = r4_pack(slice_load_u32_le(ws, b0 wrap+ 28), slice_load_u32_le(ws, b1 wrap+ 28), slice_load_u32_le(ws, b2 wrap+ 28), slice_load_u32_le(ws, b3 wrap+ 28))
+            m8 = r4_pack(slice_load_u32_le(ws, b0 wrap+ 32), slice_load_u32_le(ws, b1 wrap+ 32), slice_load_u32_le(ws, b2 wrap+ 32), slice_load_u32_le(ws, b3 wrap+ 32))
+            m9 = r4_pack(slice_load_u32_le(ws, b0 wrap+ 36), slice_load_u32_le(ws, b1 wrap+ 36), slice_load_u32_le(ws, b2 wrap+ 36), slice_load_u32_le(ws, b3 wrap+ 36))
+            m10 = r4_pack(slice_load_u32_le(ws, b0 wrap+ 40), slice_load_u32_le(ws, b1 wrap+ 40), slice_load_u32_le(ws, b2 wrap+ 40), slice_load_u32_le(ws, b3 wrap+ 40))
+            m11 = r4_pack(slice_load_u32_le(ws, b0 wrap+ 44), slice_load_u32_le(ws, b1 wrap+ 44), slice_load_u32_le(ws, b2 wrap+ 44), slice_load_u32_le(ws, b3 wrap+ 44))
+            m12 = r4_pack(slice_load_u32_le(ws, b0 wrap+ 48), slice_load_u32_le(ws, b1 wrap+ 48), slice_load_u32_le(ws, b2 wrap+ 48), slice_load_u32_le(ws, b3 wrap+ 48))
+            m13 = r4_pack(slice_load_u32_le(ws, b0 wrap+ 52), slice_load_u32_le(ws, b1 wrap+ 52), slice_load_u32_le(ws, b2 wrap+ 52), slice_load_u32_le(ws, b3 wrap+ 52))
+            m14 = r4_pack(slice_load_u32_le(ws, b0 wrap+ 56), slice_load_u32_le(ws, b1 wrap+ 56), slice_load_u32_le(ws, b2 wrap+ 56), slice_load_u32_le(ws, b3 wrap+ 56))
+            m15 = r4_pack(slice_load_u32_le(ws, b0 wrap+ 60), slice_load_u32_le(ws, b1 wrap+ 60), slice_load_u32_le(ws, b2 wrap+ 60), slice_load_u32_le(ws, b3 wrap+ 60))
+        }
+        v8 = r4_pack(0x6A09E667, 0x6A09E667, 0x6A09E667, 0x6A09E667)
+        v9 = r4_pack(0xBB67AE85, 0xBB67AE85, 0xBB67AE85, 0xBB67AE85)
+        v10 = r4_pack(0x3C6EF372, 0x3C6EF372, 0x3C6EF372, 0x3C6EF372)
+        v11 = r4_pack(0xA54FF53A, 0xA54FF53A, 0xA54FF53A, 0xA54FF53A)
+        v12 = r4_pack(base_chunk, base_chunk wrap+ 1, base_chunk wrap+ 2, base_chunk wrap+ 3)
+        v13 = r4_pack(0, 0, 0, 0)
+        v14 = r4_pack(64, 64, 64, 64)
+        let fl: u64 = select(bi == 0, 1, select(bi == 15, 2, 0))
+        v15 = r4_pack(fl, fl, fl, fl)
+
+        // Round 0: [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]
+        v0 = r4_add(r4_add(v0, v4), m0); v1 = r4_add(r4_add(v1, v5), m2); v2 = r4_add(r4_add(v2, v6), m4); v3 = r4_add(r4_add(v3, v7), m6)
+        v12 = r4_rotr(r4_xor(v12, v0), 16); v13 = r4_rotr(r4_xor(v13, v1), 16); v14 = r4_rotr(r4_xor(v14, v2), 16); v15 = r4_rotr(r4_xor(v15, v3), 16)
+        v8 = r4_add(v8, v12); v9 = r4_add(v9, v13); v10 = r4_add(v10, v14); v11 = r4_add(v11, v15)
+        v4 = r4_rotr(r4_xor(v4, v8), 12); v5 = r4_rotr(r4_xor(v5, v9), 12); v6 = r4_rotr(r4_xor(v6, v10), 12); v7 = r4_rotr(r4_xor(v7, v11), 12)
+        v0 = r4_add(r4_add(v0, v4), m1); v1 = r4_add(r4_add(v1, v5), m3); v2 = r4_add(r4_add(v2, v6), m5); v3 = r4_add(r4_add(v3, v7), m7)
+        v12 = r4_rotr(r4_xor(v12, v0), 8); v13 = r4_rotr(r4_xor(v13, v1), 8); v14 = r4_rotr(r4_xor(v14, v2), 8); v15 = r4_rotr(r4_xor(v15, v3), 8)
+        v8 = r4_add(v8, v12); v9 = r4_add(v9, v13); v10 = r4_add(v10, v14); v11 = r4_add(v11, v15)
+        v4 = r4_rotr(r4_xor(v4, v8), 7); v5 = r4_rotr(r4_xor(v5, v9), 7); v6 = r4_rotr(r4_xor(v6, v10), 7); v7 = r4_rotr(r4_xor(v7, v11), 7)
+        v0 = r4_add(r4_add(v0, v5), m8); v1 = r4_add(r4_add(v1, v6), m10); v2 = r4_add(r4_add(v2, v7), m12); v3 = r4_add(r4_add(v3, v4), m14)
+        v15 = r4_rotr(r4_xor(v15, v0), 16); v12 = r4_rotr(r4_xor(v12, v1), 16); v13 = r4_rotr(r4_xor(v13, v2), 16); v14 = r4_rotr(r4_xor(v14, v3), 16)
+        v10 = r4_add(v10, v15); v11 = r4_add(v11, v12); v8 = r4_add(v8, v13); v9 = r4_add(v9, v14)
+        v5 = r4_rotr(r4_xor(v5, v10), 12); v6 = r4_rotr(r4_xor(v6, v11), 12); v7 = r4_rotr(r4_xor(v7, v8), 12); v4 = r4_rotr(r4_xor(v4, v9), 12)
+        v0 = r4_add(r4_add(v0, v5), m9); v1 = r4_add(r4_add(v1, v6), m11); v2 = r4_add(r4_add(v2, v7), m13); v3 = r4_add(r4_add(v3, v4), m15)
+        v15 = r4_rotr(r4_xor(v15, v0), 8); v12 = r4_rotr(r4_xor(v12, v1), 8); v13 = r4_rotr(r4_xor(v13, v2), 8); v14 = r4_rotr(r4_xor(v14, v3), 8)
+        v10 = r4_add(v10, v15); v11 = r4_add(v11, v12); v8 = r4_add(v8, v13); v9 = r4_add(v9, v14)
+        v5 = r4_rotr(r4_xor(v5, v10), 7); v6 = r4_rotr(r4_xor(v6, v11), 7); v7 = r4_rotr(r4_xor(v7, v8), 7); v4 = r4_rotr(r4_xor(v4, v9), 7)
+
+        // Round 1: [2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8]
+        v0 = r4_add(r4_add(v0, v4), m2); v1 = r4_add(r4_add(v1, v5), m3); v2 = r4_add(r4_add(v2, v6), m7); v3 = r4_add(r4_add(v3, v7), m4)
+        v12 = r4_rotr(r4_xor(v12, v0), 16); v13 = r4_rotr(r4_xor(v13, v1), 16); v14 = r4_rotr(r4_xor(v14, v2), 16); v15 = r4_rotr(r4_xor(v15, v3), 16)
+        v8 = r4_add(v8, v12); v9 = r4_add(v9, v13); v10 = r4_add(v10, v14); v11 = r4_add(v11, v15)
+        v4 = r4_rotr(r4_xor(v4, v8), 12); v5 = r4_rotr(r4_xor(v5, v9), 12); v6 = r4_rotr(r4_xor(v6, v10), 12); v7 = r4_rotr(r4_xor(v7, v11), 12)
+        v0 = r4_add(r4_add(v0, v4), m6); v1 = r4_add(r4_add(v1, v5), m10); v2 = r4_add(r4_add(v2, v6), m0); v3 = r4_add(r4_add(v3, v7), m13)
+        v12 = r4_rotr(r4_xor(v12, v0), 8); v13 = r4_rotr(r4_xor(v13, v1), 8); v14 = r4_rotr(r4_xor(v14, v2), 8); v15 = r4_rotr(r4_xor(v15, v3), 8)
+        v8 = r4_add(v8, v12); v9 = r4_add(v9, v13); v10 = r4_add(v10, v14); v11 = r4_add(v11, v15)
+        v4 = r4_rotr(r4_xor(v4, v8), 7); v5 = r4_rotr(r4_xor(v5, v9), 7); v6 = r4_rotr(r4_xor(v6, v10), 7); v7 = r4_rotr(r4_xor(v7, v11), 7)
+        v0 = r4_add(r4_add(v0, v5), m1); v1 = r4_add(r4_add(v1, v6), m12); v2 = r4_add(r4_add(v2, v7), m9); v3 = r4_add(r4_add(v3, v4), m15)
+        v15 = r4_rotr(r4_xor(v15, v0), 16); v12 = r4_rotr(r4_xor(v12, v1), 16); v13 = r4_rotr(r4_xor(v13, v2), 16); v14 = r4_rotr(r4_xor(v14, v3), 16)
+        v10 = r4_add(v10, v15); v11 = r4_add(v11, v12); v8 = r4_add(v8, v13); v9 = r4_add(v9, v14)
+        v5 = r4_rotr(r4_xor(v5, v10), 12); v6 = r4_rotr(r4_xor(v6, v11), 12); v7 = r4_rotr(r4_xor(v7, v8), 12); v4 = r4_rotr(r4_xor(v4, v9), 12)
+        v0 = r4_add(r4_add(v0, v5), m11); v1 = r4_add(r4_add(v1, v6), m5); v2 = r4_add(r4_add(v2, v7), m14); v3 = r4_add(r4_add(v3, v4), m8)
+        v15 = r4_rotr(r4_xor(v15, v0), 8); v12 = r4_rotr(r4_xor(v12, v1), 8); v13 = r4_rotr(r4_xor(v13, v2), 8); v14 = r4_rotr(r4_xor(v14, v3), 8)
+        v10 = r4_add(v10, v15); v11 = r4_add(v11, v12); v8 = r4_add(v8, v13); v9 = r4_add(v9, v14)
+        v5 = r4_rotr(r4_xor(v5, v10), 7); v6 = r4_rotr(r4_xor(v6, v11), 7); v7 = r4_rotr(r4_xor(v7, v8), 7); v4 = r4_rotr(r4_xor(v4, v9), 7)
+
+        // Round 2: [3,4,10,12,13,2,7,14,6,5,9,0,11,15,8,1]
+        v0 = r4_add(r4_add(v0, v4), m3); v1 = r4_add(r4_add(v1, v5), m10); v2 = r4_add(r4_add(v2, v6), m13); v3 = r4_add(r4_add(v3, v7), m7)
+        v12 = r4_rotr(r4_xor(v12, v0), 16); v13 = r4_rotr(r4_xor(v13, v1), 16); v14 = r4_rotr(r4_xor(v14, v2), 16); v15 = r4_rotr(r4_xor(v15, v3), 16)
+        v8 = r4_add(v8, v12); v9 = r4_add(v9, v13); v10 = r4_add(v10, v14); v11 = r4_add(v11, v15)
+        v4 = r4_rotr(r4_xor(v4, v8), 12); v5 = r4_rotr(r4_xor(v5, v9), 12); v6 = r4_rotr(r4_xor(v6, v10), 12); v7 = r4_rotr(r4_xor(v7, v11), 12)
+        v0 = r4_add(r4_add(v0, v4), m4); v1 = r4_add(r4_add(v1, v5), m12); v2 = r4_add(r4_add(v2, v6), m2); v3 = r4_add(r4_add(v3, v7), m14)
+        v12 = r4_rotr(r4_xor(v12, v0), 8); v13 = r4_rotr(r4_xor(v13, v1), 8); v14 = r4_rotr(r4_xor(v14, v2), 8); v15 = r4_rotr(r4_xor(v15, v3), 8)
+        v8 = r4_add(v8, v12); v9 = r4_add(v9, v13); v10 = r4_add(v10, v14); v11 = r4_add(v11, v15)
+        v4 = r4_rotr(r4_xor(v4, v8), 7); v5 = r4_rotr(r4_xor(v5, v9), 7); v6 = r4_rotr(r4_xor(v6, v10), 7); v7 = r4_rotr(r4_xor(v7, v11), 7)
+        v0 = r4_add(r4_add(v0, v5), m6); v1 = r4_add(r4_add(v1, v6), m9); v2 = r4_add(r4_add(v2, v7), m11); v3 = r4_add(r4_add(v3, v4), m8)
+        v15 = r4_rotr(r4_xor(v15, v0), 16); v12 = r4_rotr(r4_xor(v12, v1), 16); v13 = r4_rotr(r4_xor(v13, v2), 16); v14 = r4_rotr(r4_xor(v14, v3), 16)
+        v10 = r4_add(v10, v15); v11 = r4_add(v11, v12); v8 = r4_add(v8, v13); v9 = r4_add(v9, v14)
+        v5 = r4_rotr(r4_xor(v5, v10), 12); v6 = r4_rotr(r4_xor(v6, v11), 12); v7 = r4_rotr(r4_xor(v7, v8), 12); v4 = r4_rotr(r4_xor(v4, v9), 12)
+        v0 = r4_add(r4_add(v0, v5), m5); v1 = r4_add(r4_add(v1, v6), m0); v2 = r4_add(r4_add(v2, v7), m15); v3 = r4_add(r4_add(v3, v4), m1)
+        v15 = r4_rotr(r4_xor(v15, v0), 8); v12 = r4_rotr(r4_xor(v12, v1), 8); v13 = r4_rotr(r4_xor(v13, v2), 8); v14 = r4_rotr(r4_xor(v14, v3), 8)
+        v10 = r4_add(v10, v15); v11 = r4_add(v11, v12); v8 = r4_add(v8, v13); v9 = r4_add(v9, v14)
+        v5 = r4_rotr(r4_xor(v5, v10), 7); v6 = r4_rotr(r4_xor(v6, v11), 7); v7 = r4_rotr(r4_xor(v7, v8), 7); v4 = r4_rotr(r4_xor(v4, v9), 7)
+
+        // Round 3: [10,7,12,9,14,3,13,15,4,0,11,2,5,8,1,6]
+        v0 = r4_add(r4_add(v0, v4), m10); v1 = r4_add(r4_add(v1, v5), m12); v2 = r4_add(r4_add(v2, v6), m14); v3 = r4_add(r4_add(v3, v7), m13)
+        v12 = r4_rotr(r4_xor(v12, v0), 16); v13 = r4_rotr(r4_xor(v13, v1), 16); v14 = r4_rotr(r4_xor(v14, v2), 16); v15 = r4_rotr(r4_xor(v15, v3), 16)
+        v8 = r4_add(v8, v12); v9 = r4_add(v9, v13); v10 = r4_add(v10, v14); v11 = r4_add(v11, v15)
+        v4 = r4_rotr(r4_xor(v4, v8), 12); v5 = r4_rotr(r4_xor(v5, v9), 12); v6 = r4_rotr(r4_xor(v6, v10), 12); v7 = r4_rotr(r4_xor(v7, v11), 12)
+        v0 = r4_add(r4_add(v0, v4), m7); v1 = r4_add(r4_add(v1, v5), m9); v2 = r4_add(r4_add(v2, v6), m3); v3 = r4_add(r4_add(v3, v7), m15)
+        v12 = r4_rotr(r4_xor(v12, v0), 8); v13 = r4_rotr(r4_xor(v13, v1), 8); v14 = r4_rotr(r4_xor(v14, v2), 8); v15 = r4_rotr(r4_xor(v15, v3), 8)
+        v8 = r4_add(v8, v12); v9 = r4_add(v9, v13); v10 = r4_add(v10, v14); v11 = r4_add(v11, v15)
+        v4 = r4_rotr(r4_xor(v4, v8), 7); v5 = r4_rotr(r4_xor(v5, v9), 7); v6 = r4_rotr(r4_xor(v6, v10), 7); v7 = r4_rotr(r4_xor(v7, v11), 7)
+        v0 = r4_add(r4_add(v0, v5), m4); v1 = r4_add(r4_add(v1, v6), m11); v2 = r4_add(r4_add(v2, v7), m5); v3 = r4_add(r4_add(v3, v4), m1)
+        v15 = r4_rotr(r4_xor(v15, v0), 16); v12 = r4_rotr(r4_xor(v12, v1), 16); v13 = r4_rotr(r4_xor(v13, v2), 16); v14 = r4_rotr(r4_xor(v14, v3), 16)
+        v10 = r4_add(v10, v15); v11 = r4_add(v11, v12); v8 = r4_add(v8, v13); v9 = r4_add(v9, v14)
+        v5 = r4_rotr(r4_xor(v5, v10), 12); v6 = r4_rotr(r4_xor(v6, v11), 12); v7 = r4_rotr(r4_xor(v7, v8), 12); v4 = r4_rotr(r4_xor(v4, v9), 12)
+        v0 = r4_add(r4_add(v0, v5), m0); v1 = r4_add(r4_add(v1, v6), m2); v2 = r4_add(r4_add(v2, v7), m8); v3 = r4_add(r4_add(v3, v4), m6)
+        v15 = r4_rotr(r4_xor(v15, v0), 8); v12 = r4_rotr(r4_xor(v12, v1), 8); v13 = r4_rotr(r4_xor(v13, v2), 8); v14 = r4_rotr(r4_xor(v14, v3), 8)
+        v10 = r4_add(v10, v15); v11 = r4_add(v11, v12); v8 = r4_add(v8, v13); v9 = r4_add(v9, v14)
+        v5 = r4_rotr(r4_xor(v5, v10), 7); v6 = r4_rotr(r4_xor(v6, v11), 7); v7 = r4_rotr(r4_xor(v7, v8), 7); v4 = r4_rotr(r4_xor(v4, v9), 7)
+
+        // Round 4: [12,13,9,11,15,10,14,8,7,2,5,3,0,1,6,4]
+        v0 = r4_add(r4_add(v0, v4), m12); v1 = r4_add(r4_add(v1, v5), m9); v2 = r4_add(r4_add(v2, v6), m15); v3 = r4_add(r4_add(v3, v7), m14)
+        v12 = r4_rotr(r4_xor(v12, v0), 16); v13 = r4_rotr(r4_xor(v13, v1), 16); v14 = r4_rotr(r4_xor(v14, v2), 16); v15 = r4_rotr(r4_xor(v15, v3), 16)
+        v8 = r4_add(v8, v12); v9 = r4_add(v9, v13); v10 = r4_add(v10, v14); v11 = r4_add(v11, v15)
+        v4 = r4_rotr(r4_xor(v4, v8), 12); v5 = r4_rotr(r4_xor(v5, v9), 12); v6 = r4_rotr(r4_xor(v6, v10), 12); v7 = r4_rotr(r4_xor(v7, v11), 12)
+        v0 = r4_add(r4_add(v0, v4), m13); v1 = r4_add(r4_add(v1, v5), m11); v2 = r4_add(r4_add(v2, v6), m10); v3 = r4_add(r4_add(v3, v7), m8)
+        v12 = r4_rotr(r4_xor(v12, v0), 8); v13 = r4_rotr(r4_xor(v13, v1), 8); v14 = r4_rotr(r4_xor(v14, v2), 8); v15 = r4_rotr(r4_xor(v15, v3), 8)
+        v8 = r4_add(v8, v12); v9 = r4_add(v9, v13); v10 = r4_add(v10, v14); v11 = r4_add(v11, v15)
+        v4 = r4_rotr(r4_xor(v4, v8), 7); v5 = r4_rotr(r4_xor(v5, v9), 7); v6 = r4_rotr(r4_xor(v6, v10), 7); v7 = r4_rotr(r4_xor(v7, v11), 7)
+        v0 = r4_add(r4_add(v0, v5), m7); v1 = r4_add(r4_add(v1, v6), m5); v2 = r4_add(r4_add(v2, v7), m0); v3 = r4_add(r4_add(v3, v4), m6)
+        v15 = r4_rotr(r4_xor(v15, v0), 16); v12 = r4_rotr(r4_xor(v12, v1), 16); v13 = r4_rotr(r4_xor(v13, v2), 16); v14 = r4_rotr(r4_xor(v14, v3), 16)
+        v10 = r4_add(v10, v15); v11 = r4_add(v11, v12); v8 = r4_add(v8, v13); v9 = r4_add(v9, v14)
+        v5 = r4_rotr(r4_xor(v5, v10), 12); v6 = r4_rotr(r4_xor(v6, v11), 12); v7 = r4_rotr(r4_xor(v7, v8), 12); v4 = r4_rotr(r4_xor(v4, v9), 12)
+        v0 = r4_add(r4_add(v0, v5), m2); v1 = r4_add(r4_add(v1, v6), m3); v2 = r4_add(r4_add(v2, v7), m1); v3 = r4_add(r4_add(v3, v4), m4)
+        v15 = r4_rotr(r4_xor(v15, v0), 8); v12 = r4_rotr(r4_xor(v12, v1), 8); v13 = r4_rotr(r4_xor(v13, v2), 8); v14 = r4_rotr(r4_xor(v14, v3), 8)
+        v10 = r4_add(v10, v15); v11 = r4_add(v11, v12); v8 = r4_add(v8, v13); v9 = r4_add(v9, v14)
+        v5 = r4_rotr(r4_xor(v5, v10), 7); v6 = r4_rotr(r4_xor(v6, v11), 7); v7 = r4_rotr(r4_xor(v7, v8), 7); v4 = r4_rotr(r4_xor(v4, v9), 7)
+
+        // Round 5: [9,14,11,5,8,12,15,1,13,3,0,10,2,6,4,7]
+        v0 = r4_add(r4_add(v0, v4), m9); v1 = r4_add(r4_add(v1, v5), m11); v2 = r4_add(r4_add(v2, v6), m8); v3 = r4_add(r4_add(v3, v7), m15)
+        v12 = r4_rotr(r4_xor(v12, v0), 16); v13 = r4_rotr(r4_xor(v13, v1), 16); v14 = r4_rotr(r4_xor(v14, v2), 16); v15 = r4_rotr(r4_xor(v15, v3), 16)
+        v8 = r4_add(v8, v12); v9 = r4_add(v9, v13); v10 = r4_add(v10, v14); v11 = r4_add(v11, v15)
+        v4 = r4_rotr(r4_xor(v4, v8), 12); v5 = r4_rotr(r4_xor(v5, v9), 12); v6 = r4_rotr(r4_xor(v6, v10), 12); v7 = r4_rotr(r4_xor(v7, v11), 12)
+        v0 = r4_add(r4_add(v0, v4), m14); v1 = r4_add(r4_add(v1, v5), m5); v2 = r4_add(r4_add(v2, v6), m12); v3 = r4_add(r4_add(v3, v7), m1)
+        v12 = r4_rotr(r4_xor(v12, v0), 8); v13 = r4_rotr(r4_xor(v13, v1), 8); v14 = r4_rotr(r4_xor(v14, v2), 8); v15 = r4_rotr(r4_xor(v15, v3), 8)
+        v8 = r4_add(v8, v12); v9 = r4_add(v9, v13); v10 = r4_add(v10, v14); v11 = r4_add(v11, v15)
+        v4 = r4_rotr(r4_xor(v4, v8), 7); v5 = r4_rotr(r4_xor(v5, v9), 7); v6 = r4_rotr(r4_xor(v6, v10), 7); v7 = r4_rotr(r4_xor(v7, v11), 7)
+        v0 = r4_add(r4_add(v0, v5), m13); v1 = r4_add(r4_add(v1, v6), m0); v2 = r4_add(r4_add(v2, v7), m2); v3 = r4_add(r4_add(v3, v4), m4)
+        v15 = r4_rotr(r4_xor(v15, v0), 16); v12 = r4_rotr(r4_xor(v12, v1), 16); v13 = r4_rotr(r4_xor(v13, v2), 16); v14 = r4_rotr(r4_xor(v14, v3), 16)
+        v10 = r4_add(v10, v15); v11 = r4_add(v11, v12); v8 = r4_add(v8, v13); v9 = r4_add(v9, v14)
+        v5 = r4_rotr(r4_xor(v5, v10), 12); v6 = r4_rotr(r4_xor(v6, v11), 12); v7 = r4_rotr(r4_xor(v7, v8), 12); v4 = r4_rotr(r4_xor(v4, v9), 12)
+        v0 = r4_add(r4_add(v0, v5), m3); v1 = r4_add(r4_add(v1, v6), m10); v2 = r4_add(r4_add(v2, v7), m6); v3 = r4_add(r4_add(v3, v4), m7)
+        v15 = r4_rotr(r4_xor(v15, v0), 8); v12 = r4_rotr(r4_xor(v12, v1), 8); v13 = r4_rotr(r4_xor(v13, v2), 8); v14 = r4_rotr(r4_xor(v14, v3), 8)
+        v10 = r4_add(v10, v15); v11 = r4_add(v11, v12); v8 = r4_add(v8, v13); v9 = r4_add(v9, v14)
+        v5 = r4_rotr(r4_xor(v5, v10), 7); v6 = r4_rotr(r4_xor(v6, v11), 7); v7 = r4_rotr(r4_xor(v7, v8), 7); v4 = r4_rotr(r4_xor(v4, v9), 7)
+
+        // Round 6: [11,15,5,0,1,9,8,6,14,10,2,12,3,4,7,13]
+        v0 = r4_add(r4_add(v0, v4), m11); v1 = r4_add(r4_add(v1, v5), m5); v2 = r4_add(r4_add(v2, v6), m1); v3 = r4_add(r4_add(v3, v7), m8)
+        v12 = r4_rotr(r4_xor(v12, v0), 16); v13 = r4_rotr(r4_xor(v13, v1), 16); v14 = r4_rotr(r4_xor(v14, v2), 16); v15 = r4_rotr(r4_xor(v15, v3), 16)
+        v8 = r4_add(v8, v12); v9 = r4_add(v9, v13); v10 = r4_add(v10, v14); v11 = r4_add(v11, v15)
+        v4 = r4_rotr(r4_xor(v4, v8), 12); v5 = r4_rotr(r4_xor(v5, v9), 12); v6 = r4_rotr(r4_xor(v6, v10), 12); v7 = r4_rotr(r4_xor(v7, v11), 12)
+        v0 = r4_add(r4_add(v0, v4), m15); v1 = r4_add(r4_add(v1, v5), m0); v2 = r4_add(r4_add(v2, v6), m9); v3 = r4_add(r4_add(v3, v7), m6)
+        v12 = r4_rotr(r4_xor(v12, v0), 8); v13 = r4_rotr(r4_xor(v13, v1), 8); v14 = r4_rotr(r4_xor(v14, v2), 8); v15 = r4_rotr(r4_xor(v15, v3), 8)
+        v8 = r4_add(v8, v12); v9 = r4_add(v9, v13); v10 = r4_add(v10, v14); v11 = r4_add(v11, v15)
+        v4 = r4_rotr(r4_xor(v4, v8), 7); v5 = r4_rotr(r4_xor(v5, v9), 7); v6 = r4_rotr(r4_xor(v6, v10), 7); v7 = r4_rotr(r4_xor(v7, v11), 7)
+        v0 = r4_add(r4_add(v0, v5), m14); v1 = r4_add(r4_add(v1, v6), m2); v2 = r4_add(r4_add(v2, v7), m3); v3 = r4_add(r4_add(v3, v4), m7)
+        v15 = r4_rotr(r4_xor(v15, v0), 16); v12 = r4_rotr(r4_xor(v12, v1), 16); v13 = r4_rotr(r4_xor(v13, v2), 16); v14 = r4_rotr(r4_xor(v14, v3), 16)
+        v10 = r4_add(v10, v15); v11 = r4_add(v11, v12); v8 = r4_add(v8, v13); v9 = r4_add(v9, v14)
+        v5 = r4_rotr(r4_xor(v5, v10), 12); v6 = r4_rotr(r4_xor(v6, v11), 12); v7 = r4_rotr(r4_xor(v7, v8), 12); v4 = r4_rotr(r4_xor(v4, v9), 12)
+        v0 = r4_add(r4_add(v0, v5), m10); v1 = r4_add(r4_add(v1, v6), m12); v2 = r4_add(r4_add(v2, v7), m4); v3 = r4_add(r4_add(v3, v4), m13)
+        v15 = r4_rotr(r4_xor(v15, v0), 8); v12 = r4_rotr(r4_xor(v12, v1), 8); v13 = r4_rotr(r4_xor(v13, v2), 8); v14 = r4_rotr(r4_xor(v14, v3), 8)
+        v10 = r4_add(v10, v15); v11 = r4_add(v11, v12); v8 = r4_add(v8, v13); v9 = r4_add(v9, v14)
+        v5 = r4_rotr(r4_xor(v5, v10), 7); v6 = r4_rotr(r4_xor(v6, v11), 7); v7 = r4_rotr(r4_xor(v7, v8), 7); v4 = r4_rotr(r4_xor(v4, v9), 7)
+
+        v0 = r4_xor(v0, v8); v1 = r4_xor(v1, v9); v2 = r4_xor(v2, v10); v3 = r4_xor(v3, v11)
+        v4 = r4_xor(v4, v12); v5 = r4_xor(v5, v13); v6 = r4_xor(v6, v14); v7 = r4_xor(v7, v15)
+    }
+    if (out0 + 32 <= slice_len(ws)) && (out1 + 32 <= slice_len(ws)) && (out2 + 32 <= slice_len(ws)) && (out3 + 32 <= slice_len(ws)) {
+        _st = slice_store_u32_le(ws, out0, r4_lane(v0, 0)); _st = slice_store_u32_le(ws, out0 wrap+ 4, r4_lane(v1, 0))
+        _st = slice_store_u32_le(ws, out0 wrap+ 8, r4_lane(v2, 0)); _st = slice_store_u32_le(ws, out0 wrap+ 12, r4_lane(v3, 0))
+        _st = slice_store_u32_le(ws, out0 wrap+ 16, r4_lane(v4, 0)); _st = slice_store_u32_le(ws, out0 wrap+ 20, r4_lane(v5, 0))
+        _st = slice_store_u32_le(ws, out0 wrap+ 24, r4_lane(v6, 0)); _st = slice_store_u32_le(ws, out0 wrap+ 28, r4_lane(v7, 0))
+
+        _st = slice_store_u32_le(ws, out1, r4_lane(v0, 1)); _st = slice_store_u32_le(ws, out1 wrap+ 4, r4_lane(v1, 1))
+        _st = slice_store_u32_le(ws, out1 wrap+ 8, r4_lane(v2, 1)); _st = slice_store_u32_le(ws, out1 wrap+ 12, r4_lane(v3, 1))
+        _st = slice_store_u32_le(ws, out1 wrap+ 16, r4_lane(v4, 1)); _st = slice_store_u32_le(ws, out1 wrap+ 20, r4_lane(v5, 1))
+        _st = slice_store_u32_le(ws, out1 wrap+ 24, r4_lane(v6, 1)); _st = slice_store_u32_le(ws, out1 wrap+ 28, r4_lane(v7, 1))
+
+        _st = slice_store_u32_le(ws, out2, r4_lane(v0, 2)); _st = slice_store_u32_le(ws, out2 wrap+ 4, r4_lane(v1, 2))
+        _st = slice_store_u32_le(ws, out2 wrap+ 8, r4_lane(v2, 2)); _st = slice_store_u32_le(ws, out2 wrap+ 12, r4_lane(v3, 2))
+        _st = slice_store_u32_le(ws, out2 wrap+ 16, r4_lane(v4, 2)); _st = slice_store_u32_le(ws, out2 wrap+ 20, r4_lane(v5, 2))
+        _st = slice_store_u32_le(ws, out2 wrap+ 24, r4_lane(v6, 2)); _st = slice_store_u32_le(ws, out2 wrap+ 28, r4_lane(v7, 2))
+
+        _st = slice_store_u32_le(ws, out3, r4_lane(v0, 3)); _st = slice_store_u32_le(ws, out3 wrap+ 4, r4_lane(v1, 3))
+        _st = slice_store_u32_le(ws, out3 wrap+ 8, r4_lane(v2, 3)); _st = slice_store_u32_le(ws, out3 wrap+ 12, r4_lane(v3, 3))
+        _st = slice_store_u32_le(ws, out3 wrap+ 16, r4_lane(v4, 3)); _st = slice_store_u32_le(ws, out3 wrap+ 20, r4_lane(v5, 3))
+        _st = slice_store_u32_le(ws, out3 wrap+ 24, r4_lane(v6, 3)); _st = slice_store_u32_le(ws, out3 wrap+ 28, r4_lane(v7, 3))
+    }
+    _st
+}
+
+pub fn cv_load(ws: Slice<u8>, off: u64, mut cv: Cv32) -> u64 {
+    cv.w0 = slice_load_u64_le(ws, off)
+    cv.w1 = slice_load_u64_le(ws, off wrap+ 8)
+    cv.w2 = slice_load_u64_le(ws, off wrap+ 16)
+    cv.w3 = slice_load_u64_le(ws, off wrap+ 24)
+    0
+}
+
+pub fn cv_store(mut ws: Slice<u8>, off: u64, cv: Cv32) -> u64 {
+    let _a = slice_store_u64_le(ws, off, cv.w0)
+    let _b = slice_store_u64_le(ws, off wrap+ 8, cv.w1)
+    let _c = slice_store_u64_le(ws, off wrap+ 16, cv.w2)
+    slice_store_u64_le(ws, off wrap+ 24, cv.w3)
+}
+
+pub fn b3_chunk_cv(
+    mut ws: Slice<u8>,
+    data_off: u64,
+    clen: u64,
+    chunk_idx: u64,
+    is_root: u64,
+    out_off: u64,
+) -> u64 {
+    let _iv = b3_init_iv(ws, out_off)
+    let nblks: u64 = select(clen == 0, 1, (clen wrap+ 63) >> 6)
+    let last_bi: u64 = nblks wrap- 1
+    let bb: u64 = out_off wrap+ 256
+    step(16, nblks) bi {
+        let bo: u64 = bi << 6
+        let rem: u64 = select(clen > bo, clen wrap- bo, 0)
+        let take: u64 = select(rem < 64, rem, 64)
+        let mut fl: u64 = 0
+        if bi == 0 { fl = fl | 1 }
+        if bi == last_bi {
+            fl = fl | 2
+            if is_root == 1 { fl = fl | 8 }
+        }
+        if take == 64 {
+            let _cp = b3_compress(ws, out_off, data_off wrap+ bo, chunk_idx, 64, fl, out_off)
+        } else {
+            step(64) j {
+                let b: u64 = select(j < take, ws[(data_off wrap+ bo) wrap+ j], 0)
+                ws[bb wrap+ j] = b
+            }
+            let _cp = b3_compress(ws, out_off, bb, chunk_idx, take, fl, out_off)
+        }
+    }
+    0
+}
+
+pub fn b3_parent_cv(
+    mut ws: Slice<u8>,
+    left_off: u64,
+    right_off: u64,
+    is_root: u64,
+    out_off: u64,
+) -> u64 {
+    let pb: u64 = 0x020200
+    let _iv = b3_init_iv(ws, 0x020100)
+    step(4) i {
+        let o: u64 = i << 3
+        let _l = slice_store_u64_le(ws, pb wrap+ o, slice_load_u64_le(ws, left_off wrap+ o))
+        let _r = slice_store_u64_le(ws, (pb wrap+ 32) wrap+ o, slice_load_u64_le(ws, right_off wrap+ o))
+    }
+    let fl: u64 = 4 | select(is_root == 1, 8, 0)
+    b3_compress(ws, 0x020100, pb, 0, 64, fl, out_off)
+}
+
+// Holographic Scale(7) binary Merkle tree over 64 x 1024 B chunks = 64 KiB!
+// At d == 2 (4 contiguous 1024 B chunks), dispatches to 4-chunk SIMD-parallel R4 compression.
+pub fn b3_merkle_tree(
+    d: Fin<7>,
+    mut ws: Slice<u8>,
+    base_chunk: u64,
+    is_root: u64,
+    out_off: u64,
+) needs [Scale(7)] -> u64 {
+    if d == 0 {
+        b3_chunk_cv(ws, base_chunk << 10, 1024, base_chunk, is_root, out_off)
+    } else if d == 2 {
+        let c0: u64 = 0x020C00
+        let c1: u64 = 0x020C40
+        let c2: u64 = 0x020C80
+        let c3: u64 = 0x020CC0
+        let p0: u64 = 0x020D00
+        let p1: u64 = 0x020D40
+        let _q: u64 = b3_chunk4_cv(ws, base_chunk, c0, c1, c2, c3)
+        let _pl: u64 = b3_parent_cv(ws, c0, c1, 0, p0)
+        let _pr: u64 = b3_parent_cv(ws, c2, c3, 0, p1)
+        b3_parent_cv(ws, p0, p1, is_root, out_off)
+    } else {
+        let half: u64 = 1 << (d wrap- 1)
+        let loff: u64 = 0x020400 wrap+ (d << 10)
+        let roff: u64 = loff wrap+ 512
+        let _l = b3_merkle_tree(d wrap- 1, ws, base_chunk, 0, loff)
+        let _r = b3_merkle_tree(d wrap- 1, ws, base_chunk wrap+ half, 0, roff)
+        b3_parent_cv(ws, loff, roff, is_root, out_off)
+    }
+}
+
+pub fn b3_hash_buf(mut ws: Slice<u8>, len: u64, out_off: u64) -> u64 {
+    if len == 65536 {
+        // Exact 64-chunk power-of-two Merkle tree via Scale(7) holographic recursion!
+        b3_merkle_tree(6, ws, 0, 1, out_off)
+    } else if len <= 1024 {
+        b3_chunk_cv(ws, 0, len, 0, 1, out_off)
+    } else {
+        // General chunk stack merge for arbitrary lengths (e.g. 1025 B)
+        let nchunks: u64 = (len wrap+ 1023) >> 10
+        let last_ci: u64 = nchunks wrap- 1
+        let mut sp: u64 = 0
+        let sb: u64 = 0x022000
+        step(128, nchunks) ci {
+            let co: u64 = ci << 10
+            let rem: u64 = len wrap- co
+            let clen: u64 = select(rem < 1024, rem, 1024)
+            let cur_off: u64 = sb wrap+ (sp << 9)
+            let _cv = b3_chunk_cv(ws, co, clen, ci, 0, cur_off)
+            sp = sp wrap+ 1
+            let mut total: u64 = ci wrap+ 1
+            step(16) _m where ((total & 1) == 0) && (sp >= 2) && (ci < last_ci) {
+                let lo: u64 = sb wrap+ ((sp wrap- 2) << 9)
+                let ro: u64 = sb wrap+ ((sp wrap- 1) << 9)
+                let _p = b3_parent_cv(ws, lo, ro, 0, lo)
+                sp = sp wrap- 1
+                total = total >> 1
+            }
+        }
+        step(16) _f where sp > 1 {
+            let lo: u64 = sb wrap+ ((sp wrap- 2) << 9)
+            let ro: u64 = sb wrap+ ((sp wrap- 1) << 9)
+            let is_r: u64 = select(sp == 2, 1, 0)
+            let _p = b3_parent_cv(ws, lo, ro, is_r, lo)
+            sp = sp wrap- 1
+        }
+        let mut cv: Cv32 = Cv32 { w0: 0, w1: 0, w2: 0, w3: 0 }
+        let _ld = cv_load(ws, sb, cv)
+        cv_store(ws, out_off, cv)
+    }
+}
+
+pub fn write_hex32(mut ws: Slice<u8>, src_off: u64, dst_off: u64) needs [HostIO] -> u64 {
+    step(32) i {
+        let b: u64 = ws[src_off wrap+ i]
+        let hi: u64 = (b >> 4) & 0xF
+        let lo: u64 = b & 0xF
+        ws[dst_off wrap+ (i << 1)] = select(hi < 10, hi wrap+ 48, hi wrap+ 87)
+        ws[(dst_off wrap+ (i << 1)) wrap+ 1] = select(lo < 10, lo wrap+ 48, lo wrap+ 87)
+    }
+    ws[dst_off wrap+ 64] = 10
+    host_stdout_write(subslice(ws, dst_off, 65))
+}
+
+pub fn main() needs [HostIO] -> u64 {
+    let mut ws: Slice<u8> = host_workspace()
+    let mut total: u64 = 0
+    let mut eof: u64 = 0
+    step(1024) _k where (eof == 0) && (total < 131072) {
+        let avail: u64 = 131072 wrap- total
+        let want: u64 = select(avail < 4096, avail, 4096)
+        let nr: u64 = host_stdin_read(subslice(ws, total, want))
+        if nr == 0 {
+            eof = 1
+        } else {
+            total = total wrap+ nr
+        }
+    }
+    let _hb = b3_hash_buf(ws, total, 0x024000)
+    let _w = write_hex32(ws, 0x024000, 0x028000)
+    0
+}
+
+test "blake3_empty_vector" {
+    let mut a: Arena<2048>
+    let mut ws: Slice<u8> = slice_of(a, 2048)
+    let _iv = b3_init_iv(ws, 0)
+    // Official BLAKE3("") first 8 bytes LE: af1349b9f5f9a1a6
+    let _iv2 = b3_init_iv(ws, 64)
+    let _c = b3_chunk_cv(ws, 512, 0, 0, 1, 128)
+    assert_eq(slice_load_u64_le(ws, 128), 0xA6A1F9F5B94913AF)
+}

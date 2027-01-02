@@ -65,9 +65,11 @@ static bool load_and_check(const char *path, bool run_air) {
 }
 
 static void print_usage(void) {
-    puts("Seed v5.0.0 (Zero-Clang ARM64, Audit-Bin, ARM64 TV, Per-Fn MDL, HoTT Fin<K>, B4 Evidence, Causal, Reversible, E-Class SSOT, Basis, CEGAR, QF_BV, LSP)");
+    puts("Seed v5.4.0 (Proof-Carrying Bounds E0302, Direct-Product Ring R4, Shared Scale(L), Secret Zeroize, Zero-C Self-Host, Landauer Erase/Uncompute, Zero-Clang ARM64, Audit-Bin, DAG ARM64 TV, Per-Fn MDL, HoTT Fin<K>, CEGAR, QF_BV, LSP)");
     puts("Usage:");
-    puts("  seed check --agent <in.seed>");
+    puts("  seed check [--agent] [--strict-bounds] [--bounds-report] <in.seed>");
+    puts("  seed thermo <in.seed> [--prove] [--strict]");
+    puts("  seed holo <in.seed> [--stratify-out <out.seed>] [--strict]");
     puts("  seed fix --safe <in.seed> [-o <out.seed>]");
     puts("  seed fmt <in.seed> [-o <out.seed> | --check]");
     puts("  seed test <in.seed> [--cc|--arm64]");
@@ -90,7 +92,7 @@ static void print_usage(void) {
     puts("  seed emit-ts <in.seed> [-o <out.ts>] [--wasm-pages <1..16>]");
     puts("  seed emit-wgsl <in.seed> -o <out.wgsl>");
     puts("  seed emit-arm64 <in.seed> -o <out.o|out> [--exec] [--fn <entry>]");
-    puts("  seed audit-bin (--arm64|--wasm|--gpu) [--pure-gpr|--zero-undef|--no-path-leaks|--branchless|--ring0|--fn <name>|--strict] <files...>");
+    puts("  seed audit-bin (--arm64|--wasm|--gpu) [--pure-gpr|--ring-vec|--zero-undef|--no-path-leaks|--branchless|--ring0|--fn <name>|--strict] <files...>");
     puts("  seed mdl (<a.seed> [b.seed] | --scan <dir> [--strict] [--max-ratio N] [--min-tokens N])");
     puts("  seed phase <in.seed> [--strict-phase] [--max-betti1 <N>]");
     puts("  seed audit-lean <in.lean> [--strict] [--max-bloat <N>] [--challenge <spec.lean>]");
@@ -307,6 +309,14 @@ int main(int argc, char **argv) {
         return seed_evidence_cli_main(sub_argc, sub_argv);
     }
 
+    if (seed_streq(cmd, "thermo")) {
+        return seed_thermo_cli_main(sub_argc, sub_argv);
+    }
+
+    if (seed_streq(cmd, "holo")) {
+        return seed_holo_cli_main(sub_argc, sub_argv);
+    }
+
     if (seed_streq(cmd, "causal")) {
         return seed_causal_cli_main(sub_argc, sub_argv);
     }
@@ -379,6 +389,7 @@ int main(int argc, char **argv) {
             fputs(g_out, stderr);
             return 2;
         }
+        (void)seed_air_stratify_scale(&g_unit);
         seed_buf_init(&out, g_out, sizeof(g_out));
         if (!seed_emit_wgsl(&g_unit, &out)) return 1;
         return write_all_file(out_path, g_out, out.len) ? 0 : 1;
@@ -386,11 +397,41 @@ int main(int argc, char **argv) {
 
     if (seed_streq(cmd, "check")) {
         if (uargc < 3U) return 1;
-        const char *in = (uargc >= 4U && seed_streq(argv[2], "--agent")) ? argv[3] : argv[2];
+        const char *in = NULL;
+        bool strict_bounds = false;
+        bool bounds_report = false;
+        for (uint32_t i = 2U; i < uargc; ++i) {
+            if (seed_streq(argv[i], "--agent")) {
+                continue;
+            } else if (seed_streq(argv[i], "--strict-bounds")) {
+                strict_bounds = true;
+            } else if (seed_streq(argv[i], "--bounds-report")) {
+                bounds_report = true;
+            } else if (!in) {
+                in = argv[i];
+            }
+        }
+        if (!in) return 1;
         bool ok = load_and_check(in, true);
+        seed_bounds_stats_t bs;
+        seed_memset_s(&bs, 0U, sizeof(bs));
+        if (strict_bounds || bounds_report) {
+            bool b_ok = seed_air_verify_bounds(&g_unit, strict_bounds, &bs);
+            if (strict_bounds && (!b_ok || bs.unproved_accesses > 0U || bs.oob_errors > 0U)) {
+                ok = false;
+            }
+            if (g_unit.diag_count > 0U) {
+                ok = false;
+            }
+        }
         seed_buf_init(&out, g_out, sizeof(g_out));
         seed_diag_format_agent(&g_unit, &out);
         fputs(g_out, stdout);
+        if (bounds_report) {
+            printf("BOUNDS_REPORT proved=%u unproved=%u total=%u oob=%u\n",
+                   bs.proved_accesses, bs.unproved_accesses,
+                   bs.total_accesses, bs.oob_errors);
+        }
         return ok ? 0 : 2;
     }
 
@@ -460,7 +501,7 @@ int main(int argc, char **argv) {
                 fputs("ERROR: build --native-arm64 requires -o <out.o>\n", stderr);
                 return 1;
             }
-            static uint8_t s_a64_obj[262144];
+            static uint8_t s_a64_obj[1048576];
             size_t n = seed_emit_arm64_obj(&g_unit, s_a64_obj, sizeof(s_a64_obj));
             if (n == 0U || !write_all_file(out_path, (const char *)s_a64_obj, n)) {
                 return 1;
@@ -520,6 +561,7 @@ int main(int argc, char **argv) {
             fputs(g_out, stderr);
             return 2;
         }
+        (void)seed_air_stratify_scale(&g_unit);
         seed_buf_init(&out, g_out, sizeof(g_out));
         if (!seed_emit_pod_js(&g_unit, &out)) return 1;
         if (out_path) return write_all_file(out_path, g_out, out.len) ? 0 : 1;
@@ -541,6 +583,7 @@ int main(int argc, char **argv) {
             fputs(g_out, stderr);
             return 2;
         }
+        (void)seed_air_stratify_scale(&g_unit);
         seed_buf_init(&out, g_out, sizeof(g_out));
         if (!seed_emit_lean_spec_ex(&g_unit, &out, eval_main)) return 1;
         if (out_path) return write_all_file(out_path, g_out, out.len) ? 0 : 1;
@@ -573,6 +616,7 @@ int main(int argc, char **argv) {
             fputs(g_out, stderr);
             return 2;
         }
+        (void)seed_air_stratify_scale(&g_unit);
         size_t wlen = seed_emit_wasm_ex(&g_unit, g_bin, sizeof(g_bin), wasm_pages);
         if (wlen == 0U) return 1;
         return write_all_file(out_path, g_bin, wlen) ? 0 : 1;
@@ -599,6 +643,7 @@ int main(int argc, char **argv) {
             fputs(g_out, stderr);
             return 2;
         }
+        (void)seed_air_stratify_scale(&g_unit);
         seed_buf_init(&out, g_out, sizeof(g_out));
         if (!seed_emit_ts(&g_unit, &out, wasm_pages)) return 1;
         if (out_path) return write_all_file(out_path, g_out, out.len) ? 0 : 1;

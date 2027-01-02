@@ -1,0 +1,54 @@
+namespace v51_landauer_bennett
+
+pub fn bennett_square_xor(x: u64, y: u64) needs [Erase(0)] -> u64 {
+    let mut anc: u64 = 0
+    anc = anc ^ (x wrap* x)
+    let res: u64 = y ^ anc
+    anc = anc ^ (x wrap* x)
+    uncompute(anc)
+    res
+}
+
+pub fn bennett_add_mix(x: u64, y: u64) needs [Erase(0)] -> u64 {
+    let mut anc: u64 = 0
+    anc = anc wrap+ (x & 65535)
+    let res: u64 = y wrap+ anc
+    anc = anc wrap- (x & 65535)
+    uncompute(anc)
+    res
+}
+
+pub fn odd_mul_bijection(x: u64) needs [Erase(0)] -> u64 {
+    x wrap* 11400714819323198485
+}
+
+pub fn mask_low_byte(x: u64) needs [Erase(56)] -> u64 {
+    x & 255
+}
+
+test "bennett_square_xor_exact" {
+    assert_eq(bennett_square_xor(7, 100), 100 ^ 49)
+    assert_eq(bennett_square_xor(13, bennett_square_xor(13, 42)), 42)
+}
+
+test "bennett_add_mix_exact" {
+    assert_eq(bennett_add_mix(5, 10), 15)
+    assert_eq(bennett_add_mix(70000, 100), 100 wrap+ (70000 & 65535))
+}
+
+test "odd_mul_and_mask" {
+    assert_eq(odd_mul_bijection(1), 11400714819323198485)
+    assert_eq(mask_low_byte(1025), 1)
+}
+
+property "bennett_square_involution" (x: u64, y: u64) {
+    assert_eq(bennett_square_xor(x, bennett_square_xor(x, y)), y)
+}
+
+property "bennett_add_exact" (x: u64, y: u64) {
+    assert_eq(bennett_add_mix(x, y), y wrap+ (x & 65535))
+}
+
+property "odd_mul_unit_roundtrip" (x: u64) {
+    assert_eq(odd_mul_bijection(x) wrap* 17428512612931826493, x)
+}

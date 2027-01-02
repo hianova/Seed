@@ -1,0 +1,8 @@
+namespace adv_scale_overflow
+
+pub fn too_deep_tree(d: Fin<16>, x: u64) needs [Scale(16)] -> u64 {
+    match d {
+        0 => x,
+        _ => too_deep_tree(d wrap- 1, x) ^ too_deep_tree(d wrap- 1, x) ^ too_deep_tree(d wrap- 1, x)
+    }
+}

@@ -246,6 +246,50 @@ static void wgsl_emit_expr(const seed_unit_t *u, const seed_fn_decl_t *fn, uint3
         seed_buf_putc(out, ')');
         return;
     }
+    case SEED_OP_MATCH: {
+        uint32_t arms[32];
+        uint32_t ac = 0U;
+        uint32_t cur = n->b;
+        while (cur > 0U && cur < u->skel_count && ac < 32U) {
+            if (u->skel[cur].op != SEED_OP_MATCH_ARM) break;
+            arms[ac++] = cur;
+            cur = u->skel[cur].c;
+        }
+        if (ac == 0U) {
+            seed_buf_puts(out, "0u");
+            return;
+        }
+        uint32_t opens = 0U;
+        for (uint32_t i = 0U; i < ac; ++i) {
+            const seed_skel_node_t *arm = &u->skel[arms[i]];
+            if ((arm->flags & 1U) != 0U || i + 1U == ac) {
+                wgsl_emit_expr(u, fn, arm->b, out, depth + 1U);
+                break;
+            }
+            seed_buf_puts(out, "select(");
+            opens++;
+        }
+        for (uint32_t ri = opens; ri > 0U; --ri) {
+            uint32_t i = ri - 1U;
+            const seed_skel_node_t *arm = &u->skel[arms[i]];
+            seed_buf_puts(out, ", ");
+            wgsl_emit_expr(u, fn, arm->b, out, depth + 1U);
+            seed_buf_puts(out, ", (");
+            wgsl_emit_expr(u, fn, n->a, out, depth + 1U);
+            seed_buf_puts(out, ") == (");
+            if ((arm->flags & 8U) != 0U) {
+                wgsl_emit_expr(u, fn, arm->a, out, depth + 1U);
+            } else {
+                seed_buf_put_u64(out, (uint64_t)arm->a);
+                seed_buf_putc(out, 'u');
+            }
+            seed_buf_puts(out, "))");
+        }
+        return;
+    }
+    case SEED_OP_UNCOMPUTE:
+        seed_buf_puts(out, "0u");
+        return;
     default:
         seed_buf_puts(out, "0u");
         return;
@@ -290,12 +334,16 @@ static void wgsl_emit_stmt(const seed_unit_t *u, const seed_fn_decl_t *fn, uint3
         return;
     }
     if (n->op == SEED_OP_LET) {
-        seed_buf_puts(out, "    let v");
+        seed_buf_puts(out, (n->flags & 1U) ? "    var v" : "    let v");
         seed_buf_put_u64(out, (uint64_t)n->a);
         seed_buf_puts(out, ": u32 = ");
         wgsl_emit_expr(u, fn, n->b, out, depth + 1U);
         seed_buf_puts(out, ";\n");
-        if (is_tail) {
+        if (n->op == SEED_OP_UNCOMPUTE) {
+        if (is_tail) seed_buf_puts(out, "    return 0u;\n");
+        return;
+    }
+    if (is_tail) {
             seed_buf_puts(out, "    return v");
             seed_buf_put_u64(out, (uint64_t)n->a);
             seed_buf_puts(out, ";\n");
@@ -308,6 +356,10 @@ static void wgsl_emit_stmt(const seed_unit_t *u, const seed_fn_decl_t *fn, uint3
         seed_buf_puts(out, " = ");
         wgsl_emit_expr(u, fn, n->b, out, depth + 1U);
         seed_buf_puts(out, ";\n");
+        return;
+    }
+    if (n->op == SEED_OP_UNCOMPUTE) {
+        if (is_tail) seed_buf_puts(out, "    return 0u;\n");
         return;
     }
     if (is_tail) {

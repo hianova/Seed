@@ -41,7 +41,7 @@ echo "$OUT_1B2" | grep -q "CEGAR_GUARD_OK"
 "$SEED" audit-lean build/v31_crt_cegar_cert.lean --strict
 
 echo "=== [Track 2] seed cegar synth: riemann_synth.smath + E-Graph + WASM TV ==="
-OUT_2="$("$SEED" cegar synth examples/riemann/riemann_synth.smath \
+OUT_2="$("$SEED" cegar synth bench/riemann/riemann_synth.smath \
     -o build/v31_synth.seed --lean-cert build/v31_synth_cert.lean \
     --egraph --verify-tv --check-lean)"
 echo "$OUT_2"
@@ -74,7 +74,7 @@ MCP_OUT="$(printf '%s\n' \
   '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"seed_cegar_lean","arguments":{"challenge_path":"spec/SeedDecoherence.lean","candidate_path":"build/v31_tampered.lean"}}}' \
   '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"seed_cegar_lean","arguments":{"challenge_path":"spec/SeedDecoherence.lean","candidate_path":"spec/SeedDecoherence.lean"}}}' \
   | "$SEED" mcp)"
-echo "$MCP_OUT" | grep -q '"version":"5.0.0"'
+echo "$MCP_OUT" | grep -q '"version":"5.4.0"'
 echo "$MCP_OUT" | grep -q '"seed_cegar_guard"'
 echo "$MCP_OUT" | grep -q '"seed_cegar_lean"'
 echo "$MCP_OUT" | grep -q 'CEGAR_GUARD_OK'

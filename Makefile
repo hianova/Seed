@@ -17,11 +17,11 @@ SEED_SRCS := compiler/seed_sdag.c compiler/seed_lens.c compiler/seed_air.c \
              compiler/seed_mcp.c compiler/seed_lsp.c compiler/seed_synth.c \
              compiler/seed_egraph.c compiler/seed_smt.c compiler/seed_cegar.c \
              compiler/seed_evidence.c compiler/seed_causal.c compiler/seed_rev.c \
-             compiler/seed_cli.c
+             compiler/seed_thermo.c compiler/seed_cli.c
 SEED_OBJS := $(patsubst compiler/%.c,$(OBJ_DIR)/%.o,$(SEED_SRCS))
 
 PREFIX ?= /usr/local
-.PHONY: all fast verify-all test test-vcs verify verify-v02 verify-v05 verify-v06 verify-v07 verify-v08 verify-v10 verify-v20 verify-v21 verify-v22 verify-v30 verify-v31 verify-v40 verify-v50 audit-host fuzz install poc selfhost selfhost-sdag clean
+.PHONY: all fast verify-all test test-vcs verify verify-v02 verify-v05 verify-v06 verify-v07 verify-v08 verify-v10 verify-v20 verify-v21 verify-v22 verify-v30 verify-v31 verify-v40 verify-v50 verify-v51 verify-v52 verify-v53 verify-v54 audit-host fuzz install poc selfhost selfhost-sdag selfhost-zero-c clean
 
 all: $(BUILD)/seed
 
@@ -37,20 +37,20 @@ $(OBJ_DIR)/%.o: compiler/%.c compiler/seed_common.h | $(OBJ_DIR)
 $(BUILD)/seed: $(SEED_OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) $(SEED_OBJS) -o $@
 
-$(BUILD)/gen_rs_tables: tools/gen_rs_tables.c | $(BUILD)
+$(BUILD)/gen_rs_tables: bench/riemann/gen_rs_tables.c | $(BUILD)
 	$(CC) $(CFLAGS) $< -o $@
 
-examples/riemann/riemann_tables.h: $(BUILD)/gen_rs_tables
+bench/riemann/riemann_tables.h: $(BUILD)/gen_rs_tables
 	./$(BUILD)/gen_rs_tables
 
-$(BUILD)/riemann_seed_gen.h: $(BUILD)/seed examples/riemann/riemann_siegel.seed
-	./$(BUILD)/seed build examples/riemann/riemann_siegel.seed -o $@ --with-pod
+$(BUILD)/riemann_seed_gen.h: $(BUILD)/seed bench/riemann/riemann_siegel.seed
+	./$(BUILD)/seed build bench/riemann/riemann_siegel.seed -o $@ --with-pod
 
-$(BUILD)/riemann_ring0.o: examples/riemann/riemann_ring0.c $(BUILD)/riemann_seed_gen.h examples/riemann/riemann_tables.h std/seed_ring0_stdlib.h
-	$(CC) $(CFLAGS) -ffreestanding -fno-builtin -mgeneral-regs-only -c examples/riemann/riemann_ring0.c -o $@
+$(BUILD)/riemann_ring0.o: bench/riemann/riemann_ring0.c $(BUILD)/riemann_seed_gen.h bench/riemann/riemann_tables.h std/seed_ring0_stdlib.h
+	$(CC) $(CFLAGS) -ffreestanding -fno-builtin -mgeneral-regs-only -c bench/riemann/riemann_ring0.c -o $@
 
-$(BUILD)/riemann_verifier: examples/riemann/riemann_host.c $(BUILD)/riemann_ring0.o $(BUILD)/riemann_seed_gen.h
-	$(CC) $(CFLAGS) examples/riemann/riemann_host.c $(BUILD)/riemann_ring0.o -o $@
+$(BUILD)/riemann_verifier: bench/riemann/riemann_host.c $(BUILD)/riemann_ring0.o $(BUILD)/riemann_seed_gen.h
+	$(CC) $(CFLAGS) bench/riemann/riemann_host.c $(BUILD)/riemann_ring0.o -o $@
 
 fast: $(BUILD)/seed
 	@for f in tests/adversarial/*.seed; do \
@@ -58,16 +58,16 @@ fast: $(BUILD)/seed
 			echo "FAIL: adversarial $$f passed unexpectedly"; exit 1; \
 		fi; \
 	done
-	@for f in tests/valid/core_kernel.seed tests/valid/v21_syntax_and_sat.seed tests/valid/v22_universal_proofs.seed std/core/galois.seed std/core/adelic_crt.seed examples/decoherence_witness.seed; do \
+	@for f in tests/valid/core_kernel.seed tests/valid/v21_syntax_and_sat.seed tests/valid/v22_universal_proofs.seed std/core/galois.seed std/core/adelic_crt.seed tests/valid/decoherence_witness.seed; do \
 		./$(BUILD)/seed test "$$f"; \
 	done
-	@for f in tests/valid/v22_universal_proofs.seed std/core/galois.seed std/core/adelic_crt.seed examples/decoherence_witness.seed; do \
+	@for f in tests/valid/v22_universal_proofs.seed std/core/galois.seed std/core/adelic_crt.seed tests/valid/decoherence_witness.seed; do \
 		./$(BUILD)/seed prove "$$f" --strict; \
 	done
 	@./$(BUILD)/seed cegar guard tests/adversarial_prove/25_false_property_int64_min.seed
 
 verify-all:
-	$(MAKE) -j$(NCPU) verify verify-v02 verify-v05 verify-v06 verify-v07 verify-v08 verify-v10 verify-v20 verify-v21 verify-v22 verify-v30 verify-v31 verify-v40 verify-v50 selfhost selfhost-sdag
+	$(MAKE) -j$(NCPU) verify verify-v02 verify-v05 verify-v06 verify-v07 verify-v08 verify-v10 verify-v20 verify-v21 verify-v22 verify-v30 verify-v31 verify-v40 verify-v50 verify-v51 verify-v52 verify-v53 verify-v54 selfhost selfhost-sdag
 
 test-vcs: all
 	@./tests/test_vcs.sh
@@ -94,7 +94,7 @@ test: all test-vcs
 	@./$(BUILD)/seed emit-wasm tests/legacy/sound_epistemic.seed -o $(BUILD)/std_sound_epistemic.wasm
 	@./$(BUILD)/seed emit-wasm tests/legacy/bloom_spatial.seed -o $(BUILD)/std_bloom_spatial.wasm
 	@./$(BUILD)/seed emit-wasm tests/legacy/luna1849_ledger.seed -o $(BUILD)/luna1849_ledger.wasm
-	@./$(BUILD)/seed emit-wasm examples/riemann/riemann_siegel.seed -o $(BUILD)/riemann_siegel.wasm
+	@./$(BUILD)/seed emit-wasm bench/riemann/riemann_siegel.seed -o $(BUILD)/riemann_siegel.wasm
 	@./$(BUILD)/seed emit-pod tests/legacy/pod.seed -o $(BUILD)/std_pod.mjs
 	@if [ -n "$(BUN)" ] && command -v "$(BUN)" >/dev/null 2>&1; then \
 		"$(BUN)" tests/test_wasm_bun.mjs; \
@@ -114,7 +114,7 @@ verify: all test $(BUILD)/riemann_ring0.o
 audit-host: all
 	@if [ -n "$(AUDITOR)" ] && command -v "$(AUDITOR)" >/dev/null 2>&1; then \
 		"$(AUDITOR)" bug --check-nsw --strict compiler; \
-		"$(AUDITOR)" bug --check-nsw --strict examples/riemann/riemann_ring0.c; \
+		"$(AUDITOR)" bug --check-nsw --strict bench/riemann/riemann_ring0.c; \
 		"$(AUDITOR)" scan -C . --bugs --strict; \
 	else \
 		echo "SKIP: optional external auditor not installed in PATH"; \
@@ -127,7 +127,7 @@ verify-v02: all test
 	./$(BUILD)/seed emit-lean tests/legacy/searu.seed -o $(BUILD)/searu_spec.lean
 	./$(BUILD)/seed build tests/legacy/lifting_fwht.seed -o $(BUILD)/lifting_fwht_gen.h --with-pod
 	./$(BUILD)/seed emit-lean tests/legacy/lifting_fwht.seed -o $(BUILD)/lifting_fwht_spec.lean
-	./$(BUILD)/seed emit-lean examples/riemann/riemann_siegel.seed -o $(BUILD)/riemann_spec.lean
+	./$(BUILD)/seed emit-lean bench/riemann/riemann_siegel.seed -o $(BUILD)/riemann_spec.lean
 	printf '%s\n' $(BUILD)/jet2_spec.lean $(BUILD)/searu_spec.lean $(BUILD)/lifting_fwht_spec.lean $(BUILD)/riemann_spec.lean | xargs -P $(NCPU) -n 1 $(LEAN) -DwarningAsError=true
 	@for f in $(BUILD)/jet2_spec.lean $(BUILD)/searu_spec.lean $(BUILD)/lifting_fwht_spec.lean $(BUILD)/riemann_spec.lean; do \
 		./$(BUILD)/seed audit-lean "$$f" --strict; \
@@ -248,15 +248,15 @@ verify-v10: all test
 
 verify-v20: all test
 	@echo "=== v2.0 Pillar 1: seed synth + Auto-Synthesized Riemann-Siegel ==="
-	./$(BUILD)/seed synth examples/riemann/riemann_synth.smath -o $(BUILD)/riemann_synth.seed --lean-cert $(BUILD)/riemann_synth_cert.lean
+	./$(BUILD)/seed synth bench/riemann/riemann_synth.smath -o $(BUILD)/riemann_synth.seed --lean-cert $(BUILD)/riemann_synth_cert.lean
 	./$(BUILD)/seed check --agent $(BUILD)/riemann_synth.seed
 	./$(BUILD)/seed test $(BUILD)/riemann_synth.seed
 	$(LEAN) -DwarningAsError=true $(BUILD)/riemann_synth_cert.lean
 	./$(BUILD)/seed audit-lean $(BUILD)/riemann_synth_cert.lean --strict
-	./$(BUILD)/seed build examples/riemann/riemann_synth_bridge.seed -o $(BUILD)/riemann_synth_gen.h --with-pod
-	$(CC) $(CFLAGS) -DSEED_RIEMANN_GEN_HDR='"../../build/riemann_synth_gen.h"' -ffreestanding -fno-builtin -mgeneral-regs-only -c examples/riemann/riemann_ring0.c -o $(BUILD)/riemann_synth_ring0.o
+	./$(BUILD)/seed build bench/riemann/riemann_synth_bridge.seed -o $(BUILD)/riemann_synth_gen.h --with-pod
+	$(CC) $(CFLAGS) -DSEED_RIEMANN_GEN_HDR='"../../build/riemann_synth_gen.h"' -ffreestanding -fno-builtin -mgeneral-regs-only -c bench/riemann/riemann_ring0.c -o $(BUILD)/riemann_synth_ring0.o
 	./$(BUILD)/seed audit-bin --arm64 --pure-gpr --no-path-leaks --strict $(BUILD)/riemann_synth_ring0.o
-	$(CC) $(CFLAGS) examples/riemann/riemann_host.c $(BUILD)/riemann_synth_ring0.o -o $(BUILD)/riemann_synth_verifier
+	$(CC) $(CFLAGS) bench/riemann/riemann_host.c $(BUILD)/riemann_synth_ring0.o -o $(BUILD)/riemann_synth_verifier
 	./$(BUILD)/riemann_synth_verifier 10000
 	@echo "=== v2.0 Pillar 2: Zero-Heap SDAG E-Graph (MDL x Phase) ==="
 	./$(BUILD)/seed opt tests/valid/v20_egraph_opt.seed -o $(BUILD)/v20_egraph_out.seed --egraph --stats --lean-cert $(BUILD)/v20_egraph_cert.lean
@@ -285,8 +285,8 @@ verify-v20: all test
 	./$(BUILD)/seed audit-bin --gpu --strict $(BUILD)/adelic_crt.wgsl
 
 FUZZ_DEPS := $(OBJ_DIR)/seed_sdag.o $(OBJ_DIR)/seed_lens.o $(OBJ_DIR)/seed_air.o $(OBJ_DIR)/seed_diag.o $(OBJ_DIR)/seed_emit_c17.o $(OBJ_DIR)/seed_emit_lean.o $(OBJ_DIR)/seed_emit_wasm.o $(OBJ_DIR)/seed_emit_arm64.o $(OBJ_DIR)/seed_audit_bin.o $(OBJ_DIR)/seed_egraph.o $(OBJ_DIR)/seed_smt.o
-$(BUILD)/seed_diff_fuzz: tools/seed_diff_fuzz.c $(FUZZ_DEPS) compiler/seed_common.h | $(BUILD)
-	$(CC) $(CFLAGS) tools/seed_diff_fuzz.c $(FUZZ_DEPS) -o $@
+$(BUILD)/seed_diff_fuzz: tests/seed_diff_fuzz.c $(FUZZ_DEPS) compiler/seed_common.h | $(BUILD)
+	$(CC) $(CFLAGS) tests/seed_diff_fuzz.c $(FUZZ_DEPS) -o $@
 
 fuzz: $(BUILD)/seed_diff_fuzz
 	LEAN="$(LEAN)" ./$(BUILD)/seed_diff_fuzz 1200 100
@@ -329,7 +329,7 @@ verify-v21: all test $(BUILD)/seed_diff_fuzz
 
 verify-v22: all test
 	@echo "=== v2.2 Pillar 1: Lean 4 struct/cell64 Pure-Init Projection ==="
-	@for f in std/core/adelic_crt.seed tests/legacy/jet2.seed tests/legacy/searu.seed tests/valid/v10_wasm_arena_struct.seed examples/riemann/riemann_siegel.seed selfhost/sdag_codec.seed; do \
+	@for f in std/core/adelic_crt.seed tests/legacy/jet2.seed tests/legacy/searu.seed tests/valid/v10_wasm_arena_struct.seed bench/riemann/riemann_siegel.seed selfhost/sdag_codec.seed; do \
 		bn=$$(basename "$$f" .seed); \
 		./$(BUILD)/seed emit-lean "$$f" -o "$(BUILD)/v22_$${bn}.lean"; \
 	done
@@ -372,17 +372,17 @@ verify-v30: all test
 	./$(BUILD)/seed test std/core/adelic_crt.seed
 	./$(BUILD)/seed prove std/core/adelic_crt.seed --strict
 	@echo "=== v3.0 Part 3: Decoherence Witness (Layers 1..4 + Period Cancel + GaugeConst) ==="
-	./$(BUILD)/seed check --agent examples/decoherence_witness.seed
-	./$(BUILD)/seed test examples/decoherence_witness.seed
-	./$(BUILD)/seed prove examples/decoherence_witness.seed --strict
-	./$(BUILD)/seed verify-tv examples/decoherence_witness.seed --arm64 --strict
+	./$(BUILD)/seed check --agent tests/valid/decoherence_witness.seed
+	./$(BUILD)/seed test tests/valid/decoherence_witness.seed
+	./$(BUILD)/seed prove tests/valid/decoherence_witness.seed --strict
+	./$(BUILD)/seed verify-tv tests/valid/decoherence_witness.seed --arm64 --strict
 	./$(BUILD)/seed emit-lean std/core/galois.seed -o $(BUILD)/v30_galois.lean
-	./$(BUILD)/seed emit-lean examples/decoherence_witness.seed -o $(BUILD)/v30_decoh.lean
+	./$(BUILD)/seed emit-lean tests/valid/decoherence_witness.seed -o $(BUILD)/v30_decoh.lean
 	printf '%s\n' $(BUILD)/v30_galois.lean $(BUILD)/v30_decoh.lean | xargs -P $(NCPU) -n 1 $(LEAN) -DwarningAsError=true
 	./$(BUILD)/seed audit-lean $(BUILD)/v30_galois.lean --strict
 	./$(BUILD)/seed audit-lean $(BUILD)/v30_decoh.lean --strict
 	./$(BUILD)/seed emit-wasm std/core/galois.seed -o $(BUILD)/v30_galois.wasm
-	./$(BUILD)/seed emit-wasm examples/decoherence_witness.seed -o $(BUILD)/v30_decoh.wasm
+	./$(BUILD)/seed emit-wasm tests/valid/decoherence_witness.seed -o $(BUILD)/v30_decoh.wasm
 	./$(BUILD)/seed audit-bin --wasm --ring0 --no-path-leaks --strict $(BUILD)/v30_galois.wasm $(BUILD)/v30_decoh.wasm
 	@echo "=== v3.0 Part 4: Layer-3/4 Adversarial Guards (E0210, E0414) ==="
 	@OUT26=$$( ./$(BUILD)/seed check --agent tests/adversarial/26_gauge_without_observe.seed 2>&1 || true ); \
@@ -402,6 +402,36 @@ verify-v40: all test
 verify-v50: all test
 	@echo "=== v5.0 Zero-Clang ARM64 x Signed Exec x Self-Verifier x HoTT Fin<K> x Decoupled ==="
 	@bash tests/test_v50.sh
+
+verify-v51: all test
+	@echo "=== v5.1 Landauer Erase/Uncompute x Holographic Scale(L) ==="
+	@bash tests/test_v51.sh
+
+verify-v52: all test
+	@echo "=== v5.2 Self-Hosting Prerequisites x Zero-C Fixed Point ==="
+	@bash tests/test_v52.sh
+
+verify-v53: all test
+	@echo "=== v5.3 Architectural Convergence ==="
+	@bash tests/test_v53.sh
+
+verify-v54: all test
+	@echo "=== v5.4 Proof-Carrying Static Bounds (E0302) x Direct-Product Ring R4 ==="
+	@bash tests/test_v54.sh
+
+selfhost-zero-c: all
+	./$(BUILD)/seed emit-arm64 selfhost/seedc.seed --exec --fn main -o $(BUILD)/seedc_stage1
+	codesign --verify --verbose $(BUILD)/seedc_stage1
+	./$(BUILD)/seedc_stage1 < selfhost/seedc.seed > $(BUILD)/seedc_stage2
+	chmod +x $(BUILD)/seedc_stage2
+	codesign --verify --verbose $(BUILD)/seedc_stage2
+	./$(BUILD)/seedc_stage2 < selfhost/seedc.seed > $(BUILD)/seedc_stage3
+	chmod +x $(BUILD)/seedc_stage3
+	codesign --verify --verbose $(BUILD)/seedc_stage3
+	@H2=$$(shasum -a 256 $(BUILD)/seedc_stage2 | awk '{print $$1}'); \
+	 H3=$$(shasum -a 256 $(BUILD)/seedc_stage3 | awk '{print $$1}'); \
+	 echo "STAGE2=$$H2"; echo "STAGE3=$$H3"; test "$$H2" = "$$H3"
+	./$(BUILD)/seed audit-bin --arm64 --pure-gpr --zero-undef --no-path-leaks --strict $(BUILD)/seedc_stage3
 
 install: $(BUILD)/seed
 	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/seed/spec $(DESTDIR)$(PREFIX)/share/seed/std

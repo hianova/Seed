@@ -26,9 +26,10 @@
  *   - Zero host path leaks in symbol or string tables
  * ============================================================================ */
 
-#define A64_MAX_INSNS      65536U
-#define A64_MAX_FN_INSNS   16384U
-#define A64_MAX_PATCHES    2048U
+#define A64_MAX_INSNS      262144U
+#define A64_MAX_FN_INSNS   32768U
+#define A64_MAX_PATCHES    16384U
+#define A64_MAX_WS_PATCHES 1024U
 #define A64_MAX_LOCALS     64U
 #define A64_MAX_FRAME_B    65536U
 #define A64_PAGE_SZ        UINT32_C(4096)
@@ -54,6 +55,12 @@
 #define XZR 31U
 #define SP  31U
 
+/* ARM64 NEON V/Q scratch register indices (--ring-vec mode only) */
+#define V24 24U
+#define V25 25U
+#define V26 26U
+#define V27 27U
+
 /* ARM64 Condition Codes */
 #define COND_EQ  0U
 #define COND_NE  1U
@@ -75,6 +82,7 @@
 #define PATCH_CBZ    2U
 #define PATCH_CBNZ   3U
 #define PATCH_BL_FN  4U
+#define PATCH_WS_ADR 5U
 
 typedef struct {
     uint32_t insn_idx;
@@ -85,13 +93,16 @@ typedef struct {
 } a64_patch_t;
 
 typedef struct {
-    uint8_t kind;     /* 0=scalar, 1=struct, 2=slice, 3=arena */
+    uint8_t kind;     /* 0=scalar, 1=struct, 2=slice, 3=arena, 4=r4 */
     uint8_t elem_ty;
-    uint16_t pad;
+    uint8_t is_alias; /* 1 if mut struct/r4 param aliasing caller ptr */
+    uint8_t reg;      /* 0xFF=stack-only, else ARM64 GPR index 0..28 */
+    uint8_t vreg;     /* 0xFF=stack-only, else ARM64 NEON V reg (0..7,16..23) */
+    uint8_t pad0[3];
     uint32_t type_idx;
     uint32_t off;     /* SP offset (for slice/arena: ptr at off, len at off+8) */
-    uint32_t data_off;/* SP offset for arena/struct backing buffer */
-    uint32_t size;    /* bytes for struct/arena */
+    uint32_t data_off;/* SP offset for arena/struct/r4 backing buffer */
+    uint32_t size;    /* bytes for struct/arena/r4 */
 } a64_local_t;
 
 typedef struct {
@@ -101,23 +112,41 @@ typedef struct {
     uint8_t fn_emitted[SEED_MAX_FNS];
     a64_patch_t bl_patches[A64_MAX_PATCHES];
     uint32_t bl_patch_cnt;
+    uint32_t ws_patches[A64_MAX_WS_PATCHES];
+    uint32_t ws_patch_cnt;
     uint32_t fn_buf[A64_MAX_FN_INSNS];
     uint32_t fn_len;
     a64_patch_t patches[A64_MAX_PATCHES];
     uint32_t patch_cnt;
     a64_local_t locals[A64_MAX_LOCALS];
+    uint32_t local_uses[A64_MAX_LOCALS];
     uint32_t local_top;
     uint32_t max_local_top;
+    uint32_t temp_base;
     uint32_t temp_top;
     uint32_t temp_limit;
     uint32_t max_temp_top;
+    uint32_t max_out_stack_slots;
     uint32_t buf_top;
     uint32_t fail_flag_off; /* for test functions */
     uint32_t ret_ptr_off;   /* saved x8 for struct returns */
+    uint32_t cur_fi;
+    uint8_t used_callee_regs[10];
+    uint32_t used_callee_cnt;
+    uint32_t callee_save_off;
+    uint8_t inline_active;
+    uint8_t inline_is_const[8];
+    uint8_t inline_reg[8];
+    uint64_t inline_val[8];
     uint8_t has_calls;
+    uint8_t has_syscalls;
     uint8_t is_test;
     uint8_t ret_is_struct;
+    uint8_t ret_is_r4;
+    uint8_t ring_vec;
+    uint8_t has_r4;
     uint8_t overflow;
+    uint32_t r4_scratch_off;
     uint32_t ret_struct_ti;
     uint32_t ret_struct_sz;
     const seed_unit_t *u;
@@ -125,7 +154,15 @@ typedef struct {
 } a64_ctx_t;
 
 static a64_ctx_t g_a64;
-static uint8_t g_a64_exec_buf[524288];
+static bool g_a64_ring_vec = false;
+static uint8_t g_a64_exec_buf[2097152];
+static uint8_t g_a64_jit_ws[SEED_HOST_WS_BYTES];
+
+static uint32_t a64_adrp(uint32_t rd, int32_t page_delta) {
+    uint32_t u = (uint32_t)page_delta;
+    return UINT32_C(0x90000000) | ((u & UINT32_C(3)) << 29U) |
+           (((u >> 2U) & UINT32_C(0x7FFFF)) << 5U) | (rd & UINT32_C(31));
+}
 
 /* --- Low-level 32-bit ARM64 instruction emitters --- */
 
@@ -256,6 +293,24 @@ static uint32_t a64_lsl_imm(uint32_t rd, uint32_t rn, uint32_t sh) {
     return UINT32_C(0xD3400000) | ((64U - s) << 16U) | ((63U - s) << 10U) | (rn << 5U) | rd;
 }
 
+static uint32_t a64_ubfm_mask(uint32_t rd, uint32_t rn, uint32_t imms) {
+    return UINT32_C(0xD3400000) | ((imms & 63U) << 10U) | (rn << 5U) | rd;
+}
+
+static bool a64_is_low_mask(uint64_t v, uint32_t *out_imms) {
+    if (v == UINT64_C(0) || v == UINT64_MAX || (v & (v + UINT64_C(1))) != UINT64_C(0)) {
+        return false;
+    }
+    uint32_t imms = 0U;
+    uint64_t t = v;
+    while (t > UINT64_C(1)) {
+        t >>= 1U;
+        imms++;
+    }
+    if (out_imms) *out_imms = imms;
+    return true;
+}
+
 static uint32_t a64_movz(uint32_t rd, uint32_t imm16, uint32_t hw) {
     return UINT32_C(0xD2800000) | ((hw & 3U) << 21U) | ((imm16 & UINT32_C(0xFFFF)) << 5U) | rd;
 }
@@ -368,6 +423,109 @@ static void a64_str_size(a64_ctx_t *c, uint32_t rt, uint32_t rn, uint32_t sz) {
     else a64_emit(c, UINT32_C(0xF9000000) | (rn << 5U) | rt);               /* str x */
 }
 
+/* 32-bit GPR helpers for Pure-GPR R4 lane ops (0 FP/NEON!) */
+static uint32_t a64_ldr_w_off(uint32_t rt, uint32_t rn, uint32_t byte_off) {
+    return UINT32_C(0xB9400000) | (((byte_off >> 2U) & UINT32_C(0xFFF)) << 10U) | (rn << 5U) | rt;
+}
+
+static uint32_t a64_str_w_off(uint32_t rt, uint32_t rn, uint32_t byte_off) {
+    return UINT32_C(0xB9000000) | (((byte_off >> 2U) & UINT32_C(0xFFF)) << 10U) | (rn << 5U) | rt;
+}
+
+static uint32_t a64_ldr_x_off(uint32_t rt, uint32_t rn, uint32_t byte_off) {
+    return UINT32_C(0xF9400000) | (((byte_off >> 3U) & UINT32_C(0xFFF)) << 10U) | (rn << 5U) | rt;
+}
+
+static uint32_t a64_str_x_off(uint32_t rt, uint32_t rn, uint32_t byte_off) {
+    return UINT32_C(0xF9000000) | (((byte_off >> 3U) & UINT32_C(0xFFF)) << 10U) | (rn << 5U) | rt;
+}
+
+static uint32_t a64_add_w_reg(uint32_t rd, uint32_t rn, uint32_t rm) {
+    return UINT32_C(0x0B000000) | (rm << 16U) | (rn << 5U) | rd;
+}
+
+static uint32_t a64_neg_w_reg(uint32_t rd, uint32_t rm) {
+    return UINT32_C(0x4B000000) | (rm << 16U) | (XZR << 5U) | rd;
+}
+
+static uint32_t a64_rorv_w_reg(uint32_t rd, uint32_t rn, uint32_t rm) {
+    return UINT32_C(0x1AC02C00) | (rm << 16U) | (rn << 5U) | rd;
+}
+
+static uint32_t a64_ror_w_imm(uint32_t rd, uint32_t rn, uint32_t imm5) {
+    return UINT32_C(0x13800000) | (rn << 16U) | ((imm5 & 31U) << 10U) | (rn << 5U) | rd;
+}
+
+/* Exact 128-bit Pure-Integer Direct-Product Ring R4 NEON emitters (--ring-vec only, 0 FP!) */
+static uint32_t a64_ldr_q(uint32_t rt, uint32_t rn) {
+    return UINT32_C(0x3DC00000) | (rn << 5U) | (rt & 31U);
+}
+
+static uint32_t a64_str_q(uint32_t rt, uint32_t rn) {
+    return UINT32_C(0x3D800000) | (rn << 5U) | (rt & 31U);
+}
+
+static uint32_t a64_vadd_4s(uint32_t rd, uint32_t rn, uint32_t rm) {
+    return UINT32_C(0x4EA08400) | ((rm & 31U) << 16U) | ((rn & 31U) << 5U) | (rd & 31U);
+}
+
+static uint32_t a64_veor_16b(uint32_t rd, uint32_t rn, uint32_t rm) {
+    return UINT32_C(0x6E201C00) | ((rm & 31U) << 16U) | ((rn & 31U) << 5U) | (rd & 31U);
+}
+
+static uint32_t a64_vorr_16b(uint32_t rd, uint32_t rn, uint32_t rm) {
+    return UINT32_C(0x4EA01C00) | ((rm & 31U) << 16U) | ((rn & 31U) << 5U) | (rd & 31U);
+}
+
+static uint32_t a64_vshl_4s_imm(uint32_t rd, uint32_t rn, uint32_t s) {
+    return UINT32_C(0x4F005400) | (((32U + s) & 63U) << 16U) | ((rn & 31U) << 5U) | (rd & 31U);
+}
+
+static uint32_t a64_vushr_4s_imm(uint32_t rd, uint32_t rn, uint32_t s) {
+    return UINT32_C(0x6F000400) | (((64U - s) & 63U) << 16U) | ((rn & 31U) << 5U) | (rd & 31U);
+}
+
+static uint32_t a64_vsli_4s_imm(uint32_t rd, uint32_t rn, uint32_t s) {
+    return UINT32_C(0x6F005400) | (((32U + s) & 63U) << 16U) | ((rn & 31U) << 5U) | (rd & 31U);
+}
+
+static uint32_t a64_vrev32_8h(uint32_t rd, uint32_t rn) {
+    return UINT32_C(0x6E600800) | ((rn & 31U) << 5U) | (rd & 31U);
+}
+
+static uint32_t a64_vext_16b(uint32_t rd, uint32_t rn, uint32_t rm, uint32_t imm4) {
+    return UINT32_C(0x6E000000) | ((rm & 31U) << 16U) | ((imm4 & 15U) << 11U) |
+           ((rn & 31U) << 5U) | (rd & 31U);
+}
+
+static uint32_t a64_vins_s_gpr(uint32_t rd, uint32_t rn, uint32_t lane) {
+    return UINT32_C(0x4E001C00) | ((((lane & 3U) << 3U) | 4U) << 16U) |
+           ((rn & 31U) << 5U) | (rd & 31U);
+}
+
+static uint32_t a64_vumov_w_s(uint32_t rd, uint32_t rn, uint32_t lane) {
+    return UINT32_C(0x0E003C00) | ((((lane & 3U) << 3U) | 4U) << 16U) |
+           ((rn & 31U) << 5U) | (rd & 31U);
+}
+
+static void a64_ldr_q_sp(a64_ctx_t *c, uint32_t vt, uint32_t off) {
+    if ((off & 15U) == 0U && (off >> 4U) <= 4095U) {
+        a64_emit(c, UINT32_C(0x3DC00000) | ((off >> 4U) << 10U) | (SP << 5U) | (vt & 31U));
+    } else {
+        a64_add_sp_off(c, X15, off);
+        a64_emit(c, a64_ldr_q(vt, X15));
+    }
+}
+
+static void a64_str_q_sp(a64_ctx_t *c, uint32_t vt, uint32_t off) {
+    if ((off & 15U) == 0U && (off >> 4U) <= 4095U) {
+        a64_emit(c, UINT32_C(0x3D800000) | ((off >> 4U) << 10U) | (SP << 5U) | (vt & 31U));
+    } else {
+        a64_add_sp_off(c, X15, off);
+        a64_emit(c, a64_str_q(vt, X15));
+    }
+}
+
 static uint32_t a64_add_patch(a64_ctx_t *c, uint8_t kind, uint8_t aux, uint32_t target);
 static void a64_set_patch_target(a64_ctx_t *c, uint32_t pidx, uint32_t target);
 
@@ -412,8 +570,17 @@ static void a64_copy_bytes(a64_ctx_t *c, uint32_t dst_reg, uint32_t src_reg, uin
         }
         return;
     }
-    a64_emit(c, a64_mov_reg(X12, dst_reg));
-    a64_emit(c, a64_mov_reg(X13, src_reg));
+    if (src_reg == X12 && dst_reg == X13) {
+        a64_emit(c, a64_mov_reg(X14, X12));
+        a64_emit(c, a64_mov_reg(X12, X13));
+        a64_emit(c, a64_mov_reg(X13, X14));
+    } else if (src_reg == X12) {
+        a64_emit(c, a64_mov_reg(X13, src_reg));
+        a64_emit(c, a64_mov_reg(X12, dst_reg));
+    } else {
+        if (dst_reg != X12) a64_emit(c, a64_mov_reg(X12, dst_reg));
+        if (src_reg != X13) a64_emit(c, a64_mov_reg(X13, src_reg));
+    }
     a64_load_imm64(c, X15, (uint64_t)nbytes);
     uint32_t lp = c->fn_len;
     uint32_t p_done = a64_add_patch(c, PATCH_CBZ, (uint8_t)X15, 0U);
@@ -459,6 +626,15 @@ static void a64_patch_local_branches(a64_ctx_t *c) {
                 a64_patch_t bp = *p;
                 bp.insn_idx = c->count + p->insn_idx;
                 c->bl_patches[c->bl_patch_cnt++] = bp;
+            } else {
+                c->overflow = 1U;
+                return;
+            }
+            continue;
+        }
+        if (p->kind == PATCH_WS_ADR) {
+            if (c->ws_patch_cnt < A64_MAX_WS_PATCHES) {
+                c->ws_patches[c->ws_patch_cnt++] = c->count + p->insn_idx;
             } else {
                 c->overflow = 1U;
                 return;
@@ -536,9 +712,9 @@ static bool a64_find_field(const seed_unit_t *u, uint32_t ti, uint32_t sym,
 }
 
 static uint32_t a64_temp_push(a64_ctx_t *c, uint32_t reg) {
-    if (c->temp_top + 8U > c->temp_limit) {
+    if (c->temp_top > c->temp_limit || c->temp_limit - c->temp_top < 8U) {
         c->overflow = 1U;
-        return 0U;
+        return c->temp_base;
     }
     uint32_t off = c->temp_top;
     c->temp_top += 8U;
@@ -549,7 +725,33 @@ static uint32_t a64_temp_push(a64_ctx_t *c, uint32_t reg) {
 
 static void a64_temp_pop(a64_ctx_t *c, uint32_t reg, uint32_t off) {
     a64_ldr_sp(c, reg, off);
-    if (c->temp_top >= 8U) c->temp_top -= 8U;
+    if (c->temp_top >= c->temp_base + 8U) c->temp_top -= 8U;
+}
+
+static uint32_t a64_vtemp_alloc(a64_ctx_t *c) {
+    if (c->temp_top > c->temp_limit || c->temp_limit - c->temp_top < 16U) {
+        c->overflow = 1U;
+        return c->temp_base;
+    }
+    uint32_t off = c->temp_top;
+    c->temp_top += 16U;
+    if (c->temp_top > c->max_temp_top) c->max_temp_top = c->temp_top;
+    return off;
+}
+
+static void a64_vtemp_free(a64_ctx_t *c) {
+    if (c->temp_top >= c->temp_base + 16U) c->temp_top -= 16U;
+}
+
+static uint32_t a64_vtemp_push(a64_ctx_t *c, uint32_t vt) {
+    uint32_t off = a64_vtemp_alloc(c);
+    a64_str_q_sp(c, vt, off);
+    return off;
+}
+
+static void a64_vtemp_pop(a64_ctx_t *c, uint32_t vt, uint32_t off) {
+    a64_ldr_q_sp(c, vt, off);
+    a64_vtemp_free(c);
 }
 
 static uint32_t a64_alloc_buf(a64_ctx_t *c, uint32_t sz) {
@@ -563,14 +765,140 @@ static uint32_t a64_alloc_buf(a64_ctx_t *c, uint32_t sz) {
     return off;
 }
 
+static void a64_add_use(a64_ctx_t *c, uint32_t lv, uint32_t w) {
+    if (lv >= A64_MAX_LOCALS) return;
+    if (w > UINT32_MAX - c->local_uses[lv]) c->local_uses[lv] = UINT32_MAX;
+    else c->local_uses[lv] += w;
+}
+
+static bool a64_is_pure_inline_body(const seed_unit_t *u, uint32_t node,
+                                    uint32_t *ncnt, uint32_t *max_lv, uint32_t depth) {
+    if (!u || node == 0U || node >= u->skel_count || depth > 32U || *ncnt > 24U) return false;
+    const seed_skel_node_t *n = &u->skel[node];
+    (*ncnt)++;
+    if (*ncnt > 24U) return false;
+    switch ((seed_op_t)n->op) {
+    case SEED_OP_CONST:
+    case SEED_OP_BOOL:
+        return true;
+    case SEED_OP_BVAR:
+        if (n->a >= 8U) return false;
+        if (n->a + 1U > *max_lv) *max_lv = n->a + 1U;
+        return true;
+    case SEED_OP_NOP:
+    case SEED_OP_NEG:
+    case SEED_OP_BNOT:
+    case SEED_OP_LNOT:
+    case SEED_OP_CLZ:
+    case SEED_OP_CTZ:
+        return a64_is_pure_inline_body(u, n->a, ncnt, max_lv, depth + 1U);
+    case SEED_OP_LET:
+        if (n->a >= 8U) return false;
+        if (n->slot_idx > 0U && n->slot_idx < u->slot_count) {
+            uint8_t tk = u->slots[n->slot_idx].type_kind;
+            if (tk == (uint8_t)SEED_TY_ARENA || tk == (uint8_t)SEED_TY_SLICE ||
+                tk == (uint8_t)SEED_TY_STRUCT || tk == (uint8_t)SEED_TY_CELL64 ||
+                tk == (uint8_t)SEED_TY_R4) {
+                return false;
+            }
+        }
+        if (n->a + 1U > *max_lv) *max_lv = n->a + 1U;
+        return a64_is_pure_inline_body(u, n->b, ncnt, max_lv, depth + 1U);
+    case SEED_OP_BLOCK: {
+        uint32_t stmts[32];
+        uint32_t cnt = 0U;
+        uint32_t cur = node;
+        while (cur > 0U && cur < u->skel_count && u->skel[cur].op == (uint8_t)SEED_OP_BLOCK && cnt < 31U) {
+            stmts[cnt++] = u->skel[cur].b;
+            cur = u->skel[cur].a;
+        }
+        if (cur > 0U && cur < u->skel_count && u->skel[cur].op == (uint8_t)SEED_OP_BLOCK) return false;
+        stmts[cnt++] = cur;
+        for (uint32_t si = cnt; si > 0U; --si) {
+            if (!a64_is_pure_inline_body(u, stmts[si - 1U], ncnt, max_lv, depth + 1U)) return false;
+        }
+        return true;
+    }
+    case SEED_OP_ADD:
+    case SEED_OP_ADD_WRAP:
+    case SEED_OP_SUB:
+    case SEED_OP_SUB_WRAP:
+    case SEED_OP_MUL:
+    case SEED_OP_MUL_WRAP:
+    case SEED_OP_BAND:
+    case SEED_OP_BOR:
+    case SEED_OP_BXOR:
+    case SEED_OP_SHL:
+    case SEED_OP_SHR:
+    case SEED_OP_ASHR:
+    case SEED_OP_ROTL:
+    case SEED_OP_ROTR:
+    case SEED_OP_CMP_EQ:
+    case SEED_OP_CMP_NE:
+    case SEED_OP_CMP_LT:
+    case SEED_OP_CMP_LE:
+    case SEED_OP_CMP_GT:
+    case SEED_OP_CMP_GE:
+    case SEED_OP_LAND:
+    case SEED_OP_LOR:
+    case SEED_OP_MUX:
+        return a64_is_pure_inline_body(u, n->a, ncnt, max_lv, depth + 1U) &&
+               a64_is_pure_inline_body(u, n->b, ncnt, max_lv, depth + 1U);
+    case SEED_OP_SELECT:
+        return a64_is_pure_inline_body(u, n->a, ncnt, max_lv, depth + 1U) &&
+               a64_is_pure_inline_body(u, n->b, ncnt, max_lv, depth + 1U) &&
+               a64_is_pure_inline_body(u, n->c, ncnt, max_lv, depth + 1U);
+    default:
+        return false;
+    }
+}
+
+static bool a64_can_inline_callee(const seed_unit_t *u, uint32_t cfi, uint32_t caller_fi) {
+    if (!u || cfi >= u->fn_count || cfi == caller_fi) return false;
+    const seed_fn_decl_t *cfn = &u->fns[cfi];
+    if (cfn->is_test || cfn->is_prop ||
+        (cfn->effect_mask & (SEED_EFF_GPU | SEED_EFF_HOST_IO)) != 0U) {
+        return false;
+    }
+    if (cfn->param_count > 4U) return false;
+    for (uint32_t pi = 0U; pi < cfn->param_count; ++pi) {
+        if (cfn->params[pi].is_mut != 0U) return false;
+        uint16_t sl = cfn->params[pi].slot_idx;
+        if (sl < u->slot_count) {
+            uint8_t tk = u->slots[sl].type_kind;
+            if (tk == (uint8_t)SEED_TY_SLICE || tk == (uint8_t)SEED_TY_ARENA ||
+                tk == (uint8_t)SEED_TY_STRUCT || tk == (uint8_t)SEED_TY_CELL64 ||
+                tk == (uint8_t)SEED_TY_R4) {
+                return false;
+            }
+        }
+    }
+    if (cfn->ret_slot < u->slot_count) {
+        uint8_t rtk = u->slots[cfn->ret_slot].type_kind;
+        if (rtk == (uint8_t)SEED_TY_STRUCT || rtk == (uint8_t)SEED_TY_CELL64 ||
+            rtk == (uint8_t)SEED_TY_R4) {
+            return false;
+        }
+    }
+    uint32_t ncnt = 0U, max_lv = cfn->param_count;
+    return a64_is_pure_inline_body(u, cfn->body_root, &ncnt, &max_lv, 0U) &&
+           ncnt > 0U && ncnt <= 24U && max_lv <= 4U;
+}
+
 /* Pre-scan local & buffer layout (relative to fixed bases after prologue sizing) */
 static bool a64_expr_is_struct(const a64_ctx_t *c, uint32_t node, uint32_t *out_ti);
 static bool a64_expr_is_slice(const a64_ctx_t *c, uint32_t node, uint8_t *out_et);
+static bool a64_expr_is_r4(const a64_ctx_t *c, uint32_t node);
 
-static void a64_prescan_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
+static void a64_prescan_node(a64_ctx_t *c, uint32_t node, uint32_t depth, uint32_t loop_depth) {
     if (!c->u || node == 0U || node >= c->u->skel_count || depth > 200U) return;
     const seed_skel_node_t *n = &c->u->skel[node];
     uint8_t op = n->op;
+    uint32_t w = UINT32_C(1) << (loop_depth > 6U ? 6U : loop_depth);
+    if (op == (uint8_t)SEED_OP_BVAR) {
+        a64_add_use(c, n->a, w);
+        return;
+    }
     if (op == (uint8_t)SEED_OP_BLOCK) {
         uint32_t stmts[256];
         uint32_t cnt = 0U;
@@ -581,18 +909,56 @@ static void a64_prescan_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
         }
         stmts[cnt++] = cur;
         for (uint32_t si = cnt; si > 0U; --si) {
-            a64_prescan_node(c, stmts[si - 1U], depth + 1U);
+            a64_prescan_node(c, stmts[si - 1U], depth + 1U, loop_depth);
         }
         return;
     }
     if (op == (uint8_t)SEED_OP_CALL) {
         char cname[SEED_MAX_IDENT];
         seed_sym_read(c->u, n->a, cname, sizeof(cname));
-        if (!(n->flags == 1U && (seed_streq(cname, "host_stdin_read") ||
-                                 seed_streq(cname, "host_stdout_write")))) {
-            c->has_calls = 1U;
+        bool is_ws = (n->flags == 1U && seed_streq(cname, "host_workspace"));
+        bool is_sys = (n->flags == 1U &&
+                       (seed_streq(cname, "host_stdin_read") ||
+                        seed_streq(cname, "host_stdout_write")));
+        if (is_sys) {
+            c->has_syscalls = 1U;
+            a64_prescan_node(c, n->b, depth + 1U, loop_depth);
+            return;
+        }
+        if (is_ws) {
+            a64_prescan_node(c, n->b, depth + 1U, loop_depth);
+            return;
         }
         int32_t cfi = a64_find_fn(c->u, n->a);
+        if (cfi >= 0 && a64_can_inline_callee(c->u, (uint32_t)cfi, c->cur_fi)) {
+            a64_prescan_node(c, n->b, depth + 1U, loop_depth);
+            return;
+        }
+        c->has_calls = 1U;
+        uint32_t slot_cnt = 0U;
+        uint32_t acur = n->b;
+        while (acur > 0U && acur < c->u->skel_count) {
+            uint32_t ae = (c->u->skel[acur].op == (uint8_t)SEED_OP_ARG)
+                              ? c->u->skel[acur].a : acur;
+            uint8_t et = 0U;
+            slot_cnt += a64_expr_is_slice(c, ae, &et) ? 2U : 1U;
+            if (c->ring_vec != 0U && a64_expr_is_r4(c, ae)) {
+                c->has_r4 = 1U;
+                if (!(ae > 0U && ae < c->u->skel_count &&
+                      c->u->skel[ae].op == (uint8_t)SEED_OP_BVAR)) {
+                    (void)a64_alloc_buf(c, 16U);
+                }
+            }
+            if (c->u->skel[acur].op != (uint8_t)SEED_OP_ARG) break;
+            acur = c->u->skel[acur].b;
+        }
+        if (slot_cnt > 32U) {
+            c->overflow = 1U;
+            return;
+        }
+        if (slot_cnt > 8U && (slot_cnt - 8U) > c->max_out_stack_slots) {
+            c->max_out_stack_slots = slot_cnt - 8U;
+        }
         if (cfi >= 0) {
             uint16_t rs = c->u->fns[cfi].ret_slot;
             if (rs < c->u->slot_count) {
@@ -600,16 +966,20 @@ static void a64_prescan_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
                 if ((sr->type_kind == (uint8_t)SEED_TY_STRUCT || sr->type_kind == (uint8_t)SEED_TY_CELL64) &&
                     sr->aux < c->u->type_count && !c->u->types[sr->aux].is_alias) {
                     (void)a64_alloc_buf(c, c->u->types[sr->aux].byte_size);
+                } else if (sr->type_kind == (uint8_t)SEED_TY_R4) {
+                    c->has_r4 = 1U;
+                    (void)a64_alloc_buf(c, 16U);
                 }
             }
         }
-        a64_prescan_node(c, n->b, depth + 1U);
+        a64_prescan_node(c, n->b, depth + 1U, loop_depth);
         return;
     }
     if (op == (uint8_t)SEED_OP_LET) {
-        a64_prescan_node(c, n->b, depth + 1U);
+        a64_prescan_node(c, n->b, depth + 1U, loop_depth);
         uint32_t lv = n->a;
         if (lv < A64_MAX_LOCALS) {
+            a64_add_use(c, lv, w);
             if (lv + 1U > c->local_top) c->local_top = lv + 1U;
             if (n->slot_idx > 0U && n->slot_idx < c->u->slot_count) {
                 const seed_slot_rec_t *sr = &c->u->slots[n->slot_idx];
@@ -625,6 +995,10 @@ static void a64_prescan_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
                     c->locals[lv].kind = 1U;
                     c->locals[lv].type_idx = sr->aux;
                     c->locals[lv].size = c->u->types[sr->aux].byte_size;
+                } else if (sr->type_kind == (uint8_t)SEED_TY_R4) {
+                    c->locals[lv].kind = 4U;
+                    c->locals[lv].size = 16U;
+                    c->has_r4 = 1U;
                 }
             }
             if (c->locals[lv].kind == 0U) {
@@ -633,6 +1007,10 @@ static void a64_prescan_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
                     c->locals[lv].kind = 1U;
                     c->locals[lv].type_idx = sti;
                     c->locals[lv].size = c->u->types[sti].byte_size;
+                } else if (a64_expr_is_r4(c, n->b)) {
+                    c->locals[lv].kind = 4U;
+                    c->locals[lv].size = 16U;
+                    c->has_r4 = 1U;
                 } else {
                     uint8_t et = 0U;
                     if (a64_expr_is_slice(c, n->b, &et)) {
@@ -650,42 +1028,44 @@ static void a64_prescan_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
         if (ti < c->u->type_count) {
             (void)a64_alloc_buf(c, c->u->types[ti].byte_size);
         }
-        a64_prescan_node(c, n->b, depth + 1U);
+        a64_prescan_node(c, n->b, depth + 1U, loop_depth);
         return;
     }
     if (op == (uint8_t)SEED_OP_STEP) {
         uint32_t lv = n->c & 0xFFFFU;
-        if (lv < A64_MAX_LOCALS && lv + 1U > c->local_top) c->local_top = lv + 1U;
-        if ((n->flags & 1U) != 0U && n->slot_idx > 0U) a64_prescan_node(c, n->slot_idx, depth + 1U);
-        a64_prescan_node(c, n->b, depth + 1U);
+        if (lv < A64_MAX_LOCALS) {
+            if (lv + 1U > c->local_top) c->local_top = lv + 1U;
+            a64_add_use(c, lv, (w > UINT32_MAX / 2U) ? UINT32_MAX : (w * 2U));
+        }
+        if ((n->flags & 1U) != 0U && n->slot_idx > 0U) a64_prescan_node(c, n->slot_idx, depth + 1U, loop_depth);
+        a64_prescan_node(c, n->b, depth + 1U, loop_depth + 1U);
         return;
     }
     if (op == (uint8_t)SEED_OP_IF) {
-        a64_prescan_node(c, n->a, depth + 1U);
-        a64_prescan_node(c, n->b, depth + 1U);
-        a64_prescan_node(c, n->c & 0xFFFFU, depth + 1U);
+        a64_prescan_node(c, n->a, depth + 1U, loop_depth);
+        a64_prescan_node(c, n->b, depth + 1U, loop_depth);
+        a64_prescan_node(c, n->c & 0xFFFFU, depth + 1U, loop_depth);
         return;
     }
     if (op == (uint8_t)SEED_OP_MATCH) {
-        a64_prescan_node(c, n->a, depth + 1U);
-        a64_prescan_node(c, n->b, depth + 1U);
+        a64_prescan_node(c, n->a, depth + 1U, loop_depth);
+        a64_prescan_node(c, n->b, depth + 1U, loop_depth);
         return;
     }
     if (op == (uint8_t)SEED_OP_MATCH_ARM) {
-        if ((n->flags & 8U) != 0U) a64_prescan_node(c, n->a, depth + 1U);
-        a64_prescan_node(c, n->b, depth + 1U);
-        a64_prescan_node(c, n->c, depth + 1U);
+        if ((n->flags & 8U) != 0U) a64_prescan_node(c, n->a, depth + 1U, loop_depth);
+        a64_prescan_node(c, n->b, depth + 1U, loop_depth);
+        a64_prescan_node(c, n->c, depth + 1U, loop_depth);
         return;
     }
     if (op == (uint8_t)SEED_OP_ARG) {
-        a64_prescan_node(c, n->a, depth + 1U);
-        a64_prescan_node(c, n->b, depth + 1U);
+        a64_prescan_node(c, n->a, depth + 1U, loop_depth);
+        a64_prescan_node(c, n->b, depth + 1U, loop_depth);
         return;
     }
     switch ((seed_op_t)op) {
     case SEED_OP_CONST:
     case SEED_OP_BOOL:
-    case SEED_OP_BVAR:
     case SEED_OP_PARAM:
     case SEED_OP_FN_REF:
     case SEED_OP_BARRIER:
@@ -706,21 +1086,22 @@ static void a64_prescan_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
     case SEED_OP_RET:
     case SEED_OP_RESCALE:
     case SEED_OP_OBSERVE_PERIOD:
+    case SEED_OP_UNCOMPUTE:
     case SEED_OP_SLICE_LEN:
     case SEED_OP_FIELD_GET:
-        a64_prescan_node(c, n->a, depth + 1U);
+        a64_prescan_node(c, n->a, depth + 1U, loop_depth);
         return;
     case SEED_OP_SUPERPOS_UNIFORM:
     case SEED_OP_ARRAY_LIT:
-        a64_prescan_node(c, n->b, depth + 1U);
+        a64_prescan_node(c, n->b, depth + 1U, loop_depth);
         return;
     case SEED_OP_PROVIDE_SCOPE:
-        a64_prescan_node(c, n->b, depth + 1U);
-        a64_prescan_node(c, n->c, depth + 1U);
+        a64_prescan_node(c, n->b, depth + 1U, loop_depth);
+        a64_prescan_node(c, n->c, depth + 1U, loop_depth);
         return;
     case SEED_OP_FIELD_SET:
-        a64_prescan_node(c, n->a, depth + 1U);
-        a64_prescan_node(c, n->c, depth + 1U);
+        a64_prescan_node(c, n->a, depth + 1U, loop_depth);
+        a64_prescan_node(c, n->c, depth + 1U, loop_depth);
         return;
     case SEED_OP_ADD:
     case SEED_OP_ADD_SAT:
@@ -759,17 +1140,45 @@ static void a64_prescan_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
     case SEED_OP_INDEX_GET:
     case SEED_OP_SLICE_FROM:
     case SEED_OP_SLICE_COPY:
-        a64_prescan_node(c, n->a, depth + 1U);
-        a64_prescan_node(c, n->b, depth + 1U);
+        a64_prescan_node(c, n->a, depth + 1U, loop_depth);
+        a64_prescan_node(c, n->b, depth + 1U, loop_depth);
         return;
     case SEED_OP_SLICE_STORE_U32:
+    case SEED_OP_SLICE_STORE_U64:
     case SEED_OP_INDEX_SET:
     case SEED_OP_SLICE_SUB:
     case SEED_OP_SELECT:
     case SEED_OP_MUL_SHR:
-        a64_prescan_node(c, n->a, depth + 1U);
-        a64_prescan_node(c, n->b, depth + 1U);
-        a64_prescan_node(c, n->c, depth + 1U);
+        a64_prescan_node(c, n->a, depth + 1U, loop_depth);
+        a64_prescan_node(c, n->b, depth + 1U, loop_depth);
+        a64_prescan_node(c, n->c, depth + 1U, loop_depth);
+        return;
+    case SEED_OP_R4_PACK:
+        c->has_r4 = 1U;
+        if (c->ring_vec == 0U) (void)a64_alloc_buf(c, 16U);
+        a64_prescan_node(c, n->a, depth + 1U, loop_depth);
+        return;
+    case SEED_OP_R4_LANE:
+        c->has_r4 = 1U;
+        a64_prescan_node(c, n->a, depth + 1U, loop_depth);
+        a64_prescan_node(c, n->b, depth + 1U, loop_depth);
+        return;
+    case SEED_OP_R4_ADD:
+    case SEED_OP_R4_XOR:
+    case SEED_OP_R4_ROTL:
+    case SEED_OP_R4_ROTR:
+    case SEED_OP_R4_SHUF:
+    case SEED_OP_R4_LOAD:
+        c->has_r4 = 1U;
+        if (c->ring_vec == 0U) (void)a64_alloc_buf(c, 16U);
+        a64_prescan_node(c, n->a, depth + 1U, loop_depth);
+        a64_prescan_node(c, n->b, depth + 1U, loop_depth);
+        return;
+    case SEED_OP_R4_STORE:
+        c->has_r4 = 1U;
+        a64_prescan_node(c, n->a, depth + 1U, loop_depth);
+        a64_prescan_node(c, n->b, depth + 1U, loop_depth);
+        a64_prescan_node(c, n->c, depth + 1U, loop_depth);
         return;
     default:
         return;
@@ -782,7 +1191,7 @@ static bool a64_expr_is_struct(const a64_ctx_t *c, uint32_t node, uint32_t *out_
     if (!c->u || node == 0U || node >= c->u->skel_count) return false;
     const seed_skel_node_t *n = &c->u->skel[node];
     if (n->op == (uint8_t)SEED_OP_NOP) return a64_expr_is_struct(c, n->a, out_ti);
-    if (n->op == (uint8_t)SEED_OP_BVAR && n->a < A64_MAX_LOCALS && c->locals[n->a].kind == 1U) {
+    if (!c->inline_active && n->op == (uint8_t)SEED_OP_BVAR && n->a < A64_MAX_LOCALS && c->locals[n->a].kind == 1U) {
         if (out_ti) *out_ti = c->locals[n->a].type_idx;
         return true;
     }
@@ -815,7 +1224,7 @@ static bool a64_expr_is_slice(const a64_ctx_t *c, uint32_t node, uint8_t *out_et
     if (!c->u || node == 0U || node >= c->u->skel_count) return false;
     const seed_skel_node_t *n = &c->u->skel[node];
     if (n->op == (uint8_t)SEED_OP_NOP) return a64_expr_is_slice(c, n->a, out_et);
-    if (n->op == (uint8_t)SEED_OP_BVAR && n->a < A64_MAX_LOCALS &&
+    if (!c->inline_active && n->op == (uint8_t)SEED_OP_BVAR && n->a < A64_MAX_LOCALS &&
         (c->locals[n->a].kind == 2U || c->locals[n->a].kind == 3U)) {
         if (out_et) *out_et = c->locals[n->a].elem_ty ? c->locals[n->a].elem_ty : (uint8_t)SEED_TY_U8;
         return true;
@@ -823,10 +1232,301 @@ static bool a64_expr_is_slice(const a64_ctx_t *c, uint32_t node, uint8_t *out_et
     if (n->op == (uint8_t)SEED_OP_SLICE_FROM || n->op == (uint8_t)SEED_OP_SLICE_SUB) {
         return a64_expr_is_slice(c, n->a, out_et);
     }
+    if (n->op == (uint8_t)SEED_OP_CALL && n->flags == 1U) {
+        char cname[SEED_MAX_IDENT];
+        seed_sym_read(c->u, n->a, cname, sizeof(cname));
+        if (seed_streq(cname, "host_workspace")) {
+            if (out_et) *out_et = (uint8_t)SEED_TY_U8;
+            return true;
+        }
+    }
     return false;
 }
 
+static bool a64_expr_is_r4(const a64_ctx_t *c, uint32_t node) {
+    if (!c || !c->u || node == 0U || node >= c->u->skel_count) return false;
+    const seed_skel_node_t *n = &c->u->skel[node];
+    switch ((seed_op_t)n->op) {
+    case SEED_OP_NOP:
+        return a64_expr_is_r4(c, n->a);
+    case SEED_OP_PROVIDE_SCOPE:
+        return a64_expr_is_r4(c, n->c);
+    case SEED_OP_BLOCK:
+    case SEED_OP_IF:
+    case SEED_OP_SELECT:
+        return a64_expr_is_r4(c, n->b);
+    case SEED_OP_MATCH:
+        if (n->b > 0U && n->b < c->u->skel_count &&
+            c->u->skel[n->b].op == (uint8_t)SEED_OP_MATCH_ARM) {
+            return a64_expr_is_r4(c, c->u->skel[n->b].b);
+        }
+        return false;
+    case SEED_OP_BVAR:
+        return !c->inline_active && n->a < A64_MAX_LOCALS && c->locals[n->a].kind == 4U;
+    case SEED_OP_R4_PACK:
+    case SEED_OP_R4_ADD:
+    case SEED_OP_R4_XOR:
+    case SEED_OP_R4_ROTL:
+    case SEED_OP_R4_ROTR:
+    case SEED_OP_R4_SHUF:
+    case SEED_OP_R4_LOAD:
+        return true;
+    case SEED_OP_CALL: {
+        int32_t cfi = a64_find_fn(c->u, n->a);
+        if (cfi >= 0) {
+            uint16_t rs = c->u->fns[cfi].ret_slot;
+            if (rs < c->u->slot_count && c->u->slots[rs].type_kind == (uint8_t)SEED_TY_R4) {
+                return true;
+            }
+        }
+        return false;
+    }
+    default:
+        return false;
+    }
+}
+
+static bool a64_is_direct_r4_bvar(const a64_ctx_t *c, uint32_t node, uint32_t *out_lv) {
+    if (!c || !c->u || c->inline_active || node == 0U || node >= c->u->skel_count) return false;
+    const seed_skel_node_t *n = &c->u->skel[node];
+    if (n->op == (uint8_t)SEED_OP_BVAR && n->a < c->local_top &&
+        n->a < A64_MAX_LOCALS && c->locals[n->a].kind == 4U) {
+        if (out_lv) *out_lv = n->a;
+        return true;
+    }
+    return false;
+}
+
+static bool a64_try_r4_vreg(const a64_ctx_t *c, uint32_t node, uint32_t *out_vr) {
+    uint32_t lv = 0U;
+    if (c->ring_vec != 0U && a64_is_direct_r4_bvar(c, node, &lv) &&
+        c->locals[lv].vreg != 0xFFU) {
+        *out_vr = (uint32_t)c->locals[lv].vreg;
+        return true;
+    }
+    return false;
+}
+
+static bool a64_is_const_scalar(const a64_ctx_t *c, uint32_t node, uint64_t *out_val);
+
+static bool a64_is_pure_r4_expr(const a64_ctx_t *c, uint32_t node, uint32_t depth) {
+    if (!c || !c->u || node == 0U || node >= c->u->skel_count || depth > 16U) return false;
+    const seed_skel_node_t *n = &c->u->skel[node];
+    switch ((seed_op_t)n->op) {
+    case SEED_OP_BVAR:
+        return true;
+    case SEED_OP_NOP:
+        return a64_is_pure_r4_expr(c, n->a, depth + 1U);
+    case SEED_OP_R4_ADD:
+    case SEED_OP_R4_XOR:
+        return a64_is_pure_r4_expr(c, n->a, depth + 1U) &&
+               a64_is_pure_r4_expr(c, n->b, depth + 1U);
+    case SEED_OP_R4_ROTL:
+    case SEED_OP_R4_ROTR:
+    case SEED_OP_R4_SHUF: {
+        uint64_t kv = UINT64_C(0);
+        return a64_is_pure_r4_expr(c, n->a, depth + 1U) &&
+               a64_is_const_scalar(c, n->b, &kv);
+    }
+    default:
+        return false;
+    }
+}
+
+static void a64_collect_r4_pack_args(const seed_unit_t *u, uint32_t chain, uint32_t out[4]) {
+    out[0] = 0U; out[1] = 0U; out[2] = 0U; out[3] = 0U;
+    uint32_t cur = chain;
+    for (uint32_t i = 0U; i < 4U && cur > 0U && cur < u->skel_count; ++i) {
+        if (u->skel[cur].op == (uint8_t)SEED_OP_ARG) {
+            out[i] = u->skel[cur].a;
+            cur = u->skel[cur].b;
+        } else {
+            out[i] = cur;
+            cur = 0U;
+        }
+    }
+}
+
+static bool a64_is_const_scalar(const a64_ctx_t *c, uint32_t node, uint64_t *out_val) {
+    if (!c || !c->u || node == 0U || node >= c->u->skel_count) return false;
+    const seed_skel_node_t *n = &c->u->skel[node];
+    if (n->op == (uint8_t)SEED_OP_CONST) {
+        *out_val = (uint64_t)n->a | ((uint64_t)n->b << 32U);
+        return true;
+    }
+    if (n->op == (uint8_t)SEED_OP_BOOL) {
+        *out_val = n->a ? UINT64_C(1) : UINT64_C(0);
+        return true;
+    }
+    if (n->op == (uint8_t)SEED_OP_BVAR && c->inline_active && n->a < 8U && c->inline_is_const[n->a]) {
+        *out_val = c->inline_val[n->a];
+        return true;
+    }
+    return false;
+}
+
+static bool a64_is_trivial_scalar(const a64_ctx_t *c, uint32_t node,
+                                  bool *out_is_const, uint64_t *out_val,
+                                  uint32_t *out_loc_off, uint8_t *out_reg) {
+    if (!c || !c->u || node == 0U || node >= c->u->skel_count) return false;
+    const seed_skel_node_t *n = &c->u->skel[node];
+    if (a64_is_const_scalar(c, node, out_val)) {
+        *out_is_const = true;
+        *out_loc_off = 0U;
+        *out_reg = 0xFFU;
+        return true;
+    }
+    if (n->op == (uint8_t)SEED_OP_BVAR) {
+        if (c->inline_active && n->a < 8U && c->inline_reg[n->a] != 0xFFU) {
+            *out_is_const = false;
+            *out_val = UINT64_C(0);
+            *out_loc_off = 0U;
+            *out_reg = c->inline_reg[n->a];
+            return true;
+        }
+        if (!c->inline_active && n->a < c->local_top &&
+            n->a < A64_MAX_LOCALS && c->locals[n->a].kind == 0U) {
+            *out_is_const = false;
+            *out_val = UINT64_C(0);
+            *out_loc_off = c->locals[n->a].off;
+            *out_reg = c->locals[n->a].reg;
+            return true;
+        }
+    }
+    if (n->op == (uint8_t)SEED_OP_ADD || n->op == (uint8_t)SEED_OP_ADD_WRAP ||
+        n->op == (uint8_t)SEED_OP_SUB || n->op == (uint8_t)SEED_OP_SUB_WRAP) {
+        uint64_t va = UINT64_C(0), vb = UINT64_C(0);
+        if (a64_is_const_scalar(c, n->a, &va) && a64_is_const_scalar(c, n->b, &vb)) {
+            *out_is_const = true;
+            *out_val = (n->op == (uint8_t)SEED_OP_ADD || n->op == (uint8_t)SEED_OP_ADD_WRAP)
+                           ? (va + vb) : (va - vb);
+            *out_loc_off = 0U;
+            *out_reg = 0xFFU;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool a64_is_simple_alu_expr(const a64_ctx_t *c, uint32_t node) {
+    if (!c || !c->u || node == 0U || node >= c->u->skel_count) return false;
+    const seed_skel_node_t *n = &c->u->skel[node];
+    switch ((seed_op_t)n->op) {
+    case SEED_OP_ADD:
+    case SEED_OP_ADD_WRAP:
+    case SEED_OP_SUB:
+    case SEED_OP_SUB_WRAP:
+    case SEED_OP_BAND:
+    case SEED_OP_BOR:
+    case SEED_OP_BXOR:
+    case SEED_OP_SHL:
+    case SEED_OP_SHR:
+    case SEED_OP_ASHR: {
+        bool ac = false, bc = false;
+        uint64_t av = 0U, bv = 0U;
+        uint32_t ao = 0U, bo = 0U;
+        uint8_t ar = 0xFFU, br = 0xFFU;
+        return a64_is_trivial_scalar(c, n->a, &ac, &av, &ao, &ar) &&
+               a64_is_trivial_scalar(c, n->b, &bc, &bv, &bo, &br);
+    }
+    default:
+        return false;
+    }
+}
+
+static void a64_load_trivial(a64_ctx_t *c, uint32_t rd, bool is_const,
+                             uint64_t val, uint32_t loc_off, uint8_t reg) {
+    if (is_const) a64_load_imm64(c, rd, val);
+    else if (reg != 0xFFU) {
+        if ((uint32_t)reg != rd) a64_emit(c, a64_mov_reg(rd, (uint32_t)reg));
+    } else a64_ldr_sp(c, rd, loc_off);
+}
+
+static void a64_load_local_scalar(a64_ctx_t *c, uint32_t rd, uint32_t lv) {
+    if (c->inline_active && lv < 8U) {
+        if (c->inline_is_const[lv]) {
+            a64_load_imm64(c, rd, c->inline_val[lv]);
+        } else if (c->inline_reg[lv] != 0xFFU) {
+            if ((uint32_t)c->inline_reg[lv] != rd) {
+                a64_emit(c, a64_mov_reg(rd, (uint32_t)c->inline_reg[lv]));
+            }
+        } else {
+            c->overflow = 1U;
+            a64_emit(c, a64_movz(rd, 0U, 0U));
+        }
+        return;
+    }
+    if (lv < A64_MAX_LOCALS) {
+        if (c->locals[lv].kind == 0U && c->locals[lv].reg != 0xFFU) {
+            if ((uint32_t)c->locals[lv].reg != rd) {
+                a64_emit(c, a64_mov_reg(rd, (uint32_t)c->locals[lv].reg));
+            }
+        } else {
+            a64_ldr_sp(c, rd, c->locals[lv].off);
+        }
+    } else {
+        c->overflow = 1U;
+        a64_emit(c, a64_movz(rd, 0U, 0U));
+    }
+}
+
+static void a64_store_local_scalar(a64_ctx_t *c, uint32_t rs, uint32_t lv) {
+    if (c->inline_active && lv < 8U) {
+        if (c->inline_reg[lv] != 0xFFU) {
+            if ((uint32_t)c->inline_reg[lv] != rs) {
+                a64_emit(c, a64_mov_reg((uint32_t)c->inline_reg[lv], rs));
+            }
+        } else {
+            c->overflow = 1U;
+        }
+        return;
+    }
+    if (lv < A64_MAX_LOCALS) {
+        if (c->locals[lv].kind == 0U && c->locals[lv].reg != 0xFFU) {
+            if ((uint32_t)c->locals[lv].reg != rs) {
+                a64_emit(c, a64_mov_reg((uint32_t)c->locals[lv].reg, rs));
+            }
+        } else {
+            a64_str_sp(c, rs, c->locals[lv].off);
+        }
+    } else {
+        c->overflow = 1U;
+    }
+}
+
+static bool a64_is_direct_slice_bvar(const a64_ctx_t *c, uint32_t node,
+                                     uint32_t *out_lv) {
+    if (!c || !c->u || node == 0U || node >= c->u->skel_count) return false;
+    const seed_skel_node_t *n = &c->u->skel[node];
+    if (n->op == (uint8_t)SEED_OP_BVAR && n->a < c->local_top &&
+        n->a < A64_MAX_LOCALS &&
+        (c->locals[n->a].kind == 2U || c->locals[n->a].kind == 3U)) {
+        *out_lv = n->a;
+        return true;
+    }
+    return false;
+}
+
+static void a64_load_direct_slice_ptr(a64_ctx_t *c, uint32_t lv, uint32_t r_ptr) {
+    if (c->locals[lv].kind == 3U) {
+        a64_add_sp_off(c, r_ptr, c->locals[lv].data_off);
+    } else {
+        a64_ldr_sp(c, r_ptr, c->locals[lv].off);
+    }
+}
+
+static void a64_load_direct_slice(a64_ctx_t *c, uint32_t lv,
+                                  uint32_t r_ptr, uint32_t r_len) {
+    a64_load_direct_slice_ptr(c, lv, r_ptr);
+    if (c->locals[lv].kind == 3U) {
+        a64_load_imm64(c, r_len, (uint64_t)c->locals[lv].size);
+    } else {
+        a64_ldr_sp(c, r_len, c->locals[lv].off + 8U);
+    }
+}
+
 static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth);
+static void a64_emit_r4_into(a64_ctx_t *c, uint32_t node, uint32_t dst, uint32_t depth);
 
 static void a64_emit_slice_pair(a64_ctx_t *c, uint32_t node, uint32_t depth) {
     /* Outputs ptr in X9, len in X10 */
@@ -885,8 +1585,528 @@ static void a64_emit_slice_pair(a64_ctx_t *c, uint32_t node, uint32_t depth) {
         a64_emit(c, a64_add_reg(X9, X9, X12));
         return;
     }
+    if (n->op == (uint8_t)SEED_OP_CALL && n->flags == 1U) {
+        char cname[SEED_MAX_IDENT];
+        seed_sym_read(c->u, n->a, cname, sizeof(cname));
+        if (seed_streq(cname, "host_workspace")) {
+            (void)a64_add_patch(c, PATCH_WS_ADR, 0U, 0U);
+            a64_emit(c, UINT32_C(0xD503201F));
+            a64_emit(c, UINT32_C(0xD503201F));
+            a64_emit(c, UINT32_C(0xD503201F));
+            a64_load_imm64(c, X10, (uint64_t)SEED_HOST_WS_BYTES);
+            return;
+        }
+    }
     a64_emit(c, a64_movz(X9, 0U, 0U));
     a64_emit(c, a64_movz(X10, 0U, 0U));
+}
+
+static void a64_emit_slice_addr_for_op(a64_ctx_t *c, uint32_t slice_node,
+                                       uint32_t off_node, bool proved,
+                                       uint32_t depth) {
+    /* Outputs: X11 = slice ptr, X10 = slice len (if !proved), X9 = off */
+    uint32_t slv = 0U;
+    if (a64_is_direct_slice_bvar(c, slice_node, &slv)) {
+        a64_emit_node(c, off_node, depth + 1U);
+        if (proved) a64_load_direct_slice_ptr(c, slv, X11);
+        else a64_load_direct_slice(c, slv, X11, X10);
+    } else {
+        a64_emit_slice_pair(c, slice_node, depth + 1U);
+        uint32_t tp = a64_temp_push(c, X9);
+        uint32_t tl = proved ? 0U : a64_temp_push(c, X10);
+        a64_emit_node(c, off_node, depth + 1U);
+        if (!proved) a64_temp_pop(c, X10, tl);
+        a64_temp_pop(c, X11, tp);
+    }
+}
+
+static void a64_emit_r4_shuf_dyn_mem(a64_ctx_t *c, uint32_t dst_ptr, uint32_t src_ptr,
+                                     uint32_t rot_reg) {
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        if (i == 0U) a64_emit(c, a64_ubfm_mask(X12, rot_reg, 1U));
+        else {
+            a64_emit(c, a64_add_imm12(X12, rot_reg, i));
+            a64_emit(c, a64_ubfm_mask(X12, X12, 1U));
+        }
+        a64_emit(c, a64_lsl_imm(X12, X12, 2U));
+        a64_emit(c, a64_add_reg(X12, src_ptr, X12));
+        a64_emit(c, a64_ldr_w_off(X12, X12, 0U));
+        a64_emit(c, a64_str_w_off(X12, dst_ptr, i * 4U));
+    }
+}
+
+static void a64_emit_r4_into(a64_ctx_t *c, uint32_t node, uint32_t dst, uint32_t depth) {
+    /* Exact 128-bit pure-integer NEON emitter (--ring-vec mode only): result in V<dst> */
+    if (!c->u || node == 0U || node >= c->u->skel_count || depth > 200U) {
+        a64_emit(c, a64_veor_16b(dst, dst, dst));
+        return;
+    }
+    const seed_skel_node_t *n = &c->u->skel[node];
+    switch ((seed_op_t)n->op) {
+    case SEED_OP_NOP:
+        if (n->a > 0U) a64_emit_r4_into(c, n->a, dst, depth + 1U);
+        else a64_emit(c, a64_veor_16b(dst, dst, dst));
+        return;
+    case SEED_OP_PROVIDE_SCOPE:
+        a64_emit_r4_into(c, n->c, dst, depth + 1U);
+        return;
+    case SEED_OP_BVAR:
+        if (n->a < A64_MAX_LOCALS && c->locals[n->a].kind == 4U) {
+            if (c->locals[n->a].vreg != 0xFFU) {
+                uint32_t vr = (uint32_t)c->locals[n->a].vreg;
+                if (vr != dst) a64_emit(c, a64_vorr_16b(dst, vr, vr));
+            } else {
+                a64_ldr_sp(c, X11, c->locals[n->a].off);
+                a64_emit(c, a64_ldr_q(dst, X11));
+            }
+        } else {
+            a64_emit(c, a64_veor_16b(dst, dst, dst));
+        }
+        return;
+    case SEED_OP_BLOCK: {
+        uint32_t stmts[256];
+        uint32_t cnt = 0U;
+        uint32_t cur = node;
+        while (cur > 0U && cur < c->u->skel_count &&
+               c->u->skel[cur].op == (uint8_t)SEED_OP_BLOCK && cnt < 255U) {
+            stmts[cnt++] = c->u->skel[cur].b;
+            cur = c->u->skel[cur].a;
+        }
+        stmts[cnt++] = cur;
+        for (uint32_t si = cnt; si > 1U; --si) {
+            a64_emit_node(c, stmts[si - 1U], depth + 1U);
+        }
+        a64_emit_r4_into(c, stmts[0], dst, depth + 1U);
+        return;
+    }
+    case SEED_OP_LET:
+        a64_emit_node(c, node, depth);
+        if (n->a < A64_MAX_LOCALS && c->locals[n->a].kind == 4U) {
+            if (c->locals[n->a].vreg != 0xFFU) {
+                uint32_t vr = (uint32_t)c->locals[n->a].vreg;
+                if (vr != dst) a64_emit(c, a64_vorr_16b(dst, vr, vr));
+            } else if (dst != V24) {
+                a64_emit(c, a64_vorr_16b(dst, V24, V24));
+            }
+        }
+        return;
+    case SEED_OP_ASSIGN:
+        a64_emit_node(c, node, depth);
+        if (n->a > 0U && n->a < c->u->skel_count &&
+            c->u->skel[n->a].op == (uint8_t)SEED_OP_BVAR) {
+            uint32_t lv = c->u->skel[n->a].a;
+            if (lv < A64_MAX_LOCALS && c->locals[lv].kind == 4U) {
+                if (c->locals[lv].vreg != 0xFFU) {
+                    uint32_t vr = (uint32_t)c->locals[lv].vreg;
+                    if (vr != dst) a64_emit(c, a64_vorr_16b(dst, vr, vr));
+                } else if (dst != V24) {
+                    a64_emit(c, a64_vorr_16b(dst, V24, V24));
+                }
+            }
+        }
+        return;
+    case SEED_OP_IF: {
+        a64_emit_node(c, n->a, depth + 1U);
+        uint32_t el = n->c & 0xFFFFU;
+        uint32_t p_cbz = a64_add_patch(c, PATCH_CBZ, (uint8_t)X9, 0U);
+        a64_emit_r4_into(c, n->b, dst, depth + 1U);
+        uint32_t p_end = a64_add_patch(c, PATCH_B, 0U, 0U);
+        a64_set_patch_target(c, p_cbz, c->fn_len);
+        if (el != 0U) a64_emit_r4_into(c, el, dst, depth + 1U);
+        else a64_emit(c, a64_veor_16b(dst, dst, dst));
+        a64_set_patch_target(c, p_end, c->fn_len);
+        return;
+    }
+    case SEED_OP_MATCH: {
+        a64_emit_node(c, n->a, depth + 1U);
+        uint32_t ts = a64_temp_push(c, X9);
+        uint32_t end_patches[64];
+        uint32_t ep_cnt = 0U;
+        uint32_t cur = n->b;
+        uint32_t g = 0U;
+        bool matched_wild = false;
+        while (cur > 0U && cur < c->u->skel_count && g < 64U) {
+            const seed_skel_node_t *arm = &c->u->skel[cur];
+            if (arm->op != (uint8_t)SEED_OP_MATCH_ARM) break;
+            bool is_wild = ((arm->flags & 1U) != 0U || arm->c == 0U);
+            if (!is_wild) {
+                if ((arm->flags & 8U) != 0U) {
+                    a64_emit_node(c, arm->a, depth + 1U);
+                    a64_emit(c, a64_mov_reg(X10, X9));
+                    a64_ldr_sp(c, X9, ts);
+                } else {
+                    a64_ldr_sp(c, X9, ts);
+                    uint64_t pv = ((arm->flags & 4U) != 0U)
+                                      ? (UINT64_C(0) - (uint64_t)arm->a)
+                                      : (((arm->flags & 2U) != 0U)
+                                             ? (arm->a ? UINT64_C(1) : UINT64_C(0))
+                                             : (uint64_t)arm->a);
+                    if ((arm->flags & 2U) != 0U) {
+                        a64_emit(c, a64_cmp_imm12(X9, 0U));
+                        a64_emit(c, a64_cset(X9, COND_NE));
+                    }
+                    a64_load_imm64(c, X10, pv);
+                }
+                a64_emit(c, a64_cmp_reg(X9, X10));
+                uint32_t p_next = a64_add_patch(c, PATCH_BCOND, COND_NE, 0U);
+                a64_emit_r4_into(c, arm->b, dst, depth + 1U);
+                if (ep_cnt < 64U) end_patches[ep_cnt++] = a64_add_patch(c, PATCH_B, 0U, 0U);
+                a64_set_patch_target(c, p_next, c->fn_len);
+            } else {
+                a64_emit_r4_into(c, arm->b, dst, depth + 1U);
+                matched_wild = true;
+                break;
+            }
+            cur = arm->c;
+            g++;
+        }
+        if (!matched_wild) a64_emit(c, a64_veor_16b(dst, dst, dst));
+        for (uint32_t i = 0U; i < ep_cnt; ++i) a64_set_patch_target(c, end_patches[i], c->fn_len);
+        if (c->temp_top >= c->temp_base + 8U) c->temp_top -= 8U;
+        return;
+    }
+    case SEED_OP_SELECT: {
+        a64_emit_node(c, n->a, depth + 1U);
+        uint32_t tc = a64_temp_push(c, X9);
+        a64_emit_r4_into(c, n->b, V24, depth + 1U);
+        uint32_t tb = a64_vtemp_push(c, V24);
+        a64_emit_r4_into(c, n->c, V24, depth + 1U);
+        uint32_t tf = a64_vtemp_push(c, V24);
+        a64_add_sp_off(c, X10, tb);
+        a64_add_sp_off(c, X11, tf);
+        a64_ldr_sp(c, X9, tc);
+        a64_emit(c, a64_cmp_imm12(X9, 0U));
+        a64_emit(c, a64_csel(X9, X10, X11, COND_NE));
+        a64_emit(c, a64_ldr_q(dst, X9));
+        a64_vtemp_free(c);
+        a64_vtemp_free(c);
+        if (c->temp_top >= c->temp_base + 8U) c->temp_top -= 8U;
+        return;
+    }
+    case SEED_OP_CALL:
+        a64_emit_node(c, node, depth);
+        a64_emit(c, a64_ldr_q(dst, X9));
+        return;
+    case SEED_OP_R4_PACK: {
+        uint32_t e[4];
+        a64_collect_r4_pack_args(c->u, n->a, e);
+        bool all_triv = true;
+        bool ic[4];
+        uint64_t iv[4];
+        uint32_t io[4];
+        uint8_t ir[4];
+        for (uint32_t k = 0U; k < 4U; ++k) {
+            if (e[k] == 0U) {
+                ic[k] = true; iv[k] = UINT64_C(0); io[k] = 0U; ir[k] = 0xFFU;
+            } else if (!a64_is_trivial_scalar(c, e[k], &ic[k], &iv[k], &io[k], &ir[k])) {
+                all_triv = false;
+            }
+        }
+        if (all_triv) {
+            for (uint32_t k = 0U; k < 4U; ++k) {
+                a64_load_trivial(c, X9, ic[k], iv[k], io[k], ir[k]);
+                a64_emit(c, a64_vins_s_gpr(dst, X9, k));
+            }
+            return;
+        }
+        uint32_t tv = a64_vtemp_alloc(c);
+        for (uint32_t k = 0U; k < 4U; ++k) {
+            if (e[k] > 0U) a64_emit_node(c, e[k], depth + 1U);
+            else a64_emit(c, a64_movz(X9, 0U, 0U));
+            a64_add_sp_off(c, X11, tv);
+            a64_emit(c, a64_str_w_off(X9, X11, k * 4U));
+        }
+        a64_vtemp_pop(c, dst, tv);
+        return;
+    }
+    case SEED_OP_R4_ADD:
+    case SEED_OP_R4_XOR: {
+        bool is_add = (n->op == (uint8_t)SEED_OP_R4_ADD);
+        uint32_t ra = 0U, rb = 0U, blv = 0U;
+        bool a_reg = a64_try_r4_vreg(c, n->a, &ra);
+        bool b_reg = a64_try_r4_vreg(c, n->b, &rb);
+        if (a_reg && b_reg) {
+            a64_emit(c, is_add ? a64_vadd_4s(dst, ra, rb) : a64_veor_16b(dst, ra, rb));
+        } else if (b_reg) {
+            uint32_t lt = (rb == dst) ? V24 : dst;
+            a64_emit_r4_into(c, n->a, lt, depth + 1U);
+            a64_emit(c, is_add ? a64_vadd_4s(dst, lt, rb) : a64_veor_16b(dst, lt, rb));
+        } else if (a_reg && a64_is_pure_r4_expr(c, n->b, 0U)) {
+            uint32_t rt = (ra == dst) ? V24 : dst;
+            a64_emit_r4_into(c, n->b, rt, depth + 1U);
+            a64_emit(c, is_add ? a64_vadd_4s(dst, ra, rt) : a64_veor_16b(dst, ra, rt));
+        } else if (a64_is_direct_r4_bvar(c, n->b, &blv)) {
+            a64_emit_r4_into(c, n->a, dst, depth + 1U);
+            a64_ldr_sp(c, X11, c->locals[blv].off);
+            a64_emit(c, a64_ldr_q(V25, X11));
+            a64_emit(c, is_add ? a64_vadd_4s(dst, dst, V25) : a64_veor_16b(dst, dst, V25));
+        } else {
+            a64_emit_r4_into(c, n->a, V24, depth + 1U);
+            uint32_t ta = a64_vtemp_push(c, V24);
+            a64_emit_r4_into(c, n->b, V24, depth + 1U);
+            a64_vtemp_pop(c, V25, ta);
+            a64_emit(c, is_add ? a64_vadd_4s(dst, V25, V24) : a64_veor_16b(dst, V25, V24));
+        }
+        return;
+    }
+    case SEED_OP_R4_ROTL:
+    case SEED_OP_R4_ROTR: {
+        uint64_t kv = UINT64_C(0);
+        if (a64_is_const_scalar(c, n->b, &kv)) {
+            uint32_t s = (uint32_t)(kv & UINT64_C(31));
+            if (s == 0U) {
+                a64_emit_r4_into(c, n->a, dst, depth + 1U);
+                return;
+            }
+            uint32_t ra = 0U;
+            bool a_reg = a64_try_r4_vreg(c, n->a, &ra);
+            if (s == 16U) {
+                if (a_reg) {
+                    a64_emit(c, a64_vrev32_8h(dst, ra));
+                } else {
+                    a64_emit_r4_into(c, n->a, dst, depth + 1U);
+                    a64_emit(c, a64_vrev32_8h(dst, dst));
+                }
+                return;
+            }
+            uint32_t ls = (n->op == (uint8_t)SEED_OP_R4_ROTL) ? s : (32U - s);
+            uint32_t rs = 32U - ls;
+            if (a_reg) {
+                if (ra != dst) {
+                    a64_emit(c, a64_vushr_4s_imm(dst, ra, rs));
+                    a64_emit(c, a64_vsli_4s_imm(dst, ra, ls));
+                } else {
+                    a64_emit(c, a64_vshl_4s_imm(V25, ra, ls));
+                    a64_emit(c, a64_vushr_4s_imm(dst, ra, rs));
+                    a64_emit(c, a64_vorr_16b(dst, dst, V25));
+                }
+            } else if (dst != V24) {
+                a64_emit_r4_into(c, n->a, V24, depth + 1U);
+                a64_emit(c, a64_vushr_4s_imm(dst, V24, rs));
+                a64_emit(c, a64_vsli_4s_imm(dst, V24, ls));
+            } else {
+                a64_emit_r4_into(c, n->a, V24, depth + 1U);
+                a64_emit(c, a64_vshl_4s_imm(V25, V24, ls));
+                a64_emit(c, a64_vushr_4s_imm(V24, V24, rs));
+                a64_emit(c, a64_vorr_16b(V24, V24, V25));
+            }
+            return;
+        }
+        a64_emit_r4_into(c, n->a, V24, depth + 1U);
+        uint32_t tv = a64_vtemp_push(c, V24);
+        a64_emit_node(c, n->b, depth + 1U);
+        if (n->op == (uint8_t)SEED_OP_R4_ROTL) a64_emit(c, a64_neg_w_reg(X9, X9));
+        a64_add_sp_off(c, X11, tv);
+        for (uint32_t lane = 0U; lane < 4U; ++lane) {
+            a64_emit(c, a64_ldr_w_off(X12, X11, lane * 4U));
+            a64_emit(c, a64_rorv_w_reg(X12, X12, X9));
+            a64_emit(c, a64_str_w_off(X12, X11, lane * 4U));
+        }
+        a64_vtemp_pop(c, dst, tv);
+        return;
+    }
+    case SEED_OP_R4_SHUF: {
+        uint64_t kv = UINT64_C(0);
+        if (a64_is_const_scalar(c, n->b, &kv)) {
+            uint32_t rot = (uint32_t)(kv & UINT64_C(3));
+            if (rot == 0U) {
+                a64_emit_r4_into(c, n->a, dst, depth + 1U);
+                return;
+            }
+            uint32_t ra = 0U;
+            if (a64_try_r4_vreg(c, n->a, &ra)) {
+                a64_emit(c, a64_vext_16b(dst, ra, ra, rot * 4U));
+            } else {
+                a64_emit_r4_into(c, n->a, dst, depth + 1U);
+                a64_emit(c, a64_vext_16b(dst, dst, dst, rot * 4U));
+            }
+            return;
+        }
+        a64_emit_r4_into(c, n->a, V24, depth + 1U);
+        uint32_t tv = a64_vtemp_push(c, V24);
+        a64_emit_node(c, n->b, depth + 1U);
+        a64_add_sp_off(c, X11, tv);
+        a64_add_sp_off(c, X13, c->r4_scratch_off);
+        a64_emit_r4_shuf_dyn_mem(c, X13, X11, X9);
+        a64_emit(c, a64_ldr_q(dst, X13));
+        a64_vtemp_free(c);
+        return;
+    }
+    case SEED_OP_R4_LOAD: {
+        bool proved = ((n->flags & SEED_NODE_BOUNDS_PROVED) != 0U);
+        a64_emit_slice_addr_for_op(c, n->a, n->b, proved, depth);
+        if (proved) {
+            a64_emit(c, a64_add_reg(X11, X11, X9));
+            a64_emit(c, a64_ldr_q(dst, X11));
+        } else {
+            a64_emit(c, a64_cmp_reg(X9, X10));
+            uint32_t p_oob1 = a64_add_patch(c, PATCH_BCOND, COND_HI, 0U);
+            a64_emit(c, a64_sub_reg(X12, X10, X9));
+            a64_emit(c, a64_cmp_imm12(X12, 16U));
+            uint32_t p_oob2 = a64_add_patch(c, PATCH_BCOND, COND_CC, 0U);
+            a64_emit(c, a64_add_reg(X11, X11, X9));
+            a64_emit(c, a64_ldr_q(dst, X11));
+            uint32_t p_end = a64_add_patch(c, PATCH_B, 0U, 0U);
+            a64_set_patch_target(c, p_oob1, c->fn_len);
+            a64_set_patch_target(c, p_oob2, c->fn_len);
+            a64_emit(c, a64_veor_16b(dst, dst, dst));
+            a64_set_patch_target(c, p_end, c->fn_len);
+        }
+        return;
+    }
+    default:
+        a64_emit(c, a64_veor_16b(dst, dst, dst));
+        return;
+    }
+}
+
+static void a64_emit_r4_gpr_op(a64_ctx_t *c, uint32_t node, uint32_t depth) {
+    /* Pure-GPR (0 FP, 0 NEON) R4 op emitter: result is 16B buffer pointer in X9 */
+    const seed_skel_node_t *n = &c->u->skel[node];
+    switch ((seed_op_t)n->op) {
+    case SEED_OP_R4_PACK: {
+        uint32_t e[4];
+        a64_collect_r4_pack_args(c->u, n->a, e);
+        uint32_t boff = a64_alloc_buf(c, 16U);
+        for (uint32_t k = 0U; k < 4U; ++k) {
+            if (e[k] > 0U) a64_emit_node(c, e[k], depth + 1U);
+            else a64_emit(c, a64_movz(X9, 0U, 0U));
+            a64_add_sp_off(c, X11, boff);
+            a64_emit(c, a64_str_w_off(X9, X11, k * 4U));
+        }
+        a64_add_sp_off(c, X9, boff);
+        return;
+    }
+    case SEED_OP_R4_ADD:
+    case SEED_OP_R4_XOR: {
+        uint32_t boff = a64_alloc_buf(c, 16U);
+        uint32_t blv = 0U;
+        if (a64_is_direct_r4_bvar(c, n->b, &blv)) {
+            a64_emit_node(c, n->a, depth + 1U);
+            a64_ldr_sp(c, X10, c->locals[blv].off);
+        } else {
+            a64_emit_node(c, n->a, depth + 1U);
+            uint32_t ta = a64_temp_push(c, X9);
+            a64_emit_node(c, n->b, depth + 1U);
+            a64_emit(c, a64_mov_reg(X10, X9));
+            a64_temp_pop(c, X9, ta);
+        }
+        a64_add_sp_off(c, X11, boff);
+        if (n->op == (uint8_t)SEED_OP_R4_ADD) {
+            for (uint32_t lane = 0U; lane < 4U; ++lane) {
+                a64_emit(c, a64_ldr_w_off(X12, X9, lane * 4U));
+                a64_emit(c, a64_ldr_w_off(X13, X10, lane * 4U));
+                a64_emit(c, a64_add_w_reg(X12, X12, X13));
+                a64_emit(c, a64_str_w_off(X12, X11, lane * 4U));
+            }
+        } else {
+            for (uint32_t q = 0U; q < 2U; ++q) {
+                a64_emit(c, a64_ldr_x_off(X12, X9, q * 8U));
+                a64_emit(c, a64_ldr_x_off(X13, X10, q * 8U));
+                a64_emit(c, a64_eor_reg(X12, X12, X13));
+                a64_emit(c, a64_str_x_off(X12, X11, q * 8U));
+            }
+        }
+        a64_emit(c, a64_mov_reg(X9, X11));
+        return;
+    }
+    case SEED_OP_R4_ROTL:
+    case SEED_OP_R4_ROTR: {
+        uint32_t boff = a64_alloc_buf(c, 16U);
+        uint64_t kv = UINT64_C(0);
+        if (a64_is_const_scalar(c, n->b, &kv)) {
+            uint32_t s = (uint32_t)(kv & UINT64_C(31));
+            a64_emit_node(c, n->a, depth + 1U);
+            a64_add_sp_off(c, X11, boff);
+            if (s == 0U) {
+                a64_copy_bytes(c, X11, X9, 16U);
+            } else {
+                uint32_t ror_imm = (n->op == (uint8_t)SEED_OP_R4_ROTL) ? (32U - s) : s;
+                for (uint32_t lane = 0U; lane < 4U; ++lane) {
+                    a64_emit(c, a64_ldr_w_off(X12, X9, lane * 4U));
+                    a64_emit(c, a64_ror_w_imm(X12, X12, ror_imm));
+                    a64_emit(c, a64_str_w_off(X12, X11, lane * 4U));
+                }
+            }
+            a64_emit(c, a64_mov_reg(X9, X11));
+            return;
+        }
+        a64_emit_node(c, n->a, depth + 1U);
+        uint32_t ta = a64_temp_push(c, X9);
+        a64_emit_node(c, n->b, depth + 1U);
+        a64_emit(c, a64_mov_reg(X10, X9));
+        a64_temp_pop(c, X9, ta);
+        if (n->op == (uint8_t)SEED_OP_R4_ROTL) a64_emit(c, a64_neg_w_reg(X10, X10));
+        a64_add_sp_off(c, X11, boff);
+        for (uint32_t lane = 0U; lane < 4U; ++lane) {
+            a64_emit(c, a64_ldr_w_off(X12, X9, lane * 4U));
+            a64_emit(c, a64_rorv_w_reg(X12, X12, X10));
+            a64_emit(c, a64_str_w_off(X12, X11, lane * 4U));
+        }
+        a64_emit(c, a64_mov_reg(X9, X11));
+        return;
+    }
+    case SEED_OP_R4_SHUF: {
+        uint32_t boff = a64_alloc_buf(c, 16U);
+        uint64_t kv = UINT64_C(0);
+        if (a64_is_const_scalar(c, n->b, &kv)) {
+            uint32_t rot = (uint32_t)(kv & UINT64_C(3));
+            a64_emit_node(c, n->a, depth + 1U);
+            a64_add_sp_off(c, X11, boff);
+            for (uint32_t i = 0U; i < 4U; ++i) {
+                uint32_t sl = (i + rot) & 3U;
+                a64_emit(c, a64_ldr_w_off(X12, X9, sl * 4U));
+                a64_emit(c, a64_str_w_off(X12, X11, i * 4U));
+            }
+            a64_emit(c, a64_mov_reg(X9, X11));
+            return;
+        }
+        a64_emit_node(c, n->a, depth + 1U);
+        uint32_t ta = a64_temp_push(c, X9);
+        a64_emit_node(c, n->b, depth + 1U);
+        a64_emit(c, a64_mov_reg(X10, X9));
+        a64_temp_pop(c, X9, ta);
+        a64_add_sp_off(c, X11, boff);
+        a64_emit_r4_shuf_dyn_mem(c, X11, X9, X10);
+        a64_emit(c, a64_mov_reg(X9, X11));
+        return;
+    }
+    case SEED_OP_R4_LOAD: {
+        uint32_t boff = a64_alloc_buf(c, 16U);
+        bool proved = ((n->flags & SEED_NODE_BOUNDS_PROVED) != 0U);
+        a64_emit_slice_addr_for_op(c, n->a, n->b, proved, depth);
+        a64_add_sp_off(c, X13, boff);
+        if (proved) {
+            a64_emit(c, a64_add_reg(X11, X11, X9));
+            a64_emit(c, a64_ldr_x_off(X12, X11, 0U));
+            a64_emit(c, a64_str_x_off(X12, X13, 0U));
+            a64_emit(c, a64_ldr_x_off(X12, X11, 8U));
+            a64_emit(c, a64_str_x_off(X12, X13, 8U));
+        } else {
+            a64_emit(c, a64_cmp_reg(X9, X10));
+            uint32_t p_oob1 = a64_add_patch(c, PATCH_BCOND, COND_HI, 0U);
+            a64_emit(c, a64_sub_reg(X12, X10, X9));
+            a64_emit(c, a64_cmp_imm12(X12, 16U));
+            uint32_t p_oob2 = a64_add_patch(c, PATCH_BCOND, COND_CC, 0U);
+            a64_emit(c, a64_add_reg(X11, X11, X9));
+            a64_emit(c, a64_ldr_x_off(X12, X11, 0U));
+            a64_emit(c, a64_str_x_off(X12, X13, 0U));
+            a64_emit(c, a64_ldr_x_off(X12, X11, 8U));
+            a64_emit(c, a64_str_x_off(X12, X13, 8U));
+            uint32_t p_end = a64_add_patch(c, PATCH_B, 0U, 0U);
+            a64_set_patch_target(c, p_oob1, c->fn_len);
+            a64_set_patch_target(c, p_oob2, c->fn_len);
+            a64_emit(c, a64_str_x_off(XZR, X13, 0U));
+            a64_emit(c, a64_str_x_off(XZR, X13, 8U));
+            a64_set_patch_target(c, p_end, c->fn_len);
+        }
+        a64_emit(c, a64_mov_reg(X9, X13));
+        return;
+    }
+    default:
+        a64_emit(c, a64_movz(X9, 0U, 0U));
+        return;
+    }
 }
 
 static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
@@ -909,12 +2129,7 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
         a64_emit(c, a64_movz(X9, n->a ? 1U : 0U, 0U));
         return;
     case SEED_OP_BVAR:
-        if (n->a < A64_MAX_LOCALS) {
-            a64_ldr_sp(c, X9, c->locals[n->a].off);
-        } else {
-            c->overflow = 1U;
-            a64_emit(c, a64_movz(X9, 0U, 0U));
-        }
+        a64_load_local_scalar(c, X9, n->a);
         return;
     case SEED_OP_BLOCK: {
         uint32_t stmts[256];
@@ -937,7 +2152,7 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
             a64_emit_node(c, n->b, depth + 1U);
             return;
         }
-        if (c->locals[lv].kind == 3U) {
+        if (!c->inline_active && c->locals[lv].kind == 3U) {
             /* Arena<N>: local slot already holds (data_ptr, size); zero-init backing buffer */
             uint32_t boff = c->locals[lv].data_off;
             uint32_t sz = c->locals[lv].size;
@@ -949,13 +2164,13 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
             a64_emit(c, a64_movz(X9, 0U, 0U));
             return;
         }
-        if (c->locals[lv].kind == 2U) {
+        if (!c->inline_active && c->locals[lv].kind == 2U) {
             a64_emit_slice_pair(c, n->b, depth + 1U);
             a64_str_sp(c, X9, c->locals[lv].off);
             a64_str_sp(c, X10, c->locals[lv].off + 8U);
             return;
         }
-        if (c->locals[lv].kind == 1U) {
+        if (!c->inline_active && c->locals[lv].kind == 1U) {
             a64_emit_node(c, n->b, depth + 1U); /* X9 = src struct ptr */
             a64_add_sp_off(c, X11, c->locals[lv].data_off);
             a64_copy_bytes(c, X11, X9, c->locals[lv].size);
@@ -963,8 +2178,27 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
             a64_emit(c, a64_mov_reg(X9, X11));
             return;
         }
+        if (!c->inline_active && c->locals[lv].kind == 4U) {
+            if (c->ring_vec != 0U) {
+                if (c->locals[lv].vreg != 0xFFU) {
+                    a64_emit_r4_into(c, n->b, (uint32_t)c->locals[lv].vreg, depth + 1U);
+                } else {
+                    a64_emit_r4_into(c, n->b, V24, depth + 1U);
+                    a64_add_sp_off(c, X11, c->locals[lv].data_off);
+                    a64_emit(c, a64_str_q(V24, X11));
+                    a64_str_sp(c, X11, c->locals[lv].off);
+                }
+            } else {
+                a64_emit_node(c, n->b, depth + 1U);
+                a64_add_sp_off(c, X11, c->locals[lv].data_off);
+                a64_copy_bytes(c, X11, X9, 16U);
+                a64_str_sp(c, X11, c->locals[lv].off);
+                a64_emit(c, a64_mov_reg(X9, X11));
+            }
+            return;
+        }
         a64_emit_node(c, n->b, depth + 1U);
-        a64_str_sp(c, X9, c->locals[lv].off);
+        a64_store_local_scalar(c, X9, lv);
         return;
     }
     case SEED_OP_ASSIGN:
@@ -974,18 +2208,48 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
                 c->overflow = 1U;
                 return;
             }
-            if (c->locals[lv].kind == 2U) {
+            if (!c->inline_active && c->locals[lv].kind == 2U) {
                 a64_emit_slice_pair(c, n->b, depth + 1U);
                 a64_str_sp(c, X9, c->locals[lv].off);
                 a64_str_sp(c, X10, c->locals[lv].off + 8U);
-            } else if (c->locals[lv].kind == 1U) {
+            } else if (!c->inline_active && c->locals[lv].kind == 1U) {
                 a64_emit_node(c, n->b, depth + 1U);
-                a64_add_sp_off(c, X11, c->locals[lv].data_off);
-                a64_copy_bytes(c, X11, X9, c->locals[lv].size);
-                a64_str_sp(c, X11, c->locals[lv].off);
+                if (c->locals[lv].is_alias != 0U) {
+                    a64_ldr_sp(c, X11, c->locals[lv].off);
+                    a64_copy_bytes(c, X11, X9, c->locals[lv].size);
+                } else {
+                    a64_add_sp_off(c, X11, c->locals[lv].data_off);
+                    a64_copy_bytes(c, X11, X9, c->locals[lv].size);
+                    a64_str_sp(c, X11, c->locals[lv].off);
+                }
+            } else if (!c->inline_active && c->locals[lv].kind == 4U) {
+                if (c->ring_vec != 0U) {
+                    if (c->locals[lv].vreg != 0xFFU) {
+                        a64_emit_r4_into(c, n->b, (uint32_t)c->locals[lv].vreg, depth + 1U);
+                    } else {
+                        a64_emit_r4_into(c, n->b, V24, depth + 1U);
+                        if (c->locals[lv].is_alias != 0U) {
+                            a64_ldr_sp(c, X11, c->locals[lv].off);
+                        } else {
+                            a64_add_sp_off(c, X11, c->locals[lv].data_off);
+                            a64_str_sp(c, X11, c->locals[lv].off);
+                        }
+                        a64_emit(c, a64_str_q(V24, X11));
+                    }
+                } else {
+                    a64_emit_node(c, n->b, depth + 1U);
+                    if (c->locals[lv].is_alias != 0U) {
+                        a64_ldr_sp(c, X11, c->locals[lv].off);
+                        a64_copy_bytes(c, X11, X9, 16U);
+                    } else {
+                        a64_add_sp_off(c, X11, c->locals[lv].data_off);
+                        a64_copy_bytes(c, X11, X9, 16U);
+                        a64_str_sp(c, X11, c->locals[lv].off);
+                    }
+                }
             } else {
                 a64_emit_node(c, n->b, depth + 1U);
-                a64_str_sp(c, X9, c->locals[lv].off);
+                a64_store_local_scalar(c, X9, lv);
             }
         }
         return;
@@ -1057,20 +2321,130 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
     case SEED_OP_LAND:
     case SEED_OP_LOR:
     case SEED_OP_MUX: {
-        a64_emit_node(c, n->a, depth + 1U);
-        uint32_t ta = a64_temp_push(c, X9);
-        a64_emit_node(c, n->b, depth + 1U);
-        a64_emit(c, a64_mov_reg(X10, X9));
-        a64_temp_pop(c, X9, ta);
-        /* LHS in X9, RHS in X10 */
+        bool lhs_const = false, rhs_const = false;
+        uint64_t lhs_val = UINT64_C(0), rhs_val = UINT64_C(0);
+        uint32_t lhs_off = 0U, rhs_off = 0U;
+        uint8_t lhs_reg = 0xFFU, rhs_reg = 0xFFU;
+        bool trivial_lhs = a64_is_trivial_scalar(c, n->a, &lhs_const, &lhs_val, &lhs_off, &lhs_reg);
+        bool trivial_rhs = a64_is_trivial_scalar(c, n->b, &rhs_const, &rhs_val, &rhs_off, &rhs_reg);
+        if (trivial_lhs && lhs_const && trivial_rhs && rhs_const) {
+            uint64_t fv = UINT64_C(0);
+            bool folded = true;
+            if (n->op == (uint8_t)SEED_OP_ADD || n->op == (uint8_t)SEED_OP_ADD_WRAP) fv = lhs_val + rhs_val;
+            else if (n->op == (uint8_t)SEED_OP_SUB || n->op == (uint8_t)SEED_OP_SUB_WRAP) fv = lhs_val - rhs_val;
+            else if (n->op == (uint8_t)SEED_OP_BAND) fv = lhs_val & rhs_val;
+            else if (n->op == (uint8_t)SEED_OP_BOR) fv = lhs_val | rhs_val;
+            else if (n->op == (uint8_t)SEED_OP_BXOR) fv = lhs_val ^ rhs_val;
+            else if (n->op == (uint8_t)SEED_OP_SHL) fv = lhs_val << (rhs_val & UINT64_C(63));
+            else if (n->op == (uint8_t)SEED_OP_SHR) fv = lhs_val >> (rhs_val & UINT64_C(63));
+            else folded = false;
+            if (folded) {
+                a64_load_imm64(c, X9, fv);
+                return;
+            }
+        }
+        uint32_t lhs_r = X9;
+        uint32_t rhs_r = X10;
+        if (trivial_rhs) {
+            if (trivial_lhs && !lhs_const && lhs_reg != 0xFFU) {
+                lhs_r = (uint32_t)lhs_reg;
+            } else {
+                a64_emit_node(c, n->a, depth + 1U);
+                lhs_r = X9;
+            }
+            /* Fast Path A: immediate encoding for hot ARM64 ops (all SMT-lifter supported) */
+            if (rhs_const) {
+                uint32_t imms = 0U;
+                if (n->op == (uint8_t)SEED_OP_BAND && a64_is_low_mask(rhs_val, &imms)) {
+                    a64_emit(c, a64_ubfm_mask(X9, lhs_r, imms));
+                    return;
+                }
+                if ((n->op == (uint8_t)SEED_OP_ADD || n->op == (uint8_t)SEED_OP_ADD_WRAP) &&
+                    rhs_val <= UINT64_C(4095)) {
+                    if (rhs_val != UINT64_C(0)) a64_emit(c, a64_add_imm12(X9, lhs_r, (uint32_t)rhs_val));
+                    else if (lhs_r != X9) a64_emit(c, a64_mov_reg(X9, lhs_r));
+                    return;
+                }
+                if ((n->op == (uint8_t)SEED_OP_SUB || n->op == (uint8_t)SEED_OP_SUB_WRAP) &&
+                    rhs_val <= UINT64_C(4095)) {
+                    if (rhs_val != UINT64_C(0)) a64_emit(c, a64_sub_imm12(X9, lhs_r, (uint32_t)rhs_val));
+                    else if (lhs_r != X9) a64_emit(c, a64_mov_reg(X9, lhs_r));
+                    return;
+                }
+                if (n->op == (uint8_t)SEED_OP_SHL) {
+                    uint32_t sh = (uint32_t)(rhs_val & UINT64_C(63));
+                    if (sh != 0U) a64_emit(c, a64_lsl_imm(X9, lhs_r, sh));
+                    else if (lhs_r != X9) a64_emit(c, a64_mov_reg(X9, lhs_r));
+                    return;
+                }
+                if (n->op == (uint8_t)SEED_OP_SHR) {
+                    uint32_t sh = (uint32_t)(rhs_val & UINT64_C(63));
+                    if (sh != 0U) a64_emit(c, a64_lsr_imm(X9, lhs_r, sh));
+                    else if (lhs_r != X9) a64_emit(c, a64_mov_reg(X9, lhs_r));
+                    return;
+                }
+                if (n->op == (uint8_t)SEED_OP_ASHR) {
+                    uint32_t sh = (uint32_t)(rhs_val & UINT64_C(63));
+                    if (sh != 0U) a64_emit(c, a64_asr_imm(X9, lhs_r, sh));
+                    else if (lhs_r != X9) a64_emit(c, a64_mov_reg(X9, lhs_r));
+                    return;
+                }
+                if (rhs_val <= UINT64_C(4095) &&
+                    (n->op == (uint8_t)SEED_OP_CMP_EQ || n->op == (uint8_t)SEED_OP_CMP_NE ||
+                     n->op == (uint8_t)SEED_OP_CMP_LT || n->op == (uint8_t)SEED_OP_CMP_LE ||
+                     n->op == (uint8_t)SEED_OP_CMP_GT || n->op == (uint8_t)SEED_OP_CMP_GE)) {
+                    a64_emit(c, a64_cmp_imm12(lhs_r, (uint32_t)rhs_val));
+                    uint32_t cc = COND_EQ;
+                    if (n->op == (uint8_t)SEED_OP_CMP_NE) cc = COND_NE;
+                    else if (n->op == (uint8_t)SEED_OP_CMP_LT) cc = (n->flags & SEED_CMP_UNSIGNED) ? COND_CC : COND_LT;
+                    else if (n->op == (uint8_t)SEED_OP_CMP_LE) cc = (n->flags & SEED_CMP_UNSIGNED) ? COND_LS : COND_LE;
+                    else if (n->op == (uint8_t)SEED_OP_CMP_GT) cc = (n->flags & SEED_CMP_UNSIGNED) ? COND_HI : COND_GT;
+                    else if (n->op == (uint8_t)SEED_OP_CMP_GE) cc = (n->flags & SEED_CMP_UNSIGNED) ? COND_CS : COND_GE;
+                    a64_emit(c, a64_cset(X9, cc));
+                    return;
+                }
+            }
+            if (!rhs_const && rhs_reg != 0xFFU && n->op != (uint8_t)SEED_OP_ROTL) {
+                rhs_r = (uint32_t)rhs_reg;
+            } else {
+                a64_load_trivial(c, X10, rhs_const, rhs_val, rhs_off, rhs_reg);
+                rhs_r = X10;
+            }
+        } else if (a64_is_simple_alu_expr(c, n->b) &&
+                   n->op != (uint8_t)SEED_OP_ADD_SAT && n->op != (uint8_t)SEED_OP_SUB_SAT &&
+                   n->op != (uint8_t)SEED_OP_SYM_SHR && n->op != (uint8_t)SEED_OP_ROTL &&
+                   n->op != (uint8_t)SEED_OP_LAND && n->op != (uint8_t)SEED_OP_LOR &&
+                   n->op != (uint8_t)SEED_OP_MUX) {
+            /* Zero-spill fast path: n->b only uses X9/X10, preserving X11 */
+            if (trivial_lhs && !lhs_const && lhs_reg != 0xFFU) {
+                lhs_r = (uint32_t)lhs_reg;
+            } else {
+                a64_emit_node(c, n->a, depth + 1U);
+                a64_emit(c, a64_mov_reg(X11, X9));
+                lhs_r = X11;
+            }
+            a64_emit_node(c, n->b, depth + 1U);
+            rhs_r = X9;
+        } else {
+            a64_emit_node(c, n->a, depth + 1U);
+            uint32_t ta = a64_temp_push(c, X9);
+            a64_emit_node(c, n->b, depth + 1U);
+            a64_emit(c, a64_mov_reg(X10, X9));
+            a64_temp_pop(c, X9, ta);
+            lhs_r = X9;
+            rhs_r = X10;
+        }
+        /* LHS in lhs_r, RHS in rhs_r; output always in X9 */
         switch ((seed_op_t)n->op) {
         case SEED_OP_ADD:
-        case SEED_OP_ADD_WRAP: a64_emit(c, a64_add_reg(X9, X9, X10)); return;
+        case SEED_OP_ADD_WRAP: a64_emit(c, a64_add_reg(X9, lhs_r, rhs_r)); return;
         case SEED_OP_SUB:
-        case SEED_OP_SUB_WRAP: a64_emit(c, a64_sub_reg(X9, X9, X10)); return;
+        case SEED_OP_SUB_WRAP: a64_emit(c, a64_sub_reg(X9, lhs_r, rhs_r)); return;
         case SEED_OP_MUL:
-        case SEED_OP_MUL_WRAP: a64_emit(c, a64_mul_reg(X9, X9, X10)); return;
+        case SEED_OP_MUL_WRAP: a64_emit(c, a64_mul_reg(X9, lhs_r, rhs_r)); return;
         case SEED_OP_ADD_SAT:
+            if (lhs_r != X9) a64_emit(c, a64_mov_reg(X9, lhs_r));
+            if (rhs_r != X10) a64_emit(c, a64_mov_reg(X10, rhs_r));
             a64_emit(c, a64_adds_reg(X11, X9, X10));
             a64_emit(c, a64_asr_imm(X12, X9, 63U));
             a64_load_imm64(c, X13, UINT64_C(0x7FFFFFFFFFFFFFFF));
@@ -1078,25 +2452,30 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
             a64_emit(c, a64_csel(X9, X12, X11, COND_VS));
             return;
         case SEED_OP_SUB_SAT:
+            if (lhs_r != X9) a64_emit(c, a64_mov_reg(X9, lhs_r));
+            if (rhs_r != X10) a64_emit(c, a64_mov_reg(X10, rhs_r));
             a64_emit(c, a64_subs_reg(X11, X9, X10));
             a64_emit(c, a64_asr_imm(X12, X9, 63U));
             a64_load_imm64(c, X13, UINT64_C(0x7FFFFFFFFFFFFFFF));
             a64_emit(c, a64_eor_reg(X12, X12, X13));
             a64_emit(c, a64_csel(X9, X12, X11, COND_VS));
             return;
-        case SEED_OP_BAND: a64_emit(c, a64_and_reg(X9, X9, X10)); return;
-        case SEED_OP_BOR:  a64_emit(c, a64_orr_reg(X9, X9, X10)); return;
-        case SEED_OP_BXOR: a64_emit(c, a64_eor_reg(X9, X9, X10)); return;
-        case SEED_OP_SHL:  a64_emit(c, a64_lslv_reg(X9, X9, X10)); return;
-        case SEED_OP_SHR:  a64_emit(c, a64_lsrv_reg(X9, X9, X10)); return;
-        case SEED_OP_ASHR: a64_emit(c, a64_asrv_reg(X9, X9, X10)); return;
-        case SEED_OP_ROTR: a64_emit(c, a64_rorv_reg(X9, X9, X10)); return;
+        case SEED_OP_BAND: a64_emit(c, a64_and_reg(X9, lhs_r, rhs_r)); return;
+        case SEED_OP_BOR:  a64_emit(c, a64_orr_reg(X9, lhs_r, rhs_r)); return;
+        case SEED_OP_BXOR: a64_emit(c, a64_eor_reg(X9, lhs_r, rhs_r)); return;
+        case SEED_OP_SHL:  a64_emit(c, a64_lslv_reg(X9, lhs_r, rhs_r)); return;
+        case SEED_OP_SHR:  a64_emit(c, a64_lsrv_reg(X9, lhs_r, rhs_r)); return;
+        case SEED_OP_ASHR: a64_emit(c, a64_asrv_reg(X9, lhs_r, rhs_r)); return;
+        case SEED_OP_ROTR: a64_emit(c, a64_rorv_reg(X9, lhs_r, rhs_r)); return;
         case SEED_OP_ROTL:
+            if (rhs_r != X10) a64_emit(c, a64_mov_reg(X10, rhs_r));
             a64_emit(c, a64_neg_reg(X10, X10));
-            a64_emit(c, a64_rorv_reg(X9, X9, X10));
+            a64_emit(c, a64_rorv_reg(X9, lhs_r, X10));
             return;
         case SEED_OP_SYM_SHR:
             /* Branchless round-half-away-from-zero matching ip_sym_shr_i64 */
+            if (lhs_r != X9) a64_emit(c, a64_mov_reg(X9, lhs_r));
+            if (rhs_r != X10) a64_emit(c, a64_mov_reg(X10, rhs_r));
             a64_emit(c, a64_movz(X11, 63U, 0U));
             a64_emit(c, a64_and_reg(X10, X10, X11));     /* s = k & 63 */
             a64_emit(c, a64_cmp_imm12(X9, 0U));
@@ -1112,44 +2491,44 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
             a64_emit(c, a64_cneg(X9, X12, COND_MI));
             return;
         case SEED_OP_CMP_EQ:
-            a64_emit(c, a64_cmp_reg(X9, X10));
+            a64_emit(c, a64_cmp_reg(lhs_r, rhs_r));
             a64_emit(c, a64_cset(X9, COND_EQ));
             return;
         case SEED_OP_CMP_NE:
-            a64_emit(c, a64_cmp_reg(X9, X10));
+            a64_emit(c, a64_cmp_reg(lhs_r, rhs_r));
             a64_emit(c, a64_cset(X9, COND_NE));
             return;
         case SEED_OP_CMP_LT:
-            a64_emit(c, a64_cmp_reg(X9, X10));
+            a64_emit(c, a64_cmp_reg(lhs_r, rhs_r));
             a64_emit(c, a64_cset(X9, (n->flags & SEED_CMP_UNSIGNED) ? COND_CC : COND_LT));
             return;
         case SEED_OP_CMP_LE:
-            a64_emit(c, a64_cmp_reg(X9, X10));
+            a64_emit(c, a64_cmp_reg(lhs_r, rhs_r));
             a64_emit(c, a64_cset(X9, (n->flags & SEED_CMP_UNSIGNED) ? COND_LS : COND_LE));
             return;
         case SEED_OP_CMP_GT:
-            a64_emit(c, a64_cmp_reg(X9, X10));
+            a64_emit(c, a64_cmp_reg(lhs_r, rhs_r));
             a64_emit(c, a64_cset(X9, (n->flags & SEED_CMP_UNSIGNED) ? COND_HI : COND_GT));
             return;
         case SEED_OP_CMP_GE:
-            a64_emit(c, a64_cmp_reg(X9, X10));
+            a64_emit(c, a64_cmp_reg(lhs_r, rhs_r));
             a64_emit(c, a64_cset(X9, (n->flags & SEED_CMP_UNSIGNED) ? COND_CS : COND_GE));
             return;
         case SEED_OP_LAND:
-            a64_emit(c, a64_cmp_imm12(X9, 0U));
+            a64_emit(c, a64_cmp_imm12(lhs_r, 0U));
             a64_emit(c, a64_cset(X9, COND_NE));
-            a64_emit(c, a64_cmp_imm12(X10, 0U));
+            a64_emit(c, a64_cmp_imm12(rhs_r, 0U));
             a64_emit(c, a64_cset(X10, COND_NE));
             a64_emit(c, a64_and_reg(X9, X9, X10));
             return;
         case SEED_OP_LOR:
-            a64_emit(c, a64_orr_reg(X9, X9, X10));
+            a64_emit(c, a64_orr_reg(X9, lhs_r, rhs_r));
             a64_emit(c, a64_cmp_imm12(X9, 0U));
             a64_emit(c, a64_cset(X9, COND_NE));
             return;
         case SEED_OP_MUX:
-            a64_emit(c, a64_cmp_imm12(X9, 0U));
-            a64_emit(c, a64_csel(X9, X10, XZR, COND_NE));
+            a64_emit(c, a64_cmp_imm12(lhs_r, 0U));
+            a64_emit(c, a64_csel(X9, rhs_r, XZR, COND_NE));
             return;
         default:
             return;
@@ -1193,6 +2572,22 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
     }
     case SEED_OP_SELECT: {
         /* ALWAYS branchless cmp + csel (guarantees Secret<T> CT by construction!) */
+        bool bc = false, cc = false;
+        uint64_t bv = UINT64_C(0), cv = UINT64_C(0);
+        uint32_t bo = 0U, co = 0U;
+        uint8_t br = 0xFFU, cr = 0xFFU;
+        if (a64_is_trivial_scalar(c, n->b, &bc, &bv, &bo, &br) &&
+            a64_is_trivial_scalar(c, n->c, &cc, &cv, &co, &cr)) {
+            a64_emit_node(c, n->a, depth + 1U);
+            uint32_t b_r = X10, c_r = X11;
+            if (!bc && br != 0xFFU) b_r = (uint32_t)br;
+            else a64_load_trivial(c, X10, bc, bv, bo, br);
+            if (!cc && cr != 0xFFU) c_r = (uint32_t)cr;
+            else a64_load_trivial(c, X11, cc, cv, co, cr);
+            a64_emit(c, a64_cmp_imm12(X9, 0U));
+            a64_emit(c, a64_csel(X9, b_r, c_r, COND_NE));
+            return;
+        }
         a64_emit_node(c, n->a, depth + 1U);
         uint32_t tc = a64_temp_push(c, X9);
         a64_emit_node(c, n->b, depth + 1U);
@@ -1286,7 +2681,7 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
         for (uint32_t i = 0U; i < ep_cnt; ++i) {
             a64_set_patch_target(c, end_patches[i], c->fn_len);
         }
-        if (c->temp_top >= 8U) c->temp_top -= 8U;
+        if (c->temp_top >= c->temp_base + 8U) c->temp_top -= 8U;
         return;
     }
     case SEED_OP_STEP: {
@@ -1298,6 +2693,7 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
             return;
         }
         bool has_lim = ((n->flags & 1U) != 0U && n->slot_idx > 0U);
+        bool imm_lim = (!has_lim && max_n <= 4095U);
         uint32_t where_expr = 0U;
         uint32_t body_node = n->b;
         if ((n->flags & 2U) != 0U && n->b > 0U && n->b < c->u->skel_count &&
@@ -1305,21 +2701,29 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
             where_expr = c->u->skel[n->b].a;
             body_node = c->u->skel[n->b].b;
         }
-        a64_load_imm64(c, X9, (uint64_t)max_n);
-        uint32_t tlim = a64_temp_push(c, X9);
-        if (has_lim) {
-            a64_emit_node(c, n->slot_idx, depth + 1U);
-            a64_ldr_sp(c, X10, tlim);
-            a64_emit(c, a64_cmp_reg(X9, X10));
-            a64_emit(c, a64_csel(X9, X9, X10, COND_CC));
-            a64_str_sp(c, X9, tlim);
+        uint32_t tlim = 0U;
+        if (!imm_lim) {
+            a64_load_imm64(c, X9, (uint64_t)max_n);
+            tlim = a64_temp_push(c, X9);
+            if (has_lim) {
+                a64_emit_node(c, n->slot_idx, depth + 1U);
+                a64_ldr_sp(c, X10, tlim);
+                a64_emit(c, a64_cmp_reg(X9, X10));
+                a64_emit(c, a64_csel(X9, X9, X10, COND_CC));
+                a64_str_sp(c, X9, tlim);
+            }
         }
-        a64_emit(c, a64_movz(X9, 0U, 0U));
-        if (lv < A64_MAX_LOCALS) a64_str_sp(c, X9, c->locals[lv].off);
+        a64_store_local_scalar(c, XZR, lv);
         uint32_t hdr = c->fn_len;
-        if (lv < A64_MAX_LOCALS) a64_ldr_sp(c, X9, c->locals[lv].off);
-        a64_ldr_sp(c, X10, tlim);
-        a64_emit(c, a64_cmp_reg(X9, X10));
+        uint32_t cnt_r = (c->locals[lv].kind == 0U && c->locals[lv].reg != 0xFFU)
+                             ? (uint32_t)c->locals[lv].reg : X9;
+        if (cnt_r == X9) a64_ldr_sp(c, X9, c->locals[lv].off);
+        if (imm_lim) {
+            a64_emit(c, a64_cmp_imm12(cnt_r, max_n));
+        } else {
+            a64_ldr_sp(c, X10, tlim);
+            a64_emit(c, a64_cmp_reg(cnt_r, X10));
+        }
         uint32_t p_exit = a64_add_patch(c, PATCH_BCOND, COND_CS, 0U);
         uint32_t p_wexit = 0U;
         if (where_expr > 0U) {
@@ -1327,7 +2731,9 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
             p_wexit = a64_add_patch(c, PATCH_CBZ, (uint8_t)X9, 0U);
         }
         a64_emit_node(c, body_node, depth + 1U);
-        if (lv < A64_MAX_LOCALS) {
+        if (cnt_r != X9) {
+            a64_emit(c, a64_add_imm12(cnt_r, cnt_r, 1U));
+        } else {
             a64_ldr_sp(c, X9, c->locals[lv].off);
             a64_emit(c, a64_add_imm12(X9, X9, 1U));
             a64_str_sp(c, X9, c->locals[lv].off);
@@ -1335,7 +2741,7 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
         (void)a64_add_patch(c, PATCH_B, 0U, hdr);
         a64_set_patch_target(c, p_exit, c->fn_len);
         if (where_expr > 0U) a64_set_patch_target(c, p_wexit, c->fn_len);
-        if (c->temp_top >= 8U) c->temp_top -= 8U;
+        if (!imm_lim && c->temp_top >= c->temp_base + 8U) c->temp_top -= 8U;
         a64_emit(c, a64_movz(X9, 0U, 0U));
         return;
     }
@@ -1376,7 +2782,9 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
             if (a64_find_field(c->u, ti, arg->c, &foff, &fsz) && fsz <= 8U) {
                 a64_emit_node(c, arg->a, depth + 1U);
                 a64_ldr_sp(c, X11, tptr);
-                if (foff > 0U) {
+                if (foff > 0U && foff <= 4095U) {
+                    a64_emit(c, a64_add_imm12(X11, X11, foff));
+                } else if (foff > 0U) {
                     a64_load_imm64(c, X12, (uint64_t)foff);
                     a64_emit(c, a64_add_reg(X11, X11, X12));
                 }
@@ -1400,7 +2808,9 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
             return;
         }
         a64_emit_node(c, n->a, depth + 1U); /* ptr in X9 */
-        if (foff > 0U) {
+        if (foff > 0U && foff <= 4095U) {
+            a64_emit(c, a64_add_imm12(X9, X9, foff));
+        } else if (foff > 0U) {
             a64_load_imm64(c, X10, (uint64_t)foff);
             a64_emit(c, a64_add_reg(X9, X9, X10));
         }
@@ -1416,7 +2826,9 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
                 a64_find_field(c->u, c->locals[lv].type_idx, n->b, &foff, &fsz)) {
                 a64_emit_node(c, n->c, depth + 1U);
                 a64_ldr_sp(c, X11, c->locals[lv].off);
-                if (foff > 0U) {
+                if (foff > 0U && foff <= 4095U) {
+                    a64_emit(c, a64_add_imm12(X11, X11, foff));
+                } else if (foff > 0U) {
                     a64_load_imm64(c, X12, (uint64_t)foff);
                     a64_emit(c, a64_add_reg(X11, X11, X12));
                 }
@@ -1499,12 +2911,13 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
     case SEED_OP_SLICE_LOAD_U32:
     case SEED_OP_SLICE_LOAD_U64: {
         uint32_t sz = (n->op == (uint8_t)SEED_OP_SLICE_LOAD_U32) ? 4U : 8U;
-        a64_emit_slice_pair(c, n->a, depth + 1U);
-        uint32_t tp = a64_temp_push(c, X9);
-        uint32_t tl = a64_temp_push(c, X10);
-        a64_emit_node(c, n->b, depth + 1U); /* off in X9 */
-        a64_temp_pop(c, X10, tl);           /* len */
-        a64_temp_pop(c, X11, tp);           /* ptr */
+        bool proved = ((n->flags & SEED_NODE_BOUNDS_PROVED) != 0U);
+        a64_emit_slice_addr_for_op(c, n->a, n->b, proved, depth);
+        if (proved) {
+            a64_emit(c, a64_add_reg(X11, X11, X9));
+            a64_ldr_size(c, X9, X11, sz);
+            return;
+        }
         /* Overflow-safe bounds check: off > len || (len - off) < sz */
         a64_emit(c, a64_cmp_reg(X9, X10));
         uint32_t p_oob1 = a64_add_patch(c, PATCH_BCOND, COND_HI, 0U);
@@ -1520,26 +2933,56 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
         a64_set_patch_target(c, p_end, c->fn_len);
         return;
     }
-    case SEED_OP_SLICE_STORE_U32: {
-        a64_emit_slice_pair(c, n->a, depth + 1U);
-        uint32_t tp = a64_temp_push(c, X9);
-        uint32_t tl = a64_temp_push(c, X10);
-        a64_emit_node(c, n->b, depth + 1U);
-        uint32_t to = a64_temp_push(c, X9);
-        a64_emit_node(c, n->c, depth + 1U);
-        a64_emit(c, a64_mov_reg(X13, X9)); /* val */
-        a64_temp_pop(c, X12, to);          /* off */
-        a64_temp_pop(c, X10, tl);          /* len */
-        a64_temp_pop(c, X11, tp);          /* ptr */
-        /* Overflow-safe bounds check: off > len || (len - off) < 4 */
+    case SEED_OP_SLICE_STORE_U32:
+    case SEED_OP_SLICE_STORE_U64: {
+        uint32_t w = (n->op == (uint8_t)SEED_OP_SLICE_STORE_U64) ? 8U : 4U;
+        bool proved = ((n->flags & SEED_NODE_BOUNDS_PROVED) != 0U);
+        uint32_t slv = 0U;
+        if (a64_is_direct_slice_bvar(c, n->a, &slv)) {
+            bool vc = false;
+            uint64_t vv = UINT64_C(0);
+            uint32_t vo = 0U;
+            uint8_t vr = 0xFFU;
+            if (a64_is_trivial_scalar(c, n->c, &vc, &vv, &vo, &vr)) {
+                a64_emit_node(c, n->b, depth + 1U);
+                a64_emit(c, a64_mov_reg(X12, X9));
+                a64_load_trivial(c, X13, vc, vv, vo, vr);
+            } else {
+                a64_emit_node(c, n->b, depth + 1U);
+                uint32_t to = a64_temp_push(c, X9);
+                a64_emit_node(c, n->c, depth + 1U);
+                a64_emit(c, a64_mov_reg(X13, X9));
+                a64_temp_pop(c, X12, to);
+            }
+            if (proved) a64_load_direct_slice_ptr(c, slv, X11);
+            else a64_load_direct_slice(c, slv, X11, X10);
+        } else {
+            a64_emit_slice_pair(c, n->a, depth + 1U);
+            uint32_t tp = a64_temp_push(c, X9);
+            uint32_t tl = proved ? 0U : a64_temp_push(c, X10);
+            a64_emit_node(c, n->b, depth + 1U);
+            uint32_t to = a64_temp_push(c, X9);
+            a64_emit_node(c, n->c, depth + 1U);
+            a64_emit(c, a64_mov_reg(X13, X9)); /* val */
+            a64_temp_pop(c, X12, to);          /* off */
+            if (!proved) a64_temp_pop(c, X10, tl); /* len */
+            a64_temp_pop(c, X11, tp);          /* ptr */
+        }
+        if (proved) {
+            a64_emit(c, a64_add_reg(X11, X11, X12));
+            a64_str_size(c, X13, X11, w);
+            a64_emit(c, a64_movz(X9, w, 0U));
+            return;
+        }
+        /* Overflow-safe bounds check: off > len || (len - off) < w */
         a64_emit(c, a64_cmp_reg(X12, X10));
         uint32_t p_oob1 = a64_add_patch(c, PATCH_BCOND, COND_HI, 0U);
         a64_emit(c, a64_sub_reg(X14, X10, X12));
-        a64_emit(c, a64_cmp_imm12(X14, 4U));
+        a64_emit(c, a64_cmp_imm12(X14, w));
         uint32_t p_oob2 = a64_add_patch(c, PATCH_BCOND, COND_CC, 0U);
         a64_emit(c, a64_add_reg(X11, X11, X12));
-        a64_str_size(c, X13, X11, 4U);
-        a64_emit(c, a64_movz(X9, 4U, 0U));
+        a64_str_size(c, X13, X11, w);
+        a64_emit(c, a64_movz(X9, w, 0U));
         uint32_t p_end = a64_add_patch(c, PATCH_B, 0U, 0U);
         a64_set_patch_target(c, p_oob1, c->fn_len);
         a64_set_patch_target(c, p_oob2, c->fn_len);
@@ -1551,12 +2994,17 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
         uint8_t et = (uint8_t)SEED_TY_U8;
         (void)a64_expr_is_slice(c, n->a, &et);
         uint32_t esz = a64_elem_bytes(et);
-        a64_emit_slice_pair(c, n->a, depth + 1U);
-        uint32_t tp = a64_temp_push(c, X9);
-        uint32_t tl = a64_temp_push(c, X10);
-        a64_emit_node(c, n->b, depth + 1U);
-        a64_temp_pop(c, X10, tl);
-        a64_temp_pop(c, X11, tp);
+        bool proved = ((n->flags & SEED_NODE_BOUNDS_PROVED) != 0U);
+        a64_emit_slice_addr_for_op(c, n->a, n->b, proved, depth);
+        if (proved) {
+            if (esz > 1U) {
+                uint32_t sh = (esz == 2U) ? 1U : ((esz == 4U) ? 2U : 3U);
+                a64_emit(c, a64_lsl_imm(X9, X9, sh));
+            }
+            a64_emit(c, a64_add_reg(X11, X11, X9));
+            a64_ldr_size(c, X9, X11, esz);
+            return;
+        }
         a64_emit(c, a64_cmp_reg(X9, X10));
         uint32_t p_oob = a64_add_patch(c, PATCH_BCOND, COND_CS, 0U);
         if (esz > 1U) {
@@ -1575,16 +3023,48 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
         uint8_t et = (uint8_t)SEED_TY_U8;
         (void)a64_expr_is_slice(c, n->a, &et);
         uint32_t esz = a64_elem_bytes(et);
-        a64_emit_slice_pair(c, n->a, depth + 1U);
-        uint32_t tp = a64_temp_push(c, X9);
-        uint32_t tl = a64_temp_push(c, X10);
-        a64_emit_node(c, n->b, depth + 1U);
-        uint32_t ti = a64_temp_push(c, X9);
-        a64_emit_node(c, n->c, depth + 1U);
-        a64_emit(c, a64_mov_reg(X13, X9));
-        a64_temp_pop(c, X12, ti);
-        a64_temp_pop(c, X10, tl);
-        a64_temp_pop(c, X11, tp);
+        bool proved = ((n->flags & SEED_NODE_BOUNDS_PROVED) != 0U);
+        uint32_t slv = 0U;
+        if (a64_is_direct_slice_bvar(c, n->a, &slv)) {
+            bool vc = false;
+            uint64_t vv = UINT64_C(0);
+            uint32_t vo = 0U;
+            uint8_t vr = 0xFFU;
+            if (a64_is_trivial_scalar(c, n->c, &vc, &vv, &vo, &vr)) {
+                a64_emit_node(c, n->b, depth + 1U);
+                a64_emit(c, a64_mov_reg(X12, X9));
+                a64_load_trivial(c, X13, vc, vv, vo, vr);
+            } else {
+                a64_emit_node(c, n->b, depth + 1U);
+                uint32_t ti = a64_temp_push(c, X9);
+                a64_emit_node(c, n->c, depth + 1U);
+                a64_emit(c, a64_mov_reg(X13, X9));
+                a64_temp_pop(c, X12, ti);
+            }
+            if (proved) a64_load_direct_slice_ptr(c, slv, X11);
+            else a64_load_direct_slice(c, slv, X11, X10);
+        } else {
+            a64_emit_slice_pair(c, n->a, depth + 1U);
+            uint32_t tp = a64_temp_push(c, X9);
+            uint32_t tl = proved ? 0U : a64_temp_push(c, X10);
+            a64_emit_node(c, n->b, depth + 1U);
+            uint32_t ti = a64_temp_push(c, X9);
+            a64_emit_node(c, n->c, depth + 1U);
+            a64_emit(c, a64_mov_reg(X13, X9));
+            a64_temp_pop(c, X12, ti);
+            if (!proved) a64_temp_pop(c, X10, tl);
+            a64_temp_pop(c, X11, tp);
+        }
+        if (proved) {
+            if (esz > 1U) {
+                uint32_t sh = (esz == 2U) ? 1U : ((esz == 4U) ? 2U : 3U);
+                a64_emit(c, a64_lsl_imm(X12, X12, sh));
+            }
+            a64_emit(c, a64_add_reg(X11, X11, X12));
+            a64_str_size(c, X13, X11, esz);
+            a64_emit(c, a64_movz(X9, 0U, 0U));
+            return;
+        }
         a64_emit(c, a64_cmp_reg(X12, X10));
         uint32_t p_oob = a64_add_patch(c, PATCH_BCOND, COND_CS, 0U);
         if (esz > 1U) {
@@ -1595,6 +3075,164 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
         a64_str_size(c, X13, X11, esz);
         a64_set_patch_target(c, p_oob, c->fn_len);
         a64_emit(c, a64_movz(X9, 0U, 0U));
+        return;
+    }
+    case SEED_OP_R4_PACK:
+    case SEED_OP_R4_ADD:
+    case SEED_OP_R4_XOR:
+    case SEED_OP_R4_ROTL:
+    case SEED_OP_R4_ROTR:
+    case SEED_OP_R4_SHUF:
+    case SEED_OP_R4_LOAD:
+        if (c->ring_vec != 0U) a64_emit_r4_into(c, node, V24, depth);
+        else a64_emit_r4_gpr_op(c, node, depth);
+        return;
+    case SEED_OP_R4_LANE: {
+        uint64_t kv = UINT64_C(0);
+        if (c->ring_vec != 0U) {
+            if (a64_is_const_scalar(c, n->b, &kv)) {
+                uint32_t lane = (uint32_t)(kv & UINT64_C(3));
+                uint32_t ra = 0U;
+                if (a64_try_r4_vreg(c, n->a, &ra)) {
+                    a64_emit(c, a64_vumov_w_s(X9, ra, lane));
+                } else {
+                    a64_emit_r4_into(c, n->a, V24, depth + 1U);
+                    a64_emit(c, a64_vumov_w_s(X9, V24, lane));
+                }
+                return;
+            }
+            a64_emit_r4_into(c, n->a, V24, depth + 1U);
+            uint32_t tv = a64_vtemp_push(c, V24);
+            a64_emit_node(c, n->b, depth + 1U);
+            a64_add_sp_off(c, X11, tv);
+            a64_emit(c, a64_ubfm_mask(X9, X9, 1U));
+            a64_emit(c, a64_lsl_imm(X9, X9, 2U));
+            a64_emit(c, a64_add_reg(X11, X11, X9));
+            a64_ldr_size(c, X9, X11, 4U);
+            a64_vtemp_free(c);
+            return;
+        }
+        if (a64_is_const_scalar(c, n->b, &kv)) {
+            uint32_t lane = (uint32_t)(kv & UINT64_C(3));
+            a64_emit_node(c, n->a, depth + 1U);
+            a64_emit(c, a64_ldr_w_off(X9, X9, lane * 4U));
+            return;
+        }
+        a64_emit_node(c, n->a, depth + 1U);
+        uint32_t tp = a64_temp_push(c, X9);
+        a64_emit_node(c, n->b, depth + 1U);
+        a64_temp_pop(c, X11, tp);
+        a64_emit(c, a64_ubfm_mask(X9, X9, 1U));
+        a64_emit(c, a64_lsl_imm(X9, X9, 2U));
+        a64_emit(c, a64_add_reg(X11, X11, X9));
+        a64_ldr_size(c, X9, X11, 4U);
+        return;
+    }
+    case SEED_OP_R4_STORE: {
+        bool proved = ((n->flags & SEED_NODE_BOUNDS_PROVED) != 0U);
+        uint32_t slv = 0U;
+        if (c->ring_vec != 0U) {
+            uint32_t rv = V24;
+            uint32_t reg_v = 0U;
+            if (a64_is_direct_slice_bvar(c, n->a, &slv)) {
+                if (a64_try_r4_vreg(c, n->c, &reg_v)) {
+                    a64_emit_node(c, n->b, depth + 1U);
+                    a64_emit(c, a64_mov_reg(X12, X9));
+                    rv = reg_v;
+                } else {
+                    a64_emit_node(c, n->b, depth + 1U);
+                    uint32_t to = a64_temp_push(c, X9);
+                    a64_emit_r4_into(c, n->c, V24, depth + 1U);
+                    a64_temp_pop(c, X12, to);
+                    rv = V24;
+                }
+                if (proved) a64_load_direct_slice_ptr(c, slv, X11);
+                else a64_load_direct_slice(c, slv, X11, X10);
+            } else {
+                a64_emit_slice_pair(c, n->a, depth + 1U);
+                uint32_t tp = a64_temp_push(c, X9);
+                uint32_t tl = proved ? 0U : a64_temp_push(c, X10);
+                a64_emit_node(c, n->b, depth + 1U);
+                uint32_t to = a64_temp_push(c, X9);
+                a64_emit_r4_into(c, n->c, V24, depth + 1U);
+                a64_temp_pop(c, X12, to);
+                if (!proved) a64_temp_pop(c, X10, tl);
+                a64_temp_pop(c, X11, tp);
+                rv = V24;
+            }
+            if (proved) {
+                a64_emit(c, a64_add_reg(X11, X11, X12));
+                a64_emit(c, a64_str_q(rv, X11));
+                a64_emit(c, a64_movz(X9, 16U, 0U));
+                return;
+            }
+            a64_emit(c, a64_cmp_reg(X12, X10));
+            uint32_t p_oob1 = a64_add_patch(c, PATCH_BCOND, COND_HI, 0U);
+            a64_emit(c, a64_sub_reg(X14, X10, X12));
+            a64_emit(c, a64_cmp_imm12(X14, 16U));
+            uint32_t p_oob2 = a64_add_patch(c, PATCH_BCOND, COND_CC, 0U);
+            a64_emit(c, a64_add_reg(X11, X11, X12));
+            a64_emit(c, a64_str_q(rv, X11));
+            a64_emit(c, a64_movz(X9, 16U, 0U));
+            uint32_t p_end = a64_add_patch(c, PATCH_B, 0U, 0U);
+            a64_set_patch_target(c, p_oob1, c->fn_len);
+            a64_set_patch_target(c, p_oob2, c->fn_len);
+            a64_emit(c, a64_movz(X9, 0U, 0U));
+            a64_set_patch_target(c, p_end, c->fn_len);
+            return;
+        }
+        if (a64_is_direct_slice_bvar(c, n->a, &slv)) {
+            uint32_t rlv = 0U;
+            if (a64_is_direct_r4_bvar(c, n->c, &rlv)) {
+                a64_emit_node(c, n->b, depth + 1U);
+                a64_emit(c, a64_mov_reg(X12, X9));
+                a64_ldr_sp(c, X13, c->locals[rlv].off);
+            } else {
+                a64_emit_node(c, n->b, depth + 1U);
+                uint32_t to = a64_temp_push(c, X9);
+                a64_emit_node(c, n->c, depth + 1U);
+                a64_emit(c, a64_mov_reg(X13, X9));
+                a64_temp_pop(c, X12, to);
+            }
+            if (proved) a64_load_direct_slice_ptr(c, slv, X11);
+            else a64_load_direct_slice(c, slv, X11, X10);
+        } else {
+            a64_emit_slice_pair(c, n->a, depth + 1U);
+            uint32_t tp = a64_temp_push(c, X9);
+            uint32_t tl = proved ? 0U : a64_temp_push(c, X10);
+            a64_emit_node(c, n->b, depth + 1U);
+            uint32_t to = a64_temp_push(c, X9);
+            a64_emit_node(c, n->c, depth + 1U);
+            a64_emit(c, a64_mov_reg(X13, X9));
+            a64_temp_pop(c, X12, to);
+            if (!proved) a64_temp_pop(c, X10, tl);
+            a64_temp_pop(c, X11, tp);
+        }
+        if (proved) {
+            a64_emit(c, a64_add_reg(X11, X11, X12));
+            a64_emit(c, a64_ldr_x_off(X14, X13, 0U));
+            a64_emit(c, a64_str_x_off(X14, X11, 0U));
+            a64_emit(c, a64_ldr_x_off(X14, X13, 8U));
+            a64_emit(c, a64_str_x_off(X14, X11, 8U));
+            a64_emit(c, a64_movz(X9, 16U, 0U));
+            return;
+        }
+        a64_emit(c, a64_cmp_reg(X12, X10));
+        uint32_t p_oob1 = a64_add_patch(c, PATCH_BCOND, COND_HI, 0U);
+        a64_emit(c, a64_sub_reg(X14, X10, X12));
+        a64_emit(c, a64_cmp_imm12(X14, 16U));
+        uint32_t p_oob2 = a64_add_patch(c, PATCH_BCOND, COND_CC, 0U);
+        a64_emit(c, a64_add_reg(X11, X11, X12));
+        a64_emit(c, a64_ldr_x_off(X14, X13, 0U));
+        a64_emit(c, a64_str_x_off(X14, X11, 0U));
+        a64_emit(c, a64_ldr_x_off(X14, X13, 8U));
+        a64_emit(c, a64_str_x_off(X14, X11, 8U));
+        a64_emit(c, a64_movz(X9, 16U, 0U));
+        uint32_t p_end = a64_add_patch(c, PATCH_B, 0U, 0U);
+        a64_set_patch_target(c, p_oob1, c->fn_len);
+        a64_set_patch_target(c, p_oob2, c->fn_len);
+        a64_emit(c, a64_movz(X9, 0U, 0U));
+        a64_set_patch_target(c, p_end, c->fn_len);
         return;
     }
     case SEED_OP_CALL: {
@@ -1627,6 +3265,14 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
             a64_emit(c, a64_csel(X9, XZR, X0, COND_CS));
             return;
         }
+        if (n->flags == 1U && seed_streq(cname, "host_workspace")) {
+            (void)a64_add_patch(c, PATCH_WS_ADR, 0U, 0U);
+            a64_emit(c, UINT32_C(0xD503201F));
+            a64_emit(c, UINT32_C(0xD503201F));
+            a64_emit(c, UINT32_C(0xD503201F));
+            a64_load_imm64(c, X10, (uint64_t)SEED_HOST_WS_BYTES);
+            return;
+        }
         int32_t cfi = a64_find_fn(c->u, n->a);
         if (cfi < 0) {
             c->overflow = 1U;
@@ -1634,22 +3280,105 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
             return;
         }
         const seed_fn_decl_t *cfn = &c->u->fns[cfi];
-        uint32_t arg_slots[8];
+        if (!c->inline_active && a64_can_inline_callee(c->u, (uint32_t)cfi, c->cur_fi)) {
+            uint32_t aexpr[4] = {0U, 0U, 0U, 0U};
+            uint32_t pcnt = cfn->param_count;
+            uint32_t cur_a = n->b;
+            uint32_t ai = 0U;
+            while (cur_a > 0U && cur_a < c->u->skel_count && ai < 4U) {
+                aexpr[ai++] = (c->u->skel[cur_a].op == (uint8_t)SEED_OP_ARG)
+                                  ? c->u->skel[cur_a].a : cur_a;
+                if (c->u->skel[cur_a].op != (uint8_t)SEED_OP_ARG) break;
+                cur_a = c->u->skel[cur_a].b;
+            }
+            uint8_t is_c[8];
+            uint8_t rmap[8];
+            uint64_t cval[8];
+            uint32_t nc_idx[4];
+            uint32_t nc_cnt = 0U;
+            for (uint32_t i = 0U; i < 8U; ++i) {
+                is_c[i] = 0U;
+                rmap[i] = 0xFFU;
+                cval[i] = UINT64_C(0);
+            }
+            for (uint32_t i = 0U; i < pcnt; ++i) {
+                bool ic = false;
+                uint64_t iv = UINT64_C(0);
+                uint32_t io = 0U;
+                uint8_t ir = 0xFFU;
+                if (i < ai && a64_is_trivial_scalar(c, aexpr[i], &ic, &iv, &io, &ir) && ic) {
+                    is_c[i] = 1U;
+                    cval[i] = iv;
+                } else {
+                    nc_idx[nc_cnt++] = i;
+                }
+            }
+            uint32_t next_r = X12;
+            if (nc_cnt == 1U) {
+                uint32_t pi = nc_idx[0];
+                if (pi < ai) a64_emit_node(c, aexpr[pi], depth + 1U);
+                else a64_emit(c, a64_movz(X9, 0U, 0U));
+                a64_emit(c, a64_mov_reg(next_r, X9));
+                rmap[pi] = (uint8_t)next_r++;
+            } else if (nc_cnt > 1U) {
+                uint32_t tslots[4];
+                for (uint32_t k = 0U; k < nc_cnt; ++k) {
+                    uint32_t pi = nc_idx[k];
+                    if (pi < ai) a64_emit_node(c, aexpr[pi], depth + 1U);
+                    else a64_emit(c, a64_movz(X9, 0U, 0U));
+                    tslots[k] = a64_temp_push(c, X9);
+                }
+                for (uint32_t k = nc_cnt; k > 0U; --k) {
+                    uint32_t rreg = X12 + (k - 1U);
+                    a64_temp_pop(c, rreg, tslots[k - 1U]);
+                    rmap[nc_idx[k - 1U]] = (uint8_t)rreg;
+                }
+                next_r = X12 + nc_cnt;
+            }
+            for (uint32_t i = pcnt; i < 4U && next_r <= X15; ++i) {
+                rmap[i] = (uint8_t)next_r++;
+            }
+            c->inline_active = 1U;
+            for (uint32_t i = 0U; i < 8U; ++i) {
+                c->inline_is_const[i] = is_c[i];
+                c->inline_reg[i] = rmap[i];
+                c->inline_val[i] = cval[i];
+            }
+            a64_emit_node(c, cfn->body_root, depth + 1U);
+            c->inline_active = 0U;
+            return;
+        }
+        uint32_t arg_slots[32];
         uint32_t ac = 0U;
         uint32_t cur = n->b;
         while (cur > 0U && cur < c->u->skel_count) {
             uint32_t ae = (c->u->skel[cur].op == (uint8_t)SEED_OP_ARG) ? c->u->skel[cur].a : cur;
             uint8_t et = 0U;
             if (a64_expr_is_slice(c, ae, &et)) {
-                if (ac + 2U > 8U) {
+                if (ac + 2U > 32U) {
                     c->overflow = 1U;
                     break;
                 }
                 a64_emit_slice_pair(c, ae, depth + 1U);
                 arg_slots[ac++] = a64_temp_push(c, X9);
                 arg_slots[ac++] = a64_temp_push(c, X10);
+            } else if (c->ring_vec != 0U && a64_expr_is_r4(c, ae)) {
+                if (ac >= 32U) {
+                    c->overflow = 1U;
+                    break;
+                }
+                uint32_t alv = 0U;
+                if (a64_is_direct_r4_bvar(c, ae, &alv)) {
+                    a64_ldr_sp(c, X9, c->locals[alv].off);
+                } else {
+                    uint32_t aboff = a64_alloc_buf(c, 16U);
+                    a64_emit_r4_into(c, ae, V24, depth + 1U);
+                    a64_add_sp_off(c, X9, aboff);
+                    a64_emit(c, a64_str_q(V24, X9));
+                }
+                arg_slots[ac++] = a64_temp_push(c, X9);
             } else {
-                if (ac >= 8U) {
+                if (ac >= 32U) {
                     c->overflow = 1U;
                     break;
                 }
@@ -1660,7 +3389,13 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
             cur = c->u->skel[cur].b;
         }
         for (uint32_t i = ac; i > 0U; --i) {
-            a64_temp_pop(c, i - 1U, arg_slots[i - 1U]);
+            uint32_t si = i - 1U;
+            if (si < 8U) {
+                a64_temp_pop(c, si, arg_slots[si]);
+            } else {
+                a64_temp_pop(c, X11, arg_slots[si]);
+                a64_str_sp(c, X11, (si - 8U) * 8U);
+            }
         }
         bool ret_struct = false;
         uint32_t ret_buf_off = 0U;
@@ -1670,6 +3405,10 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
                 rs->aux < c->u->type_count && !c->u->types[rs->aux].is_alias) {
                 ret_struct = true;
                 ret_buf_off = a64_alloc_buf(c, c->u->types[rs->aux].byte_size);
+                a64_add_sp_off(c, X8, ret_buf_off);
+            } else if (rs->type_kind == (uint8_t)SEED_TY_R4) {
+                ret_struct = true;
+                ret_buf_off = a64_alloc_buf(c, 16U);
                 a64_add_sp_off(c, X8, ret_buf_off);
             }
         }
@@ -1681,10 +3420,86 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
         }
         return;
     }
+    case SEED_OP_UNCOMPUTE:
+        a64_emit(c, a64_movz(X9, 0U, 0U));
+        return;
     default:
         a64_emit(c, a64_movz(X9, 0U, 0U));
         return;
     }
+}
+
+static bool a64_slot_is_secret(const seed_unit_t *u, uint32_t slot_idx) {
+    if (!u || slot_idx >= u->slot_count) return false;
+    const seed_slot_rec_t *sr = &u->slots[slot_idx];
+    return sr->type_kind == (uint8_t)SEED_TY_SECRET ||
+           (sr->effect_mask & SEED_EFF_SECRET) != 0U;
+}
+
+static bool a64_node_uses_secret(const seed_unit_t *u, uint32_t node, uint32_t depth) {
+    if (!u || node == 0U || node >= u->skel_count || depth > 128U) return false;
+    uint32_t cur = node;
+    while (cur > 0U && cur < u->skel_count && u->skel[cur].op == (uint8_t)SEED_OP_BLOCK) {
+        if (a64_node_uses_secret(u, u->skel[cur].b, depth + 1U)) return true;
+        cur = u->skel[cur].a;
+    }
+    if (cur == 0U || cur >= u->skel_count) return false;
+    const seed_skel_node_t *n = &u->skel[cur];
+    uint8_t op = n->op;
+    if (op == (uint8_t)SEED_OP_BVAR) return (n->flags & 1U) != 0U;
+    if (op == (uint8_t)SEED_OP_LET) {
+        return a64_slot_is_secret(u, n->slot_idx) ||
+               a64_node_uses_secret(u, n->b, depth + 1U);
+    }
+    if (op == (uint8_t)SEED_OP_CALL) {
+        int32_t cfi = a64_find_fn(u, n->a);
+        if (cfi >= 0 && ((u->fns[cfi].effect_mask & SEED_EFF_SECRET) != 0U ||
+                         a64_slot_is_secret(u, u->fns[cfi].ret_slot))) {
+            return true;
+        }
+        return a64_node_uses_secret(u, n->b, depth + 1U);
+    }
+    if (op == (uint8_t)SEED_OP_CONST || op == (uint8_t)SEED_OP_BOOL ||
+        op == (uint8_t)SEED_OP_PARAM || op == (uint8_t)SEED_OP_FN_REF) {
+        return false;
+    }
+    if (op == (uint8_t)SEED_OP_IF) {
+        return a64_node_uses_secret(u, n->a, depth + 1U) ||
+               a64_node_uses_secret(u, n->b, depth + 1U) ||
+               a64_node_uses_secret(u, n->c & 0xFFFFU, depth + 1U);
+    }
+    if (op == (uint8_t)SEED_OP_MATCH_ARM || op == (uint8_t)SEED_OP_PROVIDE_SCOPE) {
+        return a64_node_uses_secret(u, n->b, depth + 1U) ||
+               a64_node_uses_secret(u, n->c, depth + 1U);
+    }
+    if (op == (uint8_t)SEED_OP_STEP) {
+        return (((n->flags & 1U) != 0U) && a64_node_uses_secret(u, n->slot_idx, depth + 1U)) ||
+               a64_node_uses_secret(u, n->b, depth + 1U);
+    }
+    if (op == (uint8_t)SEED_OP_SELECT || op == (uint8_t)SEED_OP_INDEX_SET ||
+        op == (uint8_t)SEED_OP_FIELD_SET || op == (uint8_t)SEED_OP_SLICE_SUB ||
+        op == (uint8_t)SEED_OP_SLICE_STORE_U32 || op == (uint8_t)SEED_OP_SLICE_STORE_U64 ||
+        op == (uint8_t)SEED_OP_R4_STORE || op == (uint8_t)SEED_OP_MUL_SHR) {
+        return a64_node_uses_secret(u, n->a, depth + 1U) ||
+               a64_node_uses_secret(u, n->b, depth + 1U) ||
+               a64_node_uses_secret(u, n->c, depth + 1U);
+    }
+    return a64_node_uses_secret(u, n->a, depth + 1U) ||
+           a64_node_uses_secret(u, n->b, depth + 1U);
+}
+
+static bool a64_fn_uses_secret(const seed_unit_t *u, const seed_fn_decl_t *fn) {
+    if (!u || !fn) return false;
+    if ((fn->effect_mask & SEED_EFF_SECRET) != 0U ||
+        a64_slot_is_secret(u, fn->ret_slot)) {
+        return true;
+    }
+    for (uint32_t pi = 0U; pi < fn->param_count; ++pi) {
+        if (fn->params[pi].is_secret || a64_slot_is_secret(u, fn->params[pi].slot_idx)) {
+            return true;
+        }
+    }
+    return a64_node_uses_secret(u, fn->body_root, 0U);
 }
 
 /* --- Emit one complete function into g_a64.code[] --- */
@@ -1692,18 +3507,33 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
 static bool a64_emit_function(a64_ctx_t *c, uint32_t fi) {
     const seed_fn_decl_t *fn = &c->u->fns[fi];
     c->fn = fn;
+    c->cur_fi = fi;
     c->fn_len = 0U;
     c->patch_cnt = 0U;
     c->local_top = fn->param_count;
+    c->temp_base = 0U;
     c->temp_top = 0U;
     c->max_temp_top = 0U;
+    c->max_out_stack_slots = 0U;
     c->buf_top = 0U;
+    c->used_callee_cnt = 0U;
+    c->callee_save_off = 0U;
+    c->inline_active = 0U;
     c->has_calls = 0U;
+    c->has_syscalls = 0U;
     c->is_test = fn->is_test ? 1U : 0U;
     c->ret_is_struct = 0U;
+    c->ret_is_r4 = 0U;
+    c->has_r4 = 0U;
+    c->r4_scratch_off = 0U;
     c->ret_struct_ti = UINT32_C(0xFFFFFFFF);
     c->ret_struct_sz = 0U;
     seed_memset_s(c->locals, 0U, sizeof(c->locals));
+    seed_memset_s(c->local_uses, 0U, sizeof(c->local_uses));
+    for (uint32_t i = 0U; i < A64_MAX_LOCALS; ++i) {
+        c->locals[i].reg = 0xFFU;
+        c->locals[i].vreg = 0xFFU;
+    }
 
     if (fn->param_count > A64_MAX_LOCALS) return false;
     /* Check parameter kinds */
@@ -1717,8 +3547,14 @@ static bool a64_emit_function(a64_ctx_t *c, uint32_t fi) {
             } else if ((sr->type_kind == (uint8_t)SEED_TY_STRUCT || sr->type_kind == (uint8_t)SEED_TY_CELL64) &&
                        sr->aux < c->u->type_count && !c->u->types[sr->aux].is_alias) {
                 c->locals[pi].kind = 1U;
+                c->locals[pi].is_alias = (fn->params[pi].is_mut != 0U) ? 1U : 0U;
                 c->locals[pi].type_idx = sr->aux;
                 c->locals[pi].size = c->u->types[sr->aux].byte_size;
+            } else if (sr->type_kind == (uint8_t)SEED_TY_R4) {
+                c->locals[pi].kind = 4U;
+                c->locals[pi].is_alias = (fn->params[pi].is_mut != 0U) ? 1U : 0U;
+                c->locals[pi].size = 16U;
+                c->has_r4 = 1U;
             }
         }
     }
@@ -1729,18 +3565,76 @@ static bool a64_emit_function(a64_ctx_t *c, uint32_t fi) {
             c->ret_is_struct = 1U;
             c->ret_struct_ti = rs->aux;
             c->ret_struct_sz = c->u->types[rs->aux].byte_size;
+        } else if (rs->type_kind == (uint8_t)SEED_TY_R4) {
+            c->ret_is_r4 = 1U;
+            c->has_r4 = 1U;
         }
     }
 
-    a64_prescan_node(c, fn->body_root, 0U);
+    a64_prescan_node(c, fn->body_root, 0U, 0U);
     uint32_t save_buf_end = c->buf_top;
     c->buf_top = 0U; /* reset for actual emission allocation */
 
-    /* Conservative temp reserve: 32 slots (256B) for leaf, 64 slots (512B) for non-leaf */
-    uint32_t temp_bytes = c->has_calls ? 512U : 256U;
-    c->temp_limit = temp_bytes;
+    /* Greedy register allocation: pure leaf gets caller-saved + callee-saved (NEVER X18!) */
+    uint8_t reg_pool[22];
+    uint32_t pool_cnt = 0U;
+    if (!c->has_calls && !c->has_syscalls) {
+        static const uint8_t kCallerPool[10] = { 0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U, 16U, 17U };
+        for (uint32_t i = 0U; i < 10U; ++i) reg_pool[pool_cnt++] = kCallerPool[i];
+        if (!c->ret_is_struct && !c->ret_is_r4) reg_pool[pool_cnt++] = 8U;
+    }
+    for (uint8_t rr = 19U; rr <= 28U; ++rr) reg_pool[pool_cnt++] = rr;
+
+    uint32_t pi_pool = 0U;
+    while (pi_pool < pool_cnt) {
+        uint32_t best_lv = A64_MAX_LOCALS;
+        uint32_t best_uses = 0U;
+        for (uint32_t lv = 0U; lv < c->local_top && lv < A64_MAX_LOCALS; ++lv) {
+            if (c->locals[lv].kind == 0U && c->locals[lv].reg == 0xFFU &&
+                c->local_uses[lv] > best_uses) {
+                best_uses = c->local_uses[lv];
+                best_lv = lv;
+            }
+        }
+        if (best_lv >= A64_MAX_LOCALS || best_uses == 0U) break;
+        uint8_t chosen = reg_pool[pi_pool];
+        if (chosen >= 19U && best_uses < 2U) break;
+        c->locals[best_lv].reg = chosen;
+        if (chosen >= 19U && c->used_callee_cnt < 10U) {
+            c->used_callee_regs[c->used_callee_cnt++] = chosen;
+        }
+        pi_pool++;
+    }
+
+    /* Pure-leaf --ring-vec NEON register allocation: 16 caller-saved V0..V7, V16..V23 (NEVER V8..V15!) */
+    if (c->ring_vec != 0U && !c->has_calls && !c->has_syscalls && c->has_r4 != 0U) {
+        static const uint8_t kVecPool[16] = {
+            0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U,
+            16U, 17U, 18U, 19U, 20U, 21U, 22U, 23U
+        };
+        for (uint32_t vp = 0U; vp < 16U; ++vp) {
+            uint32_t best_lv = A64_MAX_LOCALS;
+            uint32_t best_uses = 0U;
+            for (uint32_t lv = 0U; lv < c->local_top && lv < A64_MAX_LOCALS; ++lv) {
+                if (c->locals[lv].kind == 4U && c->locals[lv].is_alias == 0U &&
+                    c->locals[lv].vreg == 0xFFU && c->local_uses[lv] > best_uses) {
+                    best_uses = c->local_uses[lv];
+                    best_lv = lv;
+                }
+            }
+            if (best_lv >= A64_MAX_LOCALS || best_uses == 0U) break;
+            c->locals[best_lv].vreg = kVecPool[vp];
+        }
+    }
+
+    /* Outgoing AAPCS64 stack args at [0 .. out_arg_bytes), then temps, locals, callee saves, buffers */
+    uint32_t out_arg_bytes = a64_align16(c->max_out_stack_slots * 8U);
+    uint32_t temp_bytes = (c->has_calls || c->has_r4) ? 512U : 256U;
+    c->temp_base = out_arg_bytes;
+    c->temp_top = out_arg_bytes;
+    c->temp_limit = out_arg_bytes + temp_bytes;
     /* Assign local offsets after temp area */
-    uint32_t loc_off = temp_bytes;
+    uint32_t loc_off = c->temp_limit;
     for (uint32_t lv = 0U; lv < c->local_top && lv < A64_MAX_LOCALS; ++lv) {
         c->locals[lv].off = loc_off;
         loc_off += (c->locals[lv].kind == 2U || c->locals[lv].kind == 3U) ? 16U : 8U;
@@ -1748,12 +3642,17 @@ static bool a64_emit_function(a64_ctx_t *c, uint32_t fi) {
     c->fail_flag_off = loc_off;
     if (c->is_test) loc_off += 8U;
     c->ret_ptr_off = loc_off;
-    if (c->ret_is_struct) loc_off += 8U;
+    if (c->ret_is_struct || c->ret_is_r4) loc_off += 8U;
+    c->callee_save_off = loc_off;
+    loc_off += c->used_callee_cnt * 8U;
 
-    /* Assign backing buffers after locals */
+    /* Assign backing buffers after locals (skip mut struct/r4 params: aliased by caller ptr!) */
     uint32_t buf_base = a64_align8(loc_off);
     for (uint32_t lv = 0U; lv < c->local_top && lv < A64_MAX_LOCALS; ++lv) {
-        if (c->locals[lv].kind == 1U || c->locals[lv].kind == 3U) {
+        if (c->locals[lv].is_alias == 0U &&
+            (c->locals[lv].kind == 1U || c->locals[lv].kind == 3U ||
+             (c->locals[lv].kind == 4U && c->locals[lv].vreg == 0xFFU))) {
+            if (c->locals[lv].kind == 4U) buf_base = a64_align16(buf_base);
             uint32_t need = a64_align8(c->locals[lv].size ? c->locals[lv].size : 8U);
             if (need > A64_MAX_FRAME_B || buf_base > A64_MAX_FRAME_B - need) {
                 c->overflow = 1U;
@@ -1762,6 +3661,15 @@ static bool a64_emit_function(a64_ctx_t *c, uint32_t fi) {
             c->locals[lv].data_off = buf_base;
             buf_base += need;
         }
+    }
+    if (c->has_r4 != 0U && c->ring_vec != 0U) {
+        buf_base = a64_align16(buf_base);
+        if (buf_base > A64_MAX_FRAME_B - 32U) {
+            c->overflow = 1U;
+            return false;
+        }
+        c->r4_scratch_off = buf_base;
+        buf_base += 32U;
     }
     if (save_buf_end > A64_MAX_FRAME_B || buf_base > A64_MAX_FRAME_B - save_buf_end) {
         c->overflow = 1U;
@@ -1777,43 +3685,96 @@ static bool a64_emit_function(a64_ctx_t *c, uint32_t fi) {
     }
     a64_sub_sp_imm(c, total_frame);
 
-    /* Store incoming parameters from x0..x7 */
+    /* Save callee-saved GPRs via STR (directly liftable by seed_smt.c) */
+    for (uint32_t k = 0U; k < c->used_callee_cnt; ++k) {
+        a64_str_sp(c, (uint32_t)c->used_callee_regs[k], c->callee_save_off + k * 8U);
+    }
+
+    /* Store incoming parameters from x0..x7 and stack [total_frame + saved_lr + (r-8)*8] */
     uint32_t r = 0U;
+    uint32_t caller_arg_base = total_frame + (c->has_calls ? 16U : 0U);
     for (uint32_t pi = 0U; pi < fn->param_count && pi < A64_MAX_LOCALS; ++pi) {
         if (c->locals[pi].kind == 2U) {
-            if (r + 2U > 8U) {
-                c->overflow = 1U;
-                return false;
+            if (r < 8U && r + 2U <= 8U) {
+                a64_str_sp(c, r, c->locals[pi].off);
+                a64_str_sp(c, r + 1U, c->locals[pi].off + 8U);
+            } else {
+                if (r < 8U) {
+                    a64_str_sp(c, r, c->locals[pi].off);
+                } else {
+                    a64_ldr_sp(c, X12, caller_arg_base + (r - 8U) * 8U);
+                    a64_str_sp(c, X12, c->locals[pi].off);
+                }
+                if (r + 1U < 8U) {
+                    a64_str_sp(c, r + 1U, c->locals[pi].off + 8U);
+                } else {
+                    a64_ldr_sp(c, X12, caller_arg_base + (r + 1U - 8U) * 8U);
+                    a64_str_sp(c, X12, c->locals[pi].off + 8U);
+                }
             }
-            a64_str_sp(c, r, c->locals[pi].off);
-            a64_str_sp(c, r + 1U, c->locals[pi].off + 8U);
             r += 2U;
         } else if (c->locals[pi].kind == 1U) {
-            if (r >= 8U) {
-                c->overflow = 1U;
-                return false;
+            uint32_t src_reg = X13;
+            if (r < 8U) {
+                src_reg = r;
+            } else {
+                a64_ldr_sp(c, X13, caller_arg_base + (r - 8U) * 8U);
             }
-            a64_add_sp_off(c, X11, c->locals[pi].data_off);
-            a64_copy_bytes(c, X11, r, c->locals[pi].size);
-            a64_str_sp(c, X11, c->locals[pi].off);
+            if (c->locals[pi].is_alias != 0U) {
+                /* Mut struct param: alias caller's pointer directly for write-back! */
+                a64_str_sp(c, src_reg, c->locals[pi].off);
+            } else {
+                a64_add_sp_off(c, X11, c->locals[pi].data_off);
+                a64_copy_bytes(c, X11, src_reg, c->locals[pi].size);
+                a64_str_sp(c, X11, c->locals[pi].off);
+            }
+            r += 1U;
+        } else if (c->locals[pi].kind == 4U) {
+            uint32_t src_reg = X13;
+            if (r < 8U) {
+                src_reg = r;
+            } else {
+                a64_ldr_sp(c, X13, caller_arg_base + (r - 8U) * 8U);
+            }
+            if (c->locals[pi].is_alias != 0U) {
+                a64_str_sp(c, src_reg, c->locals[pi].off);
+            } else if (c->ring_vec != 0U && c->locals[pi].vreg != 0xFFU) {
+                a64_emit(c, a64_ldr_q((uint32_t)c->locals[pi].vreg, src_reg));
+            } else {
+                a64_add_sp_off(c, X11, c->locals[pi].data_off);
+                if (c->ring_vec != 0U) {
+                    a64_emit(c, a64_ldr_q(V24, src_reg));
+                    a64_emit(c, a64_str_q(V24, X11));
+                } else {
+                    a64_copy_bytes(c, X11, src_reg, 16U);
+                }
+                a64_str_sp(c, X11, c->locals[pi].off);
+            }
             r += 1U;
         } else {
-            if (r >= 8U) {
-                c->overflow = 1U;
-                return false;
+            if (r < 8U) {
+                a64_str_sp(c, r, c->locals[pi].off);
+            } else {
+                a64_ldr_sp(c, X12, caller_arg_base + (r - 8U) * 8U);
+                a64_str_sp(c, X12, c->locals[pi].off);
             }
-            a64_str_sp(c, r, c->locals[pi].off);
             r += 1U;
         }
     }
-    if (c->ret_is_struct) {
+    if (c->ret_is_struct || c->ret_is_r4) {
         a64_str_sp(c, X8, c->ret_ptr_off);
     }
     if (c->is_test) {
         a64_str_sp(c, XZR, c->fail_flag_off);
     }
+    for (uint32_t pi = 0U; pi < fn->param_count && pi < A64_MAX_LOCALS; ++pi) {
+        if (c->locals[pi].kind == 0U && c->locals[pi].reg != 0xFFU) {
+            a64_ldr_sp(c, (uint32_t)c->locals[pi].reg, c->locals[pi].off);
+        }
+    }
 
-    a64_emit_node(c, fn->body_root, 0U);
+    if (c->ret_is_r4 && c->ring_vec != 0U) a64_emit_r4_into(c, fn->body_root, V24, 0U);
+    else a64_emit_node(c, fn->body_root, 0U);
     if (c->buf_top > total_frame) c->overflow = 1U;
 
     if (c->is_test) {
@@ -1822,8 +3783,49 @@ static bool a64_emit_function(a64_ctx_t *c, uint32_t fi) {
         a64_ldr_sp(c, X8, c->ret_ptr_off);
         a64_copy_bytes(c, X8, X9, c->ret_struct_sz);
         a64_emit(c, a64_movz(X0, 0U, 0U));
+    } else if (c->ret_is_r4) {
+        a64_ldr_sp(c, X8, c->ret_ptr_off);
+        if (c->ring_vec != 0U) a64_emit(c, a64_str_q(V24, X8));
+        else a64_copy_bytes(c, X8, X9, 16U);
+        a64_emit(c, a64_movz(X0, 0U, 0U));
     } else {
         a64_emit(c, a64_mov_reg(X0, X9));
+    }
+
+    if (!c->is_test && !fn->is_prop && a64_fn_uses_secret(c->u, fn)) {
+        uint32_t wiped_mask = 0U;
+        for (uint32_t lv = 0U; lv < c->local_top && lv < A64_MAX_LOCALS; ++lv) {
+            if (c->locals[lv].kind == 0U) {
+                a64_str_sp(c, XZR, c->locals[lv].off);
+                uint8_t r = c->locals[lv].reg;
+                if (((r >= 1U && r <= 8U) || r == 16U || r == 17U) &&
+                    (wiped_mask & (UINT32_C(1) << r)) == 0U) {
+                    a64_emit(c, a64_mov_reg((uint32_t)r, XZR));
+                    wiped_mask |= (UINT32_C(1) << r);
+                }
+            } else if (c->locals[lv].kind == 4U) {
+                if (c->ring_vec != 0U && c->locals[lv].vreg != 0xFFU) {
+                    uint32_t vr = (uint32_t)c->locals[lv].vreg;
+                    a64_emit(c, a64_veor_16b(vr, vr, vr));
+                } else if (c->locals[lv].is_alias == 0U) {
+                    a64_add_sp_off(c, X11, c->locals[lv].data_off);
+                    a64_emit(c, a64_str_x_off(XZR, X11, 0U));
+                    a64_emit(c, a64_str_x_off(XZR, X11, 8U));
+                }
+            }
+        }
+        if (c->ring_vec != 0U && c->has_r4 != 0U) {
+            for (uint32_t sv = V24; sv <= V27; ++sv) {
+                a64_emit(c, a64_veor_16b(sv, sv, sv));
+            }
+        }
+        for (uint32_t sr = X9; sr <= X15; ++sr) {
+            a64_emit(c, a64_mov_reg(sr, XZR));
+        }
+    }
+
+    for (uint32_t k = 0U; k < c->used_callee_cnt; ++k) {
+        a64_ldr_sp(c, (uint32_t)c->used_callee_regs[k], c->callee_save_off + k * 8U);
     }
 
     a64_add_sp_imm(c, total_frame);
@@ -1838,6 +3840,7 @@ static bool a64_emit_function(a64_ctx_t *c, uint32_t fi) {
     }
 
     a64_patch_local_branches(c);
+    if (c->overflow) return false;
     c->fn_off[fi] = c->count;
     c->fn_emitted[fi] = 1U;
     for (uint32_t i = 0U; i < c->fn_len; ++i) {
@@ -1849,6 +3852,7 @@ static bool a64_emit_function(a64_ctx_t *c, uint32_t fi) {
 static bool a64_compile_unit(const seed_unit_t *u, bool include_tests) {
     seed_memset_s(&g_a64, 0U, sizeof(g_a64));
     g_a64.u = u;
+    g_a64.ring_vec = g_a64_ring_vec ? 1U : 0U;
     if (!u) return false;
     for (uint32_t fi = 0U; fi < u->fn_count; ++fi) {
         const seed_fn_decl_t *fn = &u->fns[fi];
@@ -2111,22 +4115,24 @@ size_t seed_emit_arm64_exec(const seed_unit_t *u, const char *entry_name,
     uint32_t total_words = stub_words + g_a64.count;
     uint32_t code_bytes = total_words * 4U;
 
-    /* Load commands for minimal dyld4-compatible macOS ARM64 MH_EXECUTE:
-     * 0. LC_SEGMENT_64 __PAGEZERO (72)
-     * 1. LC_SEGMENT_64 __TEXT + __text (152)
-     * 2. LC_SEGMENT_64 __LINKEDIT (72)
-     * 3. LC_DYLD_INFO_ONLY (48)
-     * 4. LC_SYMTAB (24)
-     * 5. LC_DYSYMTAB (80)
-     * 6. LC_LOAD_DYLINKER "/usr/lib/dyld" (32)
-     * 7. LC_UUID (24)
-     * 8. LC_BUILD_VERSION (24)
-     * 9. LC_MAIN (24)
-     * 10. LC_LOAD_DYLIB "/usr/lib/libSystem.B.dylib" (56)
-     * 11. LC_CODE_SIGNATURE (16)
+    /* Load commands for minimal dyld4-compatible macOS ARM64 MH_EXECUTE (13 cmds):
+     *  0. LC_SEGMENT_64 __PAGEZERO (72)
+     *  1. LC_SEGMENT_64 __TEXT + __text (152)
+     *  2. LC_SEGMENT_64 __DATA + __bss (152 B, 4 MiB RW zero-fill workspace)
+     *  3. LC_SEGMENT_64 __LINKEDIT (72)
+     *  4. LC_DYLD_INFO_ONLY (48)
+     *  5. LC_SYMTAB (24)
+     *  6. LC_DYSYMTAB (80)
+     *  7. LC_LOAD_DYLINKER "/usr/lib/dyld" (32)
+     *  8. LC_UUID (24)
+     *  9. LC_BUILD_VERSION (24)
+     * 10. LC_MAIN (24)
+     * 11. LC_LOAD_DYLIB "/usr/lib/libSystem.B.dylib" (56)
+     * 12. LC_CODE_SIGNATURE (16)
      */
-    uint32_t sizeofcmds = 72U + 152U + 72U + 48U + 24U + 80U + 32U + 24U + 24U + 24U + 56U + 16U; /* 624 */
-    uint32_t entry_off = a64_align16(32U + sizeofcmds); /* 656 */
+    uint32_t ws_seg_sz = SEED_HOST_WS_BYTES;
+    uint32_t sizeofcmds = 72U + 152U + 152U + 72U + 48U + 24U + 80U + 32U + 24U + 24U + 24U + 56U + 16U; /* 776 */
+    uint32_t entry_off = a64_align16(32U + sizeofcmds); /* 816 */
     uint32_t text_end = entry_off + code_bytes;
     uint32_t text_seg_sz = (text_end + (A64_SEG_ALIGN - 1U)) & ~(A64_SEG_ALIGN - 1U);
 
@@ -2163,7 +4169,7 @@ size_t seed_emit_arm64_exec(const seed_unit_t *u, const char *entry_name,
     a64_put_le32(out, &p, UINT32_C(0x0100000C));
     a64_put_le32(out, &p, UINT32_C(0));
     a64_put_le32(out, &p, UINT32_C(2));          /* MH_EXECUTE */
-    a64_put_le32(out, &p, UINT32_C(12));         /* ncmds */
+    a64_put_le32(out, &p, UINT32_C(13));         /* ncmds */
     a64_put_le32(out, &p, sizeofcmds);
     a64_put_le32(out, &p, UINT32_C(0x00200085)); /* MH_NOUNDEFS|DYLDLINK|TWOLEVEL|PIE */
     a64_put_le32(out, &p, UINT32_C(0));
@@ -2206,11 +4212,36 @@ size_t seed_emit_arm64_exec(const seed_unit_t *u, const char *entry_name,
     a64_put_le32(out, &p, UINT32_C(0));
     a64_put_le32(out, &p, UINT32_C(0));
 
-    /* 2. __LINKEDIT */
+    /* 2. __DATA + __bss (4 MiB RW zero-fill workspace, 0 file bytes) */
+    a64_put_le32(out, &p, UINT32_C(0x19));
+    a64_put_le32(out, &p, UINT32_C(152));
+    a64_put_name16(out, &p, "__DATA");
+    a64_put_le64(out, &p, UINT64_C(0x100000000) + (uint64_t)text_seg_sz);
+    a64_put_le64(out, &p, (uint64_t)ws_seg_sz);
+    a64_put_le64(out, &p, (uint64_t)text_seg_sz); /* fileoff */
+    a64_put_le64(out, &p, UINT64_C(0));           /* filesize = 0 */
+    a64_put_le32(out, &p, UINT32_C(3));           /* RW */
+    a64_put_le32(out, &p, UINT32_C(3));           /* RW */
+    a64_put_le32(out, &p, UINT32_C(1));
+    a64_put_le32(out, &p, UINT32_C(0));
+    a64_put_name16(out, &p, "__bss");
+    a64_put_name16(out, &p, "__DATA");
+    a64_put_le64(out, &p, UINT64_C(0x100000000) + (uint64_t)text_seg_sz);
+    a64_put_le64(out, &p, (uint64_t)ws_seg_sz);
+    a64_put_le32(out, &p, UINT32_C(0));           /* offset = 0 (S_ZEROFILL) */
+    a64_put_le32(out, &p, UINT32_C(4));           /* align 16B */
+    a64_put_le32(out, &p, UINT32_C(0));
+    a64_put_le32(out, &p, UINT32_C(0));
+    a64_put_le32(out, &p, UINT32_C(1));           /* S_ZEROFILL */
+    a64_put_le32(out, &p, UINT32_C(0));
+    a64_put_le32(out, &p, UINT32_C(0));
+    a64_put_le32(out, &p, UINT32_C(0));
+
+    /* 3. __LINKEDIT */
     a64_put_le32(out, &p, UINT32_C(0x19));
     a64_put_le32(out, &p, UINT32_C(72));
     a64_put_name16(out, &p, "__LINKEDIT");
-    a64_put_le64(out, &p, UINT64_C(0x100000000) + (uint64_t)text_seg_sz);
+    a64_put_le64(out, &p, UINT64_C(0x100000000) + (uint64_t)text_seg_sz + (uint64_t)ws_seg_sz);
     a64_put_le64(out, &p, (uint64_t)linkedit_vmsz);
     a64_put_le64(out, &p, (uint64_t)text_seg_sz);
     a64_put_le64(out, &p, (uint64_t)linkedit_filesz);
@@ -2285,6 +4316,18 @@ size_t seed_emit_arm64_exec(const seed_unit_t *u, const char *entry_name,
     a64_put_le32(out, &p, sig_off);
     a64_put_le32(out, &p, sig_sz);
 
+    /* Patch workspace ADRP placeholders to __DATA/__bss VA */
+    uint64_t data_va = UINT64_C(0x100000000) + (uint64_t)text_seg_sz;
+    for (uint32_t wi = 0U; wi < g_a64.ws_patch_cnt; ++wi) {
+        uint32_t widx = g_a64.ws_patches[wi];
+        if (widx >= g_a64.count) return 0U;
+        uint64_t inst_va = UINT64_C(0x100000000) + (uint64_t)entry_off +
+                           ((uint64_t)stub_words + (uint64_t)widx) * UINT64_C(4);
+        int64_t page_delta64 = (int64_t)(data_va >> 12U) - (int64_t)(inst_va >> 12U);
+        if (page_delta64 < -1048576 || page_delta64 > 1048575) return 0U;
+        g_a64.code[widx] = a64_adrp(X9, (int32_t)page_delta64);
+    }
+
     /* Emit _seed_start stub + unit machine code at entry_off */
     p = (size_t)entry_off;
     uint32_t bl_diff = stub_words + g_a64.fn_off[entry_fi];
@@ -2355,6 +4398,16 @@ typedef uint64_t (*a64_jit_fn8_t)(uint64_t, uint64_t, uint64_t, uint64_t,
                                   uint64_t, uint64_t, uint64_t, uint64_t);
 
 static uint8_t *a64_jit_map(size_t *out_map_sz) {
+    seed_memset_s(g_a64_jit_ws, 0U, sizeof(g_a64_jit_ws));
+    uint64_t ws_addr = (uint64_t)(uintptr_t)g_a64_jit_ws;
+    for (uint32_t wi = 0U; wi < g_a64.ws_patch_cnt; ++wi) {
+        uint32_t widx = g_a64.ws_patches[wi];
+        if (g_a64.count < 4U || widx > g_a64.count - 4U) return NULL;
+        g_a64.code[widx + 0U] = a64_movz(X9, (uint32_t)(ws_addr & 0xFFFFU), 0U);
+        g_a64.code[widx + 1U] = a64_movk(X9, (uint32_t)((ws_addr >> 16U) & 0xFFFFU), 1U);
+        g_a64.code[widx + 2U] = a64_movk(X9, (uint32_t)((ws_addr >> 32U) & 0xFFFFU), 2U);
+        g_a64.code[widx + 3U] = a64_movk(X9, (uint32_t)((ws_addr >> 48U) & 0xFFFFU), 3U);
+    }
     size_t code_bytes = (size_t)g_a64.count * 4U;
     size_t map_sz = (code_bytes + 16383U) & ~(size_t)16383U;
     if (map_sz == 0U) map_sz = 16384U;
@@ -2427,16 +4480,19 @@ static char g_a64_diag[32768];
 
 int seed_emit_arm64_cli_main(uint32_t argc, char **argv) {
     if (argc < 2U) {
-        puts("Usage: seed emit-arm64 <in.seed> -o <out.o|out> [--exec] [--fn <entry>]");
+        puts("Usage: seed emit-arm64 <in.seed> -o <out.o|out> [--exec] [--fn <entry>] [--ring-vec|--pure-gpr]");
         return 1;
     }
     const char *in_path = NULL;
     const char *out_path = NULL;
     const char *entry_fn = "main";
     bool is_exec = false;
+    bool ring_vec = false;
     for (uint32_t i = 1U; i < argc; ++i) {
         if (seed_streq(argv[i], "-o") && i + 1U < argc) { out_path = argv[++i]; }
         else if (seed_streq(argv[i], "--exec")) { is_exec = true; }
+        else if (seed_streq(argv[i], "--ring-vec")) { ring_vec = true; }
+        else if (seed_streq(argv[i], "--pure-gpr")) { ring_vec = false; }
         else if (seed_streq(argv[i], "--fn") && i + 1U < argc) { entry_fn = argv[++i]; }
         else if (!in_path && argv[i][0] != '-') { in_path = argv[i]; }
     }
@@ -2452,8 +4508,10 @@ int seed_emit_arm64_cli_main(uint32_t argc, char **argv) {
         fputs(g_a64_diag, stderr);
         return 2;
     }
+    g_a64_ring_vec = ring_vec;
     size_t n = is_exec ? seed_emit_arm64_exec(&g_a64_unit, entry_fn, g_a64_exec_buf, sizeof(g_a64_exec_buf))
                        : seed_emit_arm64_obj(&g_a64_unit, g_a64_exec_buf, sizeof(g_a64_exec_buf));
+    g_a64_ring_vec = false;
     if (n == 0U) {
         fprintf(stderr, "E0100 arm64:0 emit failed (exec=%d, entry=%s)\n", is_exec ? 1 : 0, entry_fn);
         return 2;

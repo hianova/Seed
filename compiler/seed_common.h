@@ -22,18 +22,19 @@
 #define SEED_FLAG_DECLS  2U
 
 #define SEED_MAX_SRC     (262144U)
-#define SEED_MAX_TOKS    (32768U)
-#define SEED_MAX_SKEL    (16384U)
-#define SEED_MAX_SLOTS   (8192U)
+#define SEED_MAX_TOKS    (65536U)
+#define SEED_MAX_SKEL    (32768U)
+#define SEED_MAX_SLOTS   (16384U)
 #define SEED_MAX_SYMS    (65536U)
-#define SEED_MAX_FNS     (512U)
+#define SEED_MAX_FNS     (1024U)
 #define SEED_MAX_TYPES   (256U)
 #define SEED_MAX_FIELDS  (32U)
 #define SEED_MAX_PARAMS  (16U)
 #define SEED_MAX_DIAGS   (64U)
-#define SEED_MAX_EDGES   (1024U)
+#define SEED_MAX_EDGES   (2048U)
 #define SEED_MAX_IDENT   48U
 #define SEED_MAX_RING0_STACK 8192U
+#define SEED_HOST_WS_BYTES UINT32_C(4194304)
 
 /* Effect bitmask */
 #define SEED_EFF_NONE    UINT16_C(0)
@@ -43,6 +44,11 @@
 #define SEED_EFF_HOST_IO UINT16_C(1U << 3)
 #define SEED_EFF_GPU     UINT16_C(1U << 4)
 #define SEED_EFF_SECRET  UINT16_C(1U << 5)
+#define SEED_EFF_ERASE   UINT16_C(1U << 6)
+#define SEED_EFF_SCALE   UINT16_C(1U << 7)
+
+#define SEED_MAX_HOLO_DEPTH  16U
+#define SEED_MAX_HOLO_LEAVES 65536U
 
 /* Basis & Ring packed nibble values */
 #define SEED_BASIS_TIME      0U
@@ -89,7 +95,8 @@ typedef enum {
     SEED_TY_SLICE,
     SEED_TY_ARENA,
     SEED_TY_PERIOD,
-    SEED_TY_GAUGE
+    SEED_TY_GAUGE,
+    SEED_TY_R4
 } seed_ty_kind_t;
 
 typedef enum {
@@ -171,7 +178,18 @@ typedef enum {
     SEED_OP_SLICE_STORE_U32, /* a=dst, b=off, c=val */
     SEED_OP_PERIOD_MUL,      /* a=lhs, b=rhs, c=shift_k (Layer-3 Period mult, exp sums mod Z^3) */
     SEED_OP_OBSERVE_PERIOD,  /* a=expr, b=collapse_id (0=NOP/exact), c=line */
-    SEED_OP_GAUGE_READ       /* a=gauge_id (1=EulerGamma,2=Log2Pi), b=scale_exp, c=line */
+    SEED_OP_GAUGE_READ,      /* a=gauge_id (1=EulerGamma,2=Log2Pi), b=scale_exp, c=line */
+    SEED_OP_UNCOMPUTE,       /* a=anc_bvar_node, b=0, c=line; flags&1 = static-zero proved */
+    SEED_OP_SLICE_STORE_U64, /* a=dst, b=off, c=val */
+    SEED_OP_R4_PACK,         /* a=arg_chain(4 scalars), b=0, c=0 */
+    SEED_OP_R4_LANE,         /* a=r4_expr, b=lane_idx_expr, c=0 */
+    SEED_OP_R4_ADD,          /* a=r4_a, b=r4_b, c=0 */
+    SEED_OP_R4_XOR,          /* a=r4_a, b=r4_b, c=0 */
+    SEED_OP_R4_ROTL,         /* a=r4_v, b=shift_expr, c=0 */
+    SEED_OP_R4_ROTR,         /* a=r4_v, b=shift_expr, c=0 */
+    SEED_OP_R4_SHUF,         /* a=r4_v, b=rot_lanes_expr (0..3), c=0 */
+    SEED_OP_R4_LOAD,         /* a=slice_expr, b=off_expr, c=0; flags&SEED_NODE_BOUNDS_PROVED */
+    SEED_OP_R4_STORE         /* a=slice_expr, b=off_expr, c=r4_val; flags&SEED_NODE_BOUNDS_PROVED */
 } seed_op_t;
 
 #define SEED_GAUGE_EULER_GAMMA UINT32_C(1)
@@ -186,6 +204,7 @@ typedef enum {
 #define SEED_PCONST_INV_LN3 UINT32_C(6)
 
 #define SEED_CMP_UNSIGNED UINT8_C(0x04)
+#define SEED_NODE_BOUNDS_PROVED UINT8_C(0x80)
 
 /* Fixed 16-byte SDAG Skeleton node (De Bruijn indexed, alpha-invariant) */
 typedef struct {
@@ -303,6 +322,16 @@ typedef struct {
     uint32_t stack_est;
     uint32_t src_start;
     uint32_t src_end;
+    uint32_t erase_cap;
+    uint32_t erase_used;
+    uint16_t clean_ancillas;
+    uint16_t dirty_locals;
+    uint8_t scale_depth_max;
+    uint8_t scale_param_idx;     /* 0xFF if none */
+    uint8_t scale_branch_factor; /* static self-call fanout b */
+    uint8_t scale_stratified;    /* 1 after Page-Wootters DAG stratification */
+    uint32_t holo_leaves;         /* exact b^(L-1) */
+    uint32_t holo_internal_nodes; /* exact sum_{i=0}^{L-2} b^i */
     uint64_t abi_hash;
     seed_param_t params[SEED_MAX_PARAMS];
 } seed_fn_decl_t;
@@ -338,6 +367,7 @@ typedef struct {
     uint32_t scale_folds;
     uint32_t proj_lowerings;
     uint32_t unfold_rank;
+    uint8_t is_stratified;
     uint64_t skel_hash;
     uint64_t slot_hash;
     uint64_t pod_abi_hash;
@@ -704,7 +734,8 @@ static inline uint8_t seed_type_size_bytes(uint8_t ty, uint8_t bw) {
     if (ty == (uint8_t)SEED_TY_BOOL) {
         return 1U;
     }
-    if (ty == (uint8_t)SEED_TY_INTERVAL64 || ty == (uint8_t)SEED_TY_PROJECTIVE) {
+    if (ty == (uint8_t)SEED_TY_INTERVAL64 || ty == (uint8_t)SEED_TY_PROJECTIVE ||
+        ty == (uint8_t)SEED_TY_R4) {
         return 16U;
     }
     if (bw == 8U) {
@@ -823,7 +854,24 @@ size_t seed_sdag_encode_col_full(const seed_unit_t *u, uint8_t *dst, size_t cap,
                                  bool include_decls);
 bool seed_sdag_decode_col_full(const uint8_t *src, size_t len, seed_unit_t *out);
 
+typedef struct {
+    uint32_t total_accesses;
+    uint32_t proved_accesses;
+    uint32_t unproved_accesses;
+    uint32_t oob_errors;
+} seed_bounds_stats_t;
+
 bool seed_air_check_and_erase(seed_unit_t *u);
+bool seed_air_verify_bounds(seed_unit_t *u, bool strict_bounds, seed_bounds_stats_t *out_stats);
+bool seed_air_stratify_scale(seed_unit_t *u);
+
+int seed_smt_prove_uncomputes(const seed_unit_t *u, uint32_t *proved_out, uint32_t *failed_out,
+                              seed_buf_t *diag_out);
+int seed_thermo_cli_main(uint32_t argc, char **argv);
+int seed_holo_cli_main(uint32_t argc, char **argv);
+bool seed_thermo_to_buf(const char *path, bool prove_smt, bool strict, seed_buf_t *out,
+                        bool *ok_out);
+bool seed_holo_to_buf(const char *path, bool strict, seed_buf_t *out, bool *ok_out);
 
 void seed_diag_format_agent(const seed_unit_t *u, seed_buf_t *out);
 bool seed_fix_safe_source(const char *src, size_t src_len, seed_unit_t *tmp_u, seed_buf_t *out);

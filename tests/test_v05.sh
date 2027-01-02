@@ -71,7 +71,7 @@ for f in \
   "$ROOT/tests/legacy/sound_epistemic.seed" \
   "$ROOT/tests/legacy/bloom_spatial.seed" \
   "$ROOT/tests/legacy/luna1849_ledger.seed" \
-  "$ROOT/examples/riemann/riemann_siegel.seed" \
+  "$ROOT/bench/riemann/riemann_siegel.seed" \
   "$ROOT/selfhost/seed_mini.seed"
 do
   base="$(basename "$f" .seed)"

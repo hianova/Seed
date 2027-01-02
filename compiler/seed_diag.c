@@ -113,6 +113,20 @@ void seed_catalog_compact(const seed_unit_t *u, seed_buf_t *out) {
             if (fn->effect_mask & SEED_EFF_GPU) {
                 if (!first) seed_buf_puts(out, ",");
                 seed_buf_puts(out, "Gpu");
+                first = false;
+            }
+            if (fn->effect_mask & SEED_EFF_ERASE) {
+                if (!first) seed_buf_puts(out, ",");
+                seed_buf_puts(out, "Erase(");
+                seed_buf_put_u64(out, (uint64_t)fn->erase_cap);
+                seed_buf_putc(out, ')');
+                first = false;
+            }
+            if (fn->effect_mask & SEED_EFF_SCALE) {
+                if (!first) seed_buf_puts(out, ",");
+                seed_buf_puts(out, "Scale(");
+                seed_buf_put_u64(out, (uint64_t)fn->scale_depth_max);
+                seed_buf_putc(out, ')');
             }
             seed_buf_putc(out, ']');
         }

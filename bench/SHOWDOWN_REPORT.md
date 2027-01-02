@@ -248,3 +248,76 @@ Seed v1.0 在維持 **22 個保留字不變**、**零堆積**、**純 GPR** 與 
 - `build/mp4_h264_seed.wasm`: **`5,713 B`** (`exp=17`) — `boxes=2 sps=p100_l40_1920x1080`
 - `build/zlib_inflate_seed.wasm`: **`9,433 B`** (`exp=26`) — `adler32=0x20567B01 inflate=60B->376B`
 - `build/png_seed.wasm`: **`11,802 B`** (`exp=33`) — `4x4_rgba=64B exact=true`
+
+---
+
+## 11. v5.2.0 效能優化前後實測對照（P-Core Warmed + 3 後端優化 + `--ring0-strict`）
+
+> **量測方法註記**：Apple Silicon 上剛編譯完的新二進位檔偶爾會被排進 E-core QoS（冷跑約慢 `2×`），所有對比數據均在 1–2 次 warm-up 後量測。
+
+### 優化摘要
+1. **`compiler/seed_emit_c17.c`**：僅在含 `Secret<T>` / `SEED_EFF_SECRET` 的函式輸出 `seed_secret_mux_u64` 與非短路 `seed_bool_and64/or64`；公開函式改用無 `__asm__` barrier 的 `seed_mux_u64` 與原生 `&&`/`||`；`seed_slice_copy_u8` 新增 8-byte Pure-GPR LE 字組迴圈（保留 `1..7` byte RLE 重疊語意）。
+2. **`bench/showdown/lz4_seed.seed`**：匹配延伸改用 8-byte `slice_load_u64_le` + `ctz(d) >> 3`；非重疊 match copy (`off >= 8`) 改用 8-byte `slice_load/store_u64_le`。
+3. **`bench/showdown/zlib_inflate_seed.seed`**：`dist >= 8` match copy 改用 8-byte `slice_load/store_u64_le`。
+4. **`bench/showdown/png_seed.seed`**：將 `match ftype` 提出逐位元組迴圈（Filter 0 走 `slice_copy`），並加入 `Arena<64>` 4-bit nibble CRC-32 LUT（低於 Apple Clang `-ffreestanding` `_bzero` 閾值 `384 B`）。
+
+### Before → After 吞吐與延遲（同機實測）
+
+| 指標 | 優化前（P-core warmed） | 優化後（run 1 / 3× warmed 區間） | 變化 |
+| :--- | ---: | ---: | ---: |
+| **`lz4_seed` 壓縮** | `436.76–458.55 MB/s` | **`572.87 MB/s`** (`567.67–577.10`, `108.3–110.1 µs`) | **`+25.8%–31.1%`** |
+| **`lz4_seed` 解壓** | `722.54–799.23 MB/s` | **`753.01 MB/s`** (`747.61–785.18`, `79.6–83.6 µs`) | 持平高檔 |
+| **`mp4_h264_seed` 解析** | `0.20 µs` | **`0.21–0.24 µs`** | 持平 |
+| **`zlib_inflate_seed` mixed 解壓** | `428.08–435.24 MB/s` | **`469.92 MB/s`** (`438.90–469.92`, `133.0–142.4 µs`) | **`+2.5%–8.0%`** |
+| **`zlib_inflate_seed` struct 解壓** | `1,108.16–1,120.07 MB/s` | **`1,048.66 MB/s`** (`985.80–1,048.66`) | 仍破 1 GB/s |
+| **`png_seed` 128×128 RGBA** | `146.10 MB/s` (`427.8 µs`) | **`169.74 MB/s`** (`168.01–169.74`, `368.2–372.0 µs`) | **`+16.2%`** |
+| **`bench_seed` 二進位** | `51,432 B` | **`51,528 B`** | `+96 B` |
+
+> 同輪對照：`C_LZ4=1,316.48 / 6,449.95 MB/s`、`RS_LZ4_FLEX=1,289.53 / 4,435.25 MB/s`、`C_ZLIB=1,255.52 / 4,228.69 MB/s`、`TS_FFLATE (Node)=211.11 / 329.41 MB/s`、`TS_FFLATE (Bun)=80.08 / 111.98 MB/s`、`C_LIBPNG=563.37 MB/s`、`PY_PYPNG=8.74 MB/s`；互解 `ALL_SEED_SHOWDOWN_INTEROP_OK`、`C_DECODE_SEED_LZ4_OK`。
+
+### v5.2.0 `--ring0-strict` 嚴格裸機驗證（`auditor asm --ring0-gate --no-path-leaks --strict` + `auditor bug --check-nsw --strict`）
+
+| 引擎（Wrapper Entry） | `functions` | `insns` | `max_stack` | `undef` | `path_leaks` | `fp_simd` | `div` | `indirect_br` | `nsw findings` | `ok` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **`lz4_seed`** (`xxh32/comp/dec`) | `4` | `1,095` | `96 B` | `0` | `0` | `0` | `0` | `0` | `0` | **`true`** |
+| **`mp4_h264_seed`** (`h264_parse_sps`) | `1` | `1,040` | `32 B` | `0` | `0` | `0` | `0` | `0` | `0` | **`true`** |
+| **`zlib_inflate_seed`** (`adler/inflate/zlib`) | `5` | `3,134` | `1,136 B` | `0` | `0` | `0` | `0` | `0` | `0` | **`true`** |
+| **`png_seed`** (`png_decode`) | `2` | `3,775` | `1,136 B` | `0` | `0` | `0` | `0` | `0` | `0` | **`true`** |
+
+---
+
+## 12. v5.4.0 Proof-Carrying Static Bounds Elimination (`BOUNDS_PROVED`) 實測對照
+
+Seed v5.4.0 在不修改任何一行既有 Showdown `.seed` 引擎程式碼的前提下，於 AIR 靜態區間與守衛證明器（[`spec/SeedBoundsProof.lean`](../spec/SeedBoundsProof.lean) 38 條 Pure-`Init` 定理）中自動標記 `SEED_NODE_BOUNDS_PROVED`：凡由 `Fin<N>`、`step(N)`、`Arena<N>` 長度或 `if off + w <= slice_len(s)` 靜態保證不越界之索引與批次讀寫，於 C17 與 ARM64 後端皆零分支直讀直寫（未證明節點則 100% 保留安全邊界檢查）。
+
+### 既有 4 套引擎靜態邊界證明覆蓋（`seed check --bounds-report`）
+
+| 引擎 | `proved` | `unproved` | `total` | `oob` |
+| :--- | ---: | ---: | ---: | ---: |
+| `lz4_seed.seed` | **`42`** | `21` | `63` | **`0`** |
+| `mp4_h264_seed.seed` | **`57`** | `3` | `60` | **`0`** |
+| `zlib_inflate_seed.seed` | **`32`** | `126` | `158` | **`0`** |
+| `png_seed.seed` | **`44`** | `147` | `191` | **`0`** |
+
+### Before → After 吞吐與延遲（3× Warmed `bench_seed` 同機實測）
+
+| 指標 | v5.2.0 優化後（warmed） | **v5.4.0 `BOUNDS_PROVED`（3× warmed 區間）** | 變化 |
+| :--- | ---: | ---: | ---: |
+| **`lz4_seed` 壓縮** | `572.87 MB/s` (`108.3–110.1 µs`) | **`646.33–649.01 MB/s`** (`615.76–649.01`, `96.3–101.5 µs`) | **`+13.3%`** |
+| **`lz4_seed` 解壓** | `753.01 MB/s` (`79.6–83.6 µs`) | **`730.14–772.56 MB/s`** (`80.9–85.6 µs`) | 持平高檔 |
+| **`mp4_h264_seed` 解析** | `0.21 µs/op` | **`0.18 µs/op`** | **`-14.3%`（更快）** |
+| **`zlib_inflate_seed` mixed 解壓** | `469.92 MB/s` (`133.0–142.4 µs`) | **`460.91–475.65 MB/s`** (`131.4–135.6 µs`) | **`+1.2%`** |
+| **`zlib_inflate_seed` struct 解壓** | `1,048.66 MB/s` | **`1,096.49 MB/s`** | **`+4.6%`** |
+| **`png_seed` 128×128 RGBA** | `169.74 MB/s` (`368.2–372.0 µs`) | **`175.27–176.95 MB/s`** (`353.2–356.6 µs`) | **`+4.2%`** |
+| **`bench_seed` 二進位** | `51,528 B` | **`51,528 B`** | `0 B` |
+
+> 同輪對照：`C_LZ4=1,315.37 / 6,544.50 MB/s`、`RS_LZ4_FLEX=1,385.49 / 4,540.30 MB/s`、`C_ZLIB=1,288.66 / 4,292.58 MB/s`、`TS_FFLATE (Node)=217.31 / 333.48 MB/s`、`TS_FFLATE (Bun)=82.72 / 114.76 MB/s`、`C_LIBPNG=570.78 MB/s`、`PY_PYPNG=8.90 MB/s`；互解 `ALL_SEED_SHOWDOWN_INTEROP_OK`、`C_DECODE_SEED_LZ4_OK`。
+
+### v5.4.0 `--ring0-strict` 嚴格裸機驗證（指令數同步下降，全 4 引擎 `ok=true`、`findings=0`）
+
+| 引擎（Wrapper Entry） | `functions` | `insns` (vs v5.2.0) | `max_stack` | `undef` | `path_leaks` | `fp_simd` | `div` | `indirect_br` | `nsw findings` | `ok` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **`lz4_seed`** (`xxh32/comp/dec`) | `4` | **`1,092`** (`-3`) | `96 B` | `0` | `0` | `0` | `0` | `0` | `0` | **`true`** |
+| **`mp4_h264_seed`** (`mp4/sps`) | `2` | **`1,162`** | `368 B` | `0` | `0` | `0` | `0` | `0` | `0` | **`true`** |
+| **`zlib_inflate_seed`** (`adler/zlib`) | `3` | **`2,993`** (`-141`) | `1,136 B` | `0` | `0` | `0` | `0` | `0` | `0` | **`true`** |
+| **`png_seed`** (`png_decode`) | `2` | **`3,668`** (`-107`) | `1,136 B` | `0` | `0` | `0` | `0` | `0` | `0` | **`true`** |

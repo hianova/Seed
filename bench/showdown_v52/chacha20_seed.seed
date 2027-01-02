@@ -1,0 +1,303 @@
+namespace chacha20_seed
+
+// ============================================================================
+// RFC 8439 ChaCha20-IETF (Pure-GPR Ring-0 + Landauer Erase(0) + Secret<T> + rev)
+// ============================================================================
+
+pub fn rotl32(x: u64, n: u64) -> u64 {
+    let v: u64 = x & 0xFFFFFFFF
+    ((v << n) | (v >> (32 wrap- n))) & 0xFFFFFFFF
+}
+
+// Pure bijective 1-scalar ARX round (verifiable by `seed rev` over all 2^64 inputs)
+pub fn chacha_arx_bij(x: u64) -> u64 {
+    let a: u64 = x wrap+ 0x617078653320646E
+    let b: u64 = rotl(a, 16)
+    let c: u64 = b wrap+ 0x79622D326B206574
+    let d: u64 = rotl(c, 12)
+    d ^ 0x6170786579622D32
+}
+
+// Landauer Erase(0) Bennett clean-channel ARX step: computes mix into anc,
+// copies output, then cleanly uncomputes anc back to 0 (Z3 QF_BV provable).
+pub fn chacha_arx_bennett(x: u64, y: u64) needs [Erase(0)] -> u64 {
+    let mut anc: u64 = 0
+    anc = anc ^ (rotl(x wrap+ y, 16) ^ 0x617078653320646E)
+    let out: u64 = anc ^ (x wrap+ 0x79622D326B206574)
+    anc = anc ^ (rotl(x wrap+ y, 16) ^ 0x617078653320646E)
+    uncompute(anc)
+    out
+}
+
+// Constant-time branchless Secret<u64> quarter-round selector (cond_br=0)
+pub fn chacha_secret_mix(a: Secret<u64>, b: Secret<u64>, flag: Secret<bool>) -> Secret<u64> {
+    let s1: Secret<u64> = a wrap+ b
+    let s2: Secret<u64> = rotl(s1 ^ b, 16)
+    let s3: Secret<u64> = s1 wrap+ s2
+    select(flag, s3, s2)
+}
+
+pub fn qr_store(mut ws: Slice<u8>, base: u64, ia: u64, ib: u64, ic: u64, id: u64) -> u64 {
+    let oa: u64 = base wrap+ (ia << 2)
+    let ob: u64 = base wrap+ (ib << 2)
+    let oc: u64 = base wrap+ (ic << 2)
+    let od: u64 = base wrap+ (id << 2)
+    let mut a: u64 = slice_load_u32_le(ws, oa)
+    let mut b: u64 = slice_load_u32_le(ws, ob)
+    let mut c: u64 = slice_load_u32_le(ws, oc)
+    let mut d: u64 = slice_load_u32_le(ws, od)
+    a = (a wrap+ b) & 0xFFFFFFFF
+    d = rotl32(d ^ a, 16)
+    c = (c wrap+ d) & 0xFFFFFFFF
+    b = rotl32(b ^ c, 12)
+    a = (a wrap+ b) & 0xFFFFFFFF
+    d = rotl32(d ^ a, 8)
+    c = (c wrap+ d) & 0xFFFFFFFF
+    b = rotl32(b ^ c, 7)
+    let _sa = slice_store_u32_le(ws, oa, a)
+    let _sb = slice_store_u32_le(ws, ob, b)
+    let _sc = slice_store_u32_le(ws, oc, c)
+    slice_store_u32_le(ws, od, d)
+}
+
+pub fn chacha20_init_state(mut ws: Slice<u8>, key_off: u64, nonce_off: u64, ctr: u64) -> u64 {
+    // 0x20000: initial state (64 B), 0x20040: working state (64 B)
+    let sb: u64 = 0x20000
+    let _c0 = slice_store_u32_le(ws, sb wrap+ 0, 0x61707865)
+    let _c1 = slice_store_u32_le(ws, sb wrap+ 4, 0x3320646E)
+    let _c2 = slice_store_u32_le(ws, sb wrap+ 8, 0x79622D32)
+    let _c3 = slice_store_u32_le(ws, sb wrap+ 12, 0x6B206574)
+    step(8) i {
+        let kv: u64 = slice_load_u32_le(ws, key_off wrap+ (i << 2))
+        let _sk = slice_store_u32_le(ws, sb wrap+ ((i wrap+ 4) << 2), kv)
+    }
+    let _ct = slice_store_u32_le(ws, sb wrap+ 48, ctr & 0xFFFFFFFF)
+    step(3) i {
+        let nv: u64 = slice_load_u32_le(ws, nonce_off wrap+ (i << 2))
+        let _sn = slice_store_u32_le(ws, sb wrap+ ((i wrap+ 13) << 2), nv)
+    }
+    0
+}
+
+pub fn chacha20_block(mut ws: Slice<u8>, key_off: u64, nonce_off: u64, ctr: u64, out_off: u64) -> u64 {
+    let s0: R4 = r4_pack(0x61707865, 0x3320646E, 0x79622D32, 0x6B206574)
+    let s1: R4 = r4_load(ws, key_off)
+    let s2: R4 = r4_load(ws, key_off wrap+ 16)
+    let s3: R4 = r4_pack(
+        ctr & 0xFFFFFFFF,
+        slice_load_u32_le(ws, nonce_off),
+        slice_load_u32_le(ws, nonce_off wrap+ 4),
+        slice_load_u32_le(ws, nonce_off wrap+ 8),
+    )
+    let mut x0: R4 = s0
+    let mut x1: R4 = s1
+    let mut x2: R4 = s2
+    let mut x3: R4 = s3
+    step(10) _r {
+        // Column round (4 columns simultaneously in R4)
+        x0 = r4_add(x0, x1); x3 = r4_rotl(r4_xor(x3, x0), 16); x2 = r4_add(x2, x3); x1 = r4_rotl(r4_xor(x1, x2), 12)
+        x0 = r4_add(x0, x1); x3 = r4_rotl(r4_xor(x3, x0), 8);  x2 = r4_add(x2, x3); x1 = r4_rotl(r4_xor(x1, x2), 7)
+        // Diagonal shift
+        x1 = r4_shuf(x1, 1); x2 = r4_shuf(x2, 2); x3 = r4_shuf(x3, 3)
+        // Diagonal round (4 diagonals simultaneously in R4)
+        x0 = r4_add(x0, x1); x3 = r4_rotl(r4_xor(x3, x0), 16); x2 = r4_add(x2, x3); x1 = r4_rotl(r4_xor(x1, x2), 12)
+        x0 = r4_add(x0, x1); x3 = r4_rotl(r4_xor(x3, x0), 8);  x2 = r4_add(x2, x3); x1 = r4_rotl(r4_xor(x1, x2), 7)
+        // Un-shift back to row order
+        x1 = r4_shuf(x1, 3); x2 = r4_shuf(x2, 2); x3 = r4_shuf(x3, 1)
+    }
+    let mut _st: u64 = r4_store(ws, out_off, r4_add(x0, s0))
+    _st = r4_store(ws, out_off wrap+ 16, r4_add(x1, s1))
+    _st = r4_store(ws, out_off wrap+ 32, r4_add(x2, s2))
+    r4_store(ws, out_off wrap+ 48, r4_add(x3, s3))
+}
+
+// Pure-leaf 4-block (256 B) interleaved R4 ChaCha20 XOR kernel:
+// saturates all 4 NEON execution pipes with zero calls and BOUNDS_PROVED loads/stores.
+pub fn chacha20_xor4_blocks(
+    mut ws: Slice<u8>,
+    data_off: u64,
+    nquads: u64,
+    key_off: u64,
+    nonce_off: u64,
+    init_ctr: u64,
+) -> u64 {
+    let s0: R4 = r4_pack(0x61707865, 0x3320646E, 0x79622D32, 0x6B206574)
+    let s1: R4 = r4_load(ws, key_off)
+    let s2: R4 = r4_load(ws, key_off wrap+ 16)
+    let n0: u64 = slice_load_u32_le(ws, nonce_off)
+    let n1: u64 = slice_load_u32_le(ws, nonce_off wrap+ 4)
+    let n2: u64 = slice_load_u32_le(ws, nonce_off wrap+ 8)
+    let mut _st: u64 = 0
+    step(1024, nquads) qi {
+        let base_p: u64 = data_off wrap+ (qi << 8)
+        let ctr0: u64 = init_ctr wrap+ (qi << 2)
+        let sa3: R4 = r4_pack(ctr0 & 0xFFFFFFFF, n0, n1, n2)
+        let sb3: R4 = r4_pack((ctr0 wrap+ 1) & 0xFFFFFFFF, n0, n1, n2)
+        let sc3: R4 = r4_pack((ctr0 wrap+ 2) & 0xFFFFFFFF, n0, n1, n2)
+        let sd3: R4 = r4_pack((ctr0 wrap+ 3) & 0xFFFFFFFF, n0, n1, n2)
+        let mut a0: R4 = s0; let mut a1: R4 = s1; let mut a2: R4 = s2; let mut a3: R4 = sa3
+        let mut b0: R4 = s0; let mut b1: R4 = s1; let mut b2: R4 = s2; let mut b3: R4 = sb3
+        let mut u0: R4 = s0; let mut u1: R4 = s1; let mut u2: R4 = s2; let mut u3: R4 = sc3
+        let mut v0: R4 = s0; let mut v1: R4 = s1; let mut v2: R4 = s2; let mut v3: R4 = sd3
+        step(10) _r {
+            // Column round across 4 independent blocks
+            a0 = r4_add(a0, a1); b0 = r4_add(b0, b1); u0 = r4_add(u0, u1); v0 = r4_add(v0, v1)
+            a3 = r4_rotl(r4_xor(a3, a0), 16); b3 = r4_rotl(r4_xor(b3, b0), 16); u3 = r4_rotl(r4_xor(u3, u0), 16); v3 = r4_rotl(r4_xor(v3, v0), 16)
+            a2 = r4_add(a2, a3); b2 = r4_add(b2, b3); u2 = r4_add(u2, u3); v2 = r4_add(v2, v3)
+            a1 = r4_rotl(r4_xor(a1, a2), 12); b1 = r4_rotl(r4_xor(b1, b2), 12); u1 = r4_rotl(r4_xor(u1, u2), 12); v1 = r4_rotl(r4_xor(v1, v2), 12)
+            a0 = r4_add(a0, a1); b0 = r4_add(b0, b1); u0 = r4_add(u0, u1); v0 = r4_add(v0, v1)
+            a3 = r4_rotl(r4_xor(a3, a0), 8);  b3 = r4_rotl(r4_xor(b3, b0), 8);  u3 = r4_rotl(r4_xor(u3, u0), 8);  v3 = r4_rotl(r4_xor(v3, v0), 8)
+            a2 = r4_add(a2, a3); b2 = r4_add(b2, b3); u2 = r4_add(u2, u3); v2 = r4_add(v2, v3)
+            a1 = r4_rotl(r4_xor(a1, a2), 7);  b1 = r4_rotl(r4_xor(b1, b2), 7);  u1 = r4_rotl(r4_xor(u1, u2), 7);  v1 = r4_rotl(r4_xor(v1, v2), 7)
+            // Diagonal shift
+            a1 = r4_shuf(a1, 1); b1 = r4_shuf(b1, 1); u1 = r4_shuf(u1, 1); v1 = r4_shuf(v1, 1)
+            a2 = r4_shuf(a2, 2); b2 = r4_shuf(b2, 2); u2 = r4_shuf(u2, 2); v2 = r4_shuf(v2, 2)
+            a3 = r4_shuf(a3, 3); b3 = r4_shuf(b3, 3); u3 = r4_shuf(u3, 3); v3 = r4_shuf(v3, 3)
+            // Diagonal round across 4 independent blocks
+            a0 = r4_add(a0, a1); b0 = r4_add(b0, b1); u0 = r4_add(u0, u1); v0 = r4_add(v0, v1)
+            a3 = r4_rotl(r4_xor(a3, a0), 16); b3 = r4_rotl(r4_xor(b3, b0), 16); u3 = r4_rotl(r4_xor(u3, u0), 16); v3 = r4_rotl(r4_xor(v3, v0), 16)
+            a2 = r4_add(a2, a3); b2 = r4_add(b2, b3); u2 = r4_add(u2, u3); v2 = r4_add(v2, v3)
+            a1 = r4_rotl(r4_xor(a1, a2), 12); b1 = r4_rotl(r4_xor(b1, b2), 12); u1 = r4_rotl(r4_xor(u1, u2), 12); v1 = r4_rotl(r4_xor(v1, v2), 12)
+            a0 = r4_add(a0, a1); b0 = r4_add(b0, b1); u0 = r4_add(u0, u1); v0 = r4_add(v0, v1)
+            a3 = r4_rotl(r4_xor(a3, a0), 8);  b3 = r4_rotl(r4_xor(b3, b0), 8);  u3 = r4_rotl(r4_xor(u3, u0), 8);  v3 = r4_rotl(r4_xor(v3, v0), 8)
+            a2 = r4_add(a2, a3); b2 = r4_add(b2, b3); u2 = r4_add(u2, u3); v2 = r4_add(v2, v3)
+            a1 = r4_rotl(r4_xor(a1, a2), 7);  b1 = r4_rotl(r4_xor(b1, b2), 7);  u1 = r4_rotl(r4_xor(u1, u2), 7);  v1 = r4_rotl(r4_xor(v1, v2), 7)
+            // Un-shift
+            a1 = r4_shuf(a1, 3); b1 = r4_shuf(b1, 3); u1 = r4_shuf(u1, 3); v1 = r4_shuf(v1, 3)
+            a2 = r4_shuf(a2, 2); b2 = r4_shuf(b2, 2); u2 = r4_shuf(u2, 2); v2 = r4_shuf(v2, 2)
+            a3 = r4_shuf(a3, 1); b3 = r4_shuf(b3, 1); u3 = r4_shuf(u3, 1); v3 = r4_shuf(v3, 1)
+        }
+        if base_p + 256 <= slice_len(ws) {
+            _st = r4_store(ws, base_p, r4_xor(r4_load(ws, base_p), r4_add(a0, s0)))
+            _st = r4_store(ws, base_p wrap+ 16, r4_xor(r4_load(ws, base_p wrap+ 16), r4_add(a1, s1)))
+            _st = r4_store(ws, base_p wrap+ 32, r4_xor(r4_load(ws, base_p wrap+ 32), r4_add(a2, s2)))
+            _st = r4_store(ws, base_p wrap+ 48, r4_xor(r4_load(ws, base_p wrap+ 48), r4_add(a3, sa3)))
+            _st = r4_store(ws, base_p wrap+ 64, r4_xor(r4_load(ws, base_p wrap+ 64), r4_add(b0, s0)))
+            _st = r4_store(ws, base_p wrap+ 80, r4_xor(r4_load(ws, base_p wrap+ 80), r4_add(b1, s1)))
+            _st = r4_store(ws, base_p wrap+ 96, r4_xor(r4_load(ws, base_p wrap+ 96), r4_add(b2, s2)))
+            _st = r4_store(ws, base_p wrap+ 112, r4_xor(r4_load(ws, base_p wrap+ 112), r4_add(b3, sb3)))
+            _st = r4_store(ws, base_p wrap+ 128, r4_xor(r4_load(ws, base_p wrap+ 128), r4_add(u0, s0)))
+            _st = r4_store(ws, base_p wrap+ 144, r4_xor(r4_load(ws, base_p wrap+ 144), r4_add(u1, s1)))
+            _st = r4_store(ws, base_p wrap+ 160, r4_xor(r4_load(ws, base_p wrap+ 160), r4_add(u2, s2)))
+            _st = r4_store(ws, base_p wrap+ 176, r4_xor(r4_load(ws, base_p wrap+ 176), r4_add(u3, sc3)))
+            _st = r4_store(ws, base_p wrap+ 192, r4_xor(r4_load(ws, base_p wrap+ 192), r4_add(v0, s0)))
+            _st = r4_store(ws, base_p wrap+ 208, r4_xor(r4_load(ws, base_p wrap+ 208), r4_add(v1, s1)))
+            _st = r4_store(ws, base_p wrap+ 224, r4_xor(r4_load(ws, base_p wrap+ 224), r4_add(v2, s2)))
+            _st = r4_store(ws, base_p wrap+ 240, r4_xor(r4_load(ws, base_p wrap+ 240), r4_add(v3, sd3)))
+        }
+    }
+    _st
+}
+
+pub fn chacha20_xor_buf(mut ws: Slice<u8>, data_off: u64, len: u64, key_off: u64, nonce_off: u64, init_ctr: u64) -> u64 {
+    let nquads: u64 = len >> 8
+    if nquads > 0 {
+        let _q: u64 = chacha20_xor4_blocks(ws, data_off, nquads, key_off, nonce_off, init_ctr)
+    }
+    let done4: u64 = nquads << 8
+    let rem_all: u64 = len wrap- done4
+    if rem_all > 0 {
+        let ks_off: u64 = 0x20080
+        let nblks: u64 = (rem_all wrap+ 63) >> 6
+        let base_ctr: u64 = init_ctr wrap+ (nquads << 2)
+        step(4, nblks) bi {
+            let _bl = chacha20_block(ws, key_off, nonce_off, base_ctr wrap+ bi, ks_off)
+            let boff: u64 = done4 wrap+ (bi << 6)
+            let rem: u64 = len wrap- boff
+            let take: u64 = select(rem < 64, rem, 64)
+            let base_p: u64 = data_off wrap+ boff
+            if take == 64 {
+                let mut _st: u64 = r4_store(ws, base_p, r4_xor(r4_load(ws, base_p), r4_load(ws, ks_off)))
+                _st = r4_store(ws, base_p wrap+ 16, r4_xor(r4_load(ws, base_p wrap+ 16), r4_load(ws, ks_off wrap+ 16)))
+                _st = r4_store(ws, base_p wrap+ 32, r4_xor(r4_load(ws, base_p wrap+ 32), r4_load(ws, ks_off wrap+ 32)))
+                _st = r4_store(ws, base_p wrap+ 48, r4_xor(r4_load(ws, base_p wrap+ 48), r4_load(ws, ks_off wrap+ 48)))
+            } else {
+                let nw8: u64 = take >> 3
+                step(8, nw8) j {
+                    let jo: u64 = j << 3
+                    let _x = slice_store_u64_le(ws, base_p wrap+ jo, slice_load_u64_le(ws, base_p wrap+ jo) ^ slice_load_u64_le(ws, ks_off wrap+ jo))
+                }
+                let done8: u64 = nw8 << 3
+                step(8, take wrap- done8) j {
+                    let p: u64 = (base_p wrap+ done8) wrap+ j
+                    ws[p] = ws[p] ^ ws[(ks_off wrap+ done8) wrap+ j]
+                }
+            }
+        }
+    }
+    0
+}
+
+pub fn write_rfc_key_nonce(mut ws: Slice<u8>, key_off: u64, nonce_off: u64) -> u64 {
+    step(32) i {
+        ws[key_off wrap+ i] = i
+    }
+    step(12) i {
+        ws[nonce_off wrap+ i] = 0
+    }
+    ws[nonce_off wrap+ 3] = 0x09
+    ws[nonce_off wrap+ 7] = 0x4A
+    0
+}
+
+pub fn write_hex_bytes(mut ws: Slice<u8>, src_off: u64, n: u64, dst_off: u64) -> u64 {
+    step(64, n) i {
+        let b: u64 = ws[src_off wrap+ i]
+        let hi: u64 = (b >> 4) & 0xF
+        let lo: u64 = b & 0xF
+        ws[dst_off wrap+ (i << 1)] = select(hi < 10, hi wrap+ 48, hi wrap+ 87)
+        ws[(dst_off wrap+ (i << 1)) wrap+ 1] = select(lo < 10, lo wrap+ 48, lo wrap+ 87)
+    }
+    ws[dst_off wrap+ (n << 1)] = 10
+    0
+}
+
+pub fn main() needs [HostIO] -> u64 {
+    // Reads stdin into ws[0..65536), XORs with RFC 8439 key/nonce/ctr=1, writes raw bytes to stdout
+    let mut ws: Slice<u8> = host_workspace()
+    let mut total: u64 = 0
+    let mut eof: u64 = 0
+    step(1024) _k where (eof == 0) && (total < 65536) {
+        let avail: u64 = 65536 wrap- total
+        let want: u64 = select(avail < 4096, avail, 4096)
+        let nr: u64 = host_stdin_read(subslice(ws, total, want))
+        if nr == 0 {
+            eof = 1
+        } else {
+            total = total wrap+ nr
+        }
+    }
+    let _kn = write_rfc_key_nonce(ws, 0x20200, 0x20220)
+    let _xr = chacha20_xor_buf(ws, 0, total, 0x20200, 0x20220, 1)
+    let mut sent: u64 = 0
+    step(1024) _j where sent < total {
+        let rem: u64 = total wrap- sent
+        let want: u64 = select(rem < 4096, rem, 4096)
+        let nw: u64 = host_stdout_write(subslice(ws, sent, want))
+        if nw == 0 {
+            sent = total
+        } else {
+            sent = sent wrap+ nw
+        }
+    }
+    0
+}
+
+test "rfc8439_section_2_3_2_block" {
+    let mut a: Arena<384>
+    let mut ws: Slice<u8> = slice_of(a, 384)
+    let _kn = write_rfc_key_nonce(ws, 0, 32)
+    let _bl = chacha20_block(ws, 0, 32, 1, 64)
+    assert_eq(slice_load_u32_le(ws, 64), 0xE4E7F110)
+    assert_eq(slice_load_u32_le(ws, 68), 0x15593BD1)
+    assert_eq(slice_load_u32_le(ws, 124), 0x4E3C50A2)
+}
+
+test "bennett_arx_exact" {
+    let r: u64 = chacha_arx_bennett(0x1122334455667788, 0x99AABBCCDDEEFF00)
+    assert_eq(r, (rotl(0x1122334455667788 wrap+ 0x99AABBCCDDEEFF00, 16) ^ 0x617078653320646E) ^ (0x1122334455667788 wrap+ 0x79622D326B206574))
+}
+
+property "arx_bij_deterministic" (x: u64) {
+    assert_eq(chacha_arx_bij(x), rotl((rotl(x wrap+ 0x617078653320646E, 16)) wrap+ 0x79622D326B206574, 12) ^ 0x6170786579622D32)
+}

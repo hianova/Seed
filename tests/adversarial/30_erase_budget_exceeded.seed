@@ -1,0 +1,5 @@
+namespace adv_erase_exceeded
+
+pub fn leaky_mask(x: u64) needs [Erase(0)] -> u64 {
+    x & 255
+}

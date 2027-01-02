@@ -8,15 +8,16 @@
 #include "seed_common.h"
 
 /* ============================================================================
- * SEED_MCP — Zero-Heap Stdio JSON-RPC 2.0 MCP Server (v5.0.0)
+ * SEED_MCP — Zero-Heap Stdio JSON-RPC 2.0 MCP Server (v5.4.0)
  * ============================================================================
  * Protocol: newline-delimited JSON-RPC 2.0 over stdin/stdout (flushed cleanly).
  * Methods:
  *   initialize, notifications/initialized, ping, tools/list, tools/call
- * Native zero-heap tools (15 total):
+ * Native zero-heap tools (17 total):
  *   seed_check, seed_catalog, seed_mdl, seed_audit_lean, seed_fmt,
  *   seed_pkg_check, seed_phase, seed_test, seed_fix, seed_vcs_put,
- *   seed_vcs_merge, seed_synth, seed_opt, seed_cegar_guard, seed_cegar_lean
+ *   seed_vcs_merge, seed_synth, seed_opt, seed_cegar_guard, seed_cegar_lean,
+ *   seed_thermo, seed_holo
  * ============================================================================ */
 
 extern int seed_pkg_check_to_buf(const char *dir, seed_buf_t *out);
@@ -1014,6 +1015,36 @@ static bool mcp_tool_seed_cegar_lean(const char *args, size_t alen, seed_buf_t *
     return true;
 }
 
+static bool mcp_tool_seed_thermo(const char *args, size_t alen, seed_buf_t *out, bool *is_err) {
+    size_t plen = 0U;
+    if (!mcp_json_get_str(args, alen, "path", g_mcp_arg_path, sizeof(g_mcp_arg_path), &plen) ||
+        plen == 0U) {
+        seed_buf_puts(out, "E0105 mcp:0 missing required argument `path`\n");
+        *is_err = true;
+        return true;
+    }
+    bool prove_smt = false;
+    (void)mcp_json_get_bool(args, alen, "prove", &prove_smt);
+    bool ok = false;
+    (void)seed_thermo_to_buf(g_mcp_arg_path, prove_smt, false, out, &ok);
+    *is_err = !ok;
+    return true;
+}
+
+static bool mcp_tool_seed_holo(const char *args, size_t alen, seed_buf_t *out, bool *is_err) {
+    size_t plen = 0U;
+    if (!mcp_json_get_str(args, alen, "path", g_mcp_arg_path, sizeof(g_mcp_arg_path), &plen) ||
+        plen == 0U) {
+        seed_buf_puts(out, "E0105 mcp:0 missing required argument `path`\n");
+        *is_err = true;
+        return true;
+    }
+    bool ok = false;
+    (void)seed_holo_to_buf(g_mcp_arg_path, false, out, &ok);
+    *is_err = !ok;
+    return true;
+}
+
 static void mcp_emit_response_prefix(seed_buf_t *resp, const char *id_raw) {
     seed_buf_puts(resp, "{\"jsonrpc\":\"2.0\",\"id\":");
     seed_buf_puts(resp, (id_raw && id_raw[0] != '\0') ? id_raw : "null");
@@ -1112,7 +1143,17 @@ static void mcp_emit_tools_list(seed_buf_t *resp, const char *id_raw) {
         "\"description\":\"Verify a Lean 4 proof against Anti-Lobotomy challenge signature lock, optional twin .seed QF_BV refutation, and Lean typechecker\","
         "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
         "\"challenge_path\":{\"type\":\"string\"},\"candidate_path\":{\"type\":\"string\"},"
-        "\"seed_path\":{\"type\":\"string\"}},\"required\":[\"challenge_path\",\"candidate_path\"]}}");
+        "\"seed_path\":{\"type\":\"string\"}},\"required\":[\"challenge_path\",\"candidate_path\"]}},");
+    seed_buf_puts(resp,
+        "{\"name\":\"seed_thermo\","
+        "\"description\":\"Compute per-function Landauer bit erasure ledger and optionally prove uncompute(anc)==0 via Z3 QF_BV\","
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+        "\"path\":{\"type\":\"string\"},\"prove\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}},");
+    seed_buf_puts(resp,
+        "{\"name\":\"seed_holo\","
+        "\"description\":\"Inspect bounded holographic Scale(L) geometry (depth, fanout, leaves, horizon, stack, coupled Landauer bits)\","
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+        "\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}");
     seed_buf_puts(resp, "]}}\n");
 }
 
@@ -1161,7 +1202,7 @@ static void mcp_handle_line(const char *line, size_t len) {
         seed_buf_puts(&resp,
             ",\"result\":{\"protocolVersion\":\"2024-11-05\","
             "\"capabilities\":{\"tools\":{}},"
-            "\"serverInfo\":{\"name\":\"seed-mcp\",\"version\":\"5.0.0\"}}}\n");
+            "\"serverInfo\":{\"name\":\"seed-mcp\",\"version\":\"5.4.0\"}}}\n");
         fputs(g_mcp_resp, stdout);
         fflush(stdout);
         return;
@@ -1244,6 +1285,10 @@ static void mcp_handle_line(const char *line, size_t len) {
             (void)mcp_tool_seed_cegar_guard(args, alen, &txt, &is_err);
         } else if (seed_streq(g_mcp_tool, "seed_cegar_lean")) {
             (void)mcp_tool_seed_cegar_lean(args, alen, &txt, &is_err);
+        } else if (seed_streq(g_mcp_tool, "seed_thermo")) {
+            (void)mcp_tool_seed_thermo(args, alen, &txt, &is_err);
+        } else if (seed_streq(g_mcp_tool, "seed_holo")) {
+            (void)mcp_tool_seed_holo(args, alen, &txt, &is_err);
         } else {
             known = false;
         }

@@ -376,6 +376,9 @@ static const char *lsp_intrinsic_doc(const char *name) {
     if (seed_streq(name, "slice_load_u32_le")) return "`slice_load_u32_le(s, off)` — bounds-checked LE u32 load";
     if (seed_streq(name, "slice_load_u64_le")) return "`slice_load_u64_le(s, off)` — bounds-checked LE u64 load";
     if (seed_streq(name, "slice_store_u32_le")) return "`slice_store_u32_le(dst, off, v)` — bounds-checked LE u32 store";
+    if (seed_streq(name, "slice_store_u64_le")) return "`slice_store_u64_le(dst, off, v)` — bounds-checked LE u64 store";
+    if (seed_streq(name, "pack_u64")) return "`pack_u64(\"...\")` — compile-time <=8B LE u64 constant";
+    if (seed_streq(name, "host_workspace")) return "`host_workspace() -> mut Slice<u8>` — 4 MiB static RW BSS workspace (HostIO)";
     if (seed_streq(name, "assert_eq")) return "`assert_eq(lhs, rhs)` — KAT assertion (auto-projected to Lean 4 `theorem`)";
     return NULL;
 }
@@ -451,6 +454,18 @@ static void lsp_handle_hover(const char *id, const char *json) {
         seed_buf_put_u64(&hb, (uint64_t)fn->betti1);
         seed_buf_puts(&hb, "` | eff: `");
         seed_buf_put_hex64(&hb, (uint64_t)fn->effect_mask);
+        if ((fn->effect_mask & SEED_EFF_ERASE) != 0U) {
+            seed_buf_puts(&hb, "` | erase: `");
+            seed_buf_put_u64(&hb, (uint64_t)fn->erase_used);
+            seed_buf_putc(&hb, '/');
+            seed_buf_put_u64(&hb, (uint64_t)fn->erase_cap);
+        }
+        if ((fn->effect_mask & SEED_EFF_SCALE) != 0U) {
+            seed_buf_puts(&hb, "` | scale: `");
+            seed_buf_put_u64(&hb, (uint64_t)fn->scale_depth_max);
+            seed_buf_puts(&hb, " leaves=");
+            seed_buf_put_u64(&hb, (uint64_t)fn->holo_leaves);
+        }
         seed_buf_puts(&hb, "` | abi: `");
         seed_buf_put_hex64(&hb, fn->abi_hash);
         seed_buf_putc(&hb, '`');

@@ -152,6 +152,12 @@ void seed_sdag_compute_hashes(seed_unit_t *u) {
         uint64_t fh = UINT64_C(0xCBF29CE484222325);
         fh = (fh ^ (uint64_t)fn->effect_mask) * prime;
         fh = (fh ^ (uint64_t)fn->magic_cap) * prime;
+        if ((fn->effect_mask & SEED_EFF_ERASE) != 0U) {
+            fh = (fh ^ (uint64_t)fn->erase_cap) * prime;
+        }
+        if ((fn->effect_mask & SEED_EFF_SCALE) != 0U) {
+            fh = (fh ^ (uint64_t)fn->scale_depth_max) * prime;
+        }
         fh = (fh ^ (uint64_t)fn->param_count) * prime;
         if (fn->ret_slot < u->slot_count) {
             fh = (fh ^ sdag_fnv1a64_bytes(&u->slots[fn->ret_slot], sizeof(seed_slot_rec_t))) * prime;
@@ -451,6 +457,14 @@ size_t seed_sdag_encode_col_full(const seed_unit_t *u, uint8_t *dst, size_t cap,
                 !sdag_leb_put(dst, cap, &pos, (uint64_t)fn->body_root)) {
                 return 0U;
             }
+            if ((fn->effect_mask & SEED_EFF_ERASE) != 0U &&
+                !sdag_leb_put(dst, cap, &pos, (uint64_t)fn->erase_cap)) {
+                return 0U;
+            }
+            if ((fn->effect_mask & SEED_EFF_SCALE) != 0U &&
+                !sdag_leb_put(dst, cap, &pos, (uint64_t)fn->scale_depth_max)) {
+                return 0U;
+            }
             for (uint32_t pi = 0U; pi < fn->param_count; ++pi) {
                 const seed_param_t *p = &fn->params[pi];
                 if (!sdag_leb_put(dst, cap, &pos, (uint64_t)p->name_sym) ||
@@ -626,6 +640,15 @@ bool seed_sdag_decode_col_full(const uint8_t *src, size_t len, seed_unit_t *out)
             fn->ret_slot = (uint32_t)v;
             if (!sdag_leb_get(src, len, &pos, &v)) return false;
             fn->body_root = (uint32_t)v;
+            if ((fn->effect_mask & SEED_EFF_ERASE) != 0U) {
+                if (!sdag_leb_get(src, len, &pos, &v)) return false;
+                fn->erase_cap = (uint32_t)v;
+            }
+            if ((fn->effect_mask & SEED_EFF_SCALE) != 0U) {
+                if (!sdag_leb_get(src, len, &pos, &v)) return false;
+                fn->scale_depth_max = (uint8_t)v;
+                fn->scale_param_idx = 0xFFU;
+            }
             for (uint32_t pi = 0U; pi < fn->param_count; ++pi) {
                 seed_param_t *p = &fn->params[pi];
                 if (!sdag_leb_get(src, len, &pos, &v)) return false;

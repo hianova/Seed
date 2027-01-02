@@ -615,7 +615,17 @@ pub fn inflate_huffman_loop(src: Slice<u8>, mut dst: Slice<u8>, mut sc: Slice<u3
                         failed = 1
                     } else {
                         let mp: u64 = di wrap- dist
-                        let _cm: u64 = slice_copy(dst, di, dst, mp, mlen)
+                        if dist >= 8 {
+                            let n8: u64 = mlen >> 3
+                            step(64, n8) k {
+                                let o: u64 = k << 3
+                                let _w: u64 = slice_store_u64_le(dst, di wrap+ o, slice_load_u64_le(dst, mp wrap+ o))
+                            }
+                            let tail: u64 = n8 << 3
+                            let _cm: u64 = slice_copy(dst, di wrap+ tail, dst, mp wrap+ tail, mlen wrap- tail)
+                        } else {
+                            let _cm: u64 = slice_copy(dst, di, dst, mp, mlen)
+                        }
                         di = di wrap+ mlen
                     }
                 }

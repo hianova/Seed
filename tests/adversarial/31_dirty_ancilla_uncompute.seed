@@ -1,0 +1,9 @@
+namespace adv_dirty_uncompute
+
+pub fn bad_uncompute(x: u64) needs [Erase(0)] -> u64 {
+    let mut anc: u64 = 0
+    anc = anc ^ (x wrap* x)
+    let res: u64 = x ^ anc
+    uncompute(anc)
+    res
+}

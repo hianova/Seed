@@ -925,6 +925,9 @@ static uint64_t eg_collect_deps(const seed_unit_t *u, uint32_t node, uint32_t de
     if (op == (uint8_t)SEED_OP_NOP || eg_is_pure_un(op)) {
         return eg_collect_deps(u, n->a, depth + 1U);
     }
+    if (op == (uint8_t)SEED_OP_UNCOMPUTE) {
+        return eg_collect_deps(u, n->a, depth + 1U);
+    }
     return UINT64_C(0);
 }
 

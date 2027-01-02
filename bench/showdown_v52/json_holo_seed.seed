@@ -1,0 +1,301 @@
+namespace json_holo_seed
+
+// ============================================================================
+// RFC 8259 Recursive JSON Parser (Mutual Scale(8) + mut struct + HoTT Fin<K>)
+// ============================================================================
+// Demonstrates Seed v5.2.0 mutual bounded holographic recursion:
+//   parse_value(d: Fin<12>) <-> parse_array(d - 1) <-> parse_object(d - 1)
+// with zero heap, mut struct cursor write-back, HoTT Fin<7> exhaustive match,
+// and bounded adversarial rejection on depth >= 6 (e.g. evil_depth64.json).
+
+pub struct JsonCur {
+    pos: u64,
+    len: u64,
+    objs: u64,
+    arrs: u64,
+    strs: u64,
+    nums: u64,
+    bools: u64,
+    nulls: u64,
+    int_sum: u64,
+    err: u64,
+}
+
+pub fn skip_ws_clean(ws: Slice<u8>, mut cur: JsonCur) -> u64 {
+    let mut stop: u64 = 0
+    step(1024) _i where (cur.pos < cur.len) && (stop == 0) {
+        let c: u64 = ws[cur.pos]
+        if (c == 32) || (c == 9) || (c == 10) || (c == 13) {
+            cur.pos = cur.pos wrap+ 1
+        } else {
+            stop = 1
+        }
+    }
+    0
+}
+
+// HoTT Fin<7> exhaustive fiber classifier (0..6, zero wildcard!)
+pub fn classify_tag(k: Fin<7>) -> u64 {
+    match k {
+        0 => 1, // object '{'
+        1 => 2, // array  '['
+        2 => 3, // string '"'
+        3 => 4, // number '-' / '0'..'9'
+        4 => 5, // bool   't' / 'f'
+        5 => 6, // null   'n'
+        6 => 0, // invalid
+    }
+}
+
+pub fn parse_string(ws: Slice<u8>, mut cur: JsonCur) -> u64 {
+    if (cur.pos >= cur.len) || (ws[cur.pos] != 34) {
+        cur.err = 1
+        0
+    } else {
+        cur.pos = cur.pos wrap+ 1
+        let mut closed: u64 = 0
+        step(4096) _i where (cur.pos < cur.len) && (closed == 0) {
+            let c: u64 = ws[cur.pos]
+            if c == 92 {
+                cur.pos = cur.pos wrap+ 2
+            } else if c == 34 {
+                cur.pos = cur.pos wrap+ 1
+                closed = 1
+            } else {
+                cur.pos = cur.pos wrap+ 1
+            }
+        }
+        if closed == 1 {
+            cur.strs = cur.strs wrap+ 1
+            0
+        } else {
+            cur.err = 1
+            1
+        }
+    }
+}
+
+pub fn parse_number(ws: Slice<u8>, mut cur: JsonCur) -> u64 {
+    let mut neg: u64 = 0
+    if (cur.pos < cur.len) && (ws[cur.pos] == 45) {
+        neg = 1
+        cur.pos = cur.pos wrap+ 1
+    }
+    let mut val: u64 = 0
+    let mut digits: u64 = 0
+    let mut stop: u64 = 0
+    step(32) _i where (cur.pos < cur.len) && (stop == 0) {
+        let c: u64 = ws[cur.pos]
+        if (c >= 48) && (c <= 57) {
+            val = (val wrap* 10) wrap+ (c wrap- 48)
+            digits = digits wrap+ 1
+            cur.pos = cur.pos wrap+ 1
+        } else {
+            stop = 1
+        }
+    }
+    if digits == 0 {
+        cur.err = 1
+        1
+    } else {
+        cur.nums = cur.nums wrap+ 1
+        cur.int_sum = cur.int_sum wrap+ select(neg == 1, 0 wrap- val, val)
+        0
+    }
+}
+
+pub fn parse_literal(ws: Slice<u8>, mut cur: JsonCur) -> u64 {
+    let c: u64 = select(cur.pos < cur.len, ws[cur.pos], 0)
+    if (c == 116) && ((cur.pos wrap+ 4) <= cur.len) {
+        cur.pos = cur.pos wrap+ 4
+        cur.bools = cur.bools wrap+ 1
+        0
+    } else if (c == 102) && ((cur.pos wrap+ 5) <= cur.len) {
+        cur.pos = cur.pos wrap+ 5
+        cur.bools = cur.bools wrap+ 1
+        0
+    } else if (c == 110) && ((cur.pos wrap+ 4) <= cur.len) {
+        cur.pos = cur.pos wrap+ 4
+        cur.nulls = cur.nulls wrap+ 1
+        0
+    } else {
+        cur.err = 1
+        1
+    }
+}
+
+pub fn parse_value(d: Fin<12>, ws: Slice<u8>, mut cur: JsonCur) needs [Scale(12)] -> u64 {
+    let _s0 = skip_ws_clean(ws, cur)
+    if (cur.err != 0) || (cur.pos >= cur.len) {
+        cur.err = 1
+        1
+    } else {
+        let c: u64 = ws[cur.pos]
+        if c == 34 {
+            parse_string(ws, cur)
+        } else if (c == 45) || ((c >= 48) && (c <= 57)) {
+            parse_number(ws, cur)
+        } else if (c == 116) || (c == 102) || (c == 110) {
+            parse_literal(ws, cur)
+        } else if d == 0 {
+            // Bounded depth ceiling reached (graceful rejection on evil_depth64.json!)
+            cur.err = 2
+            1
+        } else if c == 91 {
+            parse_array(d wrap- 1, ws, cur)
+        } else if c == 123 {
+            parse_object(d wrap- 1, ws, cur)
+        } else {
+            cur.err = 1
+            1
+        }
+    }
+}
+
+pub fn parse_array(d: Fin<12>, ws: Slice<u8>, mut cur: JsonCur) needs [Scale(12)] -> u64 {
+    cur.pos = cur.pos wrap+ 1
+    cur.arrs = cur.arrs wrap+ 1
+    let _s0 = skip_ws_clean(ws, cur)
+    if (cur.pos < cur.len) && (ws[cur.pos] == 93) {
+        cur.pos = cur.pos wrap+ 1
+        0
+    } else if d == 0 {
+        cur.err = 2
+        1
+    } else {
+        let mut done: u64 = 0
+        step(2048) _i where (done == 0) && (cur.err == 0) {
+            let _v = parse_value(d wrap- 1, ws, cur)
+            let _s1 = skip_ws_clean(ws, cur)
+            if cur.pos >= cur.len {
+                cur.err = 1
+                done = 1
+            } else if ws[cur.pos] == 44 {
+                cur.pos = cur.pos wrap+ 1
+            } else if ws[cur.pos] == 93 {
+                cur.pos = cur.pos wrap+ 1
+                done = 1
+            } else {
+                cur.err = 1
+                done = 1
+            }
+        }
+        cur.err
+    }
+}
+
+pub fn parse_object(d: Fin<12>, ws: Slice<u8>, mut cur: JsonCur) needs [Scale(12)] -> u64 {
+    cur.pos = cur.pos wrap+ 1
+    cur.objs = cur.objs wrap+ 1
+    let _s0 = skip_ws_clean(ws, cur)
+    if (cur.pos < cur.len) && (ws[cur.pos] == 125) {
+        cur.pos = cur.pos wrap+ 1
+        0
+    } else if d == 0 {
+        cur.err = 2
+        1
+    } else {
+        let mut done: u64 = 0
+        step(2048) _i where (done == 0) && (cur.err == 0) {
+            let _s1 = skip_ws_clean(ws, cur)
+            let _k = parse_string(ws, cur)
+            let _s2 = skip_ws_clean(ws, cur)
+            if (cur.pos >= cur.len) || (ws[cur.pos] != 58) {
+                cur.err = 1
+                done = 1
+            } else {
+                cur.pos = cur.pos wrap+ 1
+                let _v = parse_value(d wrap- 1, ws, cur)
+                let _s3 = skip_ws_clean(ws, cur)
+                if cur.pos >= cur.len {
+                    cur.err = 1
+                    done = 1
+                } else if ws[cur.pos] == 44 {
+                    cur.pos = cur.pos wrap+ 1
+                } else if ws[cur.pos] == 125 {
+                    cur.pos = cur.pos wrap+ 1
+                    done = 1
+                } else {
+                    cur.err = 1
+                    done = 1
+                }
+            }
+        }
+        cur.err
+    }
+}
+
+pub fn append_u64_dec(mut ws: Slice<u8>, off: u64, val: u64) -> u64 {
+    if val == 0 {
+        ws[off] = 48
+        off wrap+ 1
+    } else {
+        let mut v: u64 = val
+        let mut n: u64 = 0
+        step(24) _i where v > 0 {
+            let q: u64 = (v wrap* 0xCCCCCCCD) >> 35
+            let d: u64 = v wrap- (q wrap* 10)
+            ws[(off wrap+ 32) wrap+ n] = d wrap+ 48
+            v = q
+            n = n wrap+ 1
+        }
+        step(24, n) j {
+            ws[off wrap+ j] = ws[(off wrap+ 32) wrap+ ((n wrap- 1) wrap- j)]
+        }
+        off wrap+ n
+    }
+}
+
+pub fn main() needs [HostIO] -> u64 {
+    let mut ws: Slice<u8> = host_workspace()
+    let mut total: u64 = 0
+    let mut eof: u64 = 0
+    step(1024) _k where (eof == 0) && (total < 131072) {
+        let avail: u64 = 131072 wrap- total
+        let want: u64 = select(avail < 4096, avail, 4096)
+        let nr: u64 = host_stdin_read(subslice(ws, total, want))
+        if nr == 0 {
+            eof = 1
+        } else {
+            total = total wrap+ nr
+        }
+    }
+    let mut cur: JsonCur = JsonCur {
+        pos: 0, len: total, objs: 0, arrs: 0, strs: 0,
+        nums: 0, bools: 0, nulls: 0, int_sum: 0, err: 0,
+    }
+    let _rv = parse_value(11, ws, cur)
+    let ob: u64 = 0x30000
+    if cur.err != 0 {
+        let _e = slice_store_u64_le(ws, ob, pack_u64("ERR=DEPT"))
+        ws[ob wrap+ 8] = 72
+        ws[ob wrap+ 9] = 10
+        let _w = host_stdout_write(subslice(ws, ob, 10))
+        cur.err
+    } else {
+        let mut p: u64 = ob
+        let _k0 = slice_store_u64_le(ws, p, pack_u64("o="))
+        p = append_u64_dec(ws, p wrap+ 2, cur.objs)
+        let _k1 = slice_store_u64_le(ws, p, pack_u64(" a="))
+        p = append_u64_dec(ws, p wrap+ 3, cur.arrs)
+        let _k2 = slice_store_u64_le(ws, p, pack_u64(" s="))
+        p = append_u64_dec(ws, p wrap+ 3, cur.strs)
+        let _k3 = slice_store_u64_le(ws, p, pack_u64(" n="))
+        p = append_u64_dec(ws, p wrap+ 3, cur.nums)
+        let _k4 = slice_store_u64_le(ws, p, pack_u64(" b="))
+        p = append_u64_dec(ws, p wrap+ 3, cur.bools)
+        let _k5 = slice_store_u64_le(ws, p, pack_u64(" u="))
+        p = append_u64_dec(ws, p wrap+ 3, cur.nulls)
+        let _k6 = slice_store_u64_le(ws, p, pack_u64(" sum="))
+        p = append_u64_dec(ws, p wrap+ 5, cur.int_sum)
+        ws[p] = 10
+        let _w = host_stdout_write(subslice(ws, ob, (p wrap+ 1) wrap- ob))
+        0
+    }
+}
+
+test "classify_tag_hott_exhaustive" {
+    assert_eq(classify_tag(0), 1)
+    assert_eq(classify_tag(5), 6)
+    assert_eq(classify_tag(6), 0)
+}

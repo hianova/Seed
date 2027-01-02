@@ -212,6 +212,10 @@ static bool pkg_parse_caps(const char *csv, uint16_t *out_eff) {
             eff = (uint16_t)(eff | SEED_EFF_HOST_IO);
         } else if (pkg_str_eq_range(tok, tlen, "Magic")) {
             eff = (uint16_t)(eff | SEED_EFF_MAGIC);
+        } else if (pkg_str_eq_range(tok, tlen, "Erase")) {
+            eff = (uint16_t)(eff | SEED_EFF_ERASE);
+        } else if (pkg_str_eq_range(tok, tlen, "Scale")) {
+            eff = (uint16_t)(eff | SEED_EFF_SCALE);
         } else {
             return false;
         }
@@ -221,7 +225,7 @@ static bool pkg_parse_caps(const char *csv, uint16_t *out_eff) {
 }
 
 static void pkg_format_eff_csv(uint16_t eff, seed_buf_t *b) {
-    uint16_t fw = (uint16_t)(eff & (SEED_PKG_FIREWALL_MASK | SEED_EFF_MAGIC));
+    uint16_t fw = (uint16_t)(eff & (SEED_PKG_FIREWALL_MASK | SEED_EFF_MAGIC | SEED_EFF_ERASE | SEED_EFF_SCALE));
     if (fw == UINT16_C(0)) {
         seed_buf_puts(b, "pure");
         return;
@@ -249,6 +253,16 @@ static void pkg_format_eff_csv(uint16_t eff, seed_buf_t *b) {
     if ((fw & SEED_EFF_MAGIC) != UINT16_C(0)) {
         if (!first) seed_buf_putc(b, ',');
         seed_buf_puts(b, "Magic");
+        first = false;
+    }
+    if ((fw & SEED_EFF_ERASE) != UINT16_C(0)) {
+        if (!first) seed_buf_putc(b, ',');
+        seed_buf_puts(b, "Erase");
+        first = false;
+    }
+    if ((fw & SEED_EFF_SCALE) != UINT16_C(0)) {
+        if (!first) seed_buf_putc(b, ',');
+        seed_buf_puts(b, "Scale");
     }
 }
 

@@ -22,6 +22,7 @@
 #define IP_K_STRUCT   1U
 #define IP_K_SLICE    2U
 #define IP_K_ARENA    3U
+#define IP_K_R4       4U
 
 typedef struct {
     uint8_t kind;
@@ -29,6 +30,7 @@ typedef struct {
     uint16_t pad;
     uint32_t aux; /* struct type_idx, arena cap bytes, or slice byte offset in g_imem */
     uint64_t val; /* scalar value or slice length (elements) */
+    uint32_t r4[4];
     uint64_t fields[SEED_MAX_FIELDS];
 } ip_val_t;
 
@@ -48,6 +50,24 @@ static ip_val_t ip_scalar(uint64_t v) {
     r.pad = 0U;
     r.aux = 0U;
     r.val = v;
+    r.r4[0] = 0U;
+    r.r4[1] = 0U;
+    r.r4[2] = 0U;
+    r.r4[3] = 0U;
+    return r;
+}
+
+static ip_val_t ip_r4(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+    ip_val_t r;
+    r.kind = IP_K_R4;
+    r.elem_ty = 0U;
+    r.pad = 0U;
+    r.aux = 0U;
+    r.val = UINT64_C(0);
+    r.r4[0] = a;
+    r.r4[1] = b;
+    r.r4[2] = c;
+    r.r4[3] = d;
     return r;
 }
 
@@ -298,6 +318,7 @@ static bool ip_eval_node(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_
 
     switch ((seed_op_t)n->op) {
     case SEED_OP_NOP:
+    case SEED_OP_RET:
         return ip_eval_node(u, fn, frame_id, n->a, call_depth, ast_depth + 1U, out);
     case SEED_OP_CONST:
         *out = ip_scalar((uint64_t)n->a | ((uint64_t)n->b << 32U));
@@ -731,7 +752,8 @@ static bool ip_eval_node(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_
         if (!ip_eval_node(u, fn, frame_id, n->a, call_depth, ast_depth + 1U, &va) ||
             !ip_eval_node(u, fn, frame_id, n->b, call_depth, ast_depth + 1U, &vb)) return false;
         if ((va.kind != IP_K_SLICE && va.kind != IP_K_ARENA) ||
-            vb.val > va.val || (va.val - vb.val) < UINT64_C(4)) {
+            va.aux > IP_MEM_CAP || vb.val > va.val || (va.val - vb.val) < UINT64_C(4) ||
+            vb.val > (uint64_t)(IP_MEM_CAP - va.aux)) {
             *out = ip_scalar(UINT64_C(0));
             return true;
         }
@@ -741,7 +763,8 @@ static bool ip_eval_node(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_
         if (!ip_eval_node(u, fn, frame_id, n->a, call_depth, ast_depth + 1U, &va) ||
             !ip_eval_node(u, fn, frame_id, n->b, call_depth, ast_depth + 1U, &vb)) return false;
         if ((va.kind != IP_K_SLICE && va.kind != IP_K_ARENA) ||
-            vb.val > va.val || (va.val - vb.val) < UINT64_C(8)) {
+            va.aux > IP_MEM_CAP || vb.val > va.val || (va.val - vb.val) < UINT64_C(8) ||
+            vb.val > (uint64_t)(IP_MEM_CAP - va.aux)) {
             *out = ip_scalar(UINT64_C(0));
             return true;
         }
@@ -752,13 +775,144 @@ static bool ip_eval_node(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_
             !ip_eval_node(u, fn, frame_id, n->b, call_depth, ast_depth + 1U, &vb) ||
             !ip_eval_node(u, fn, frame_id, n->c, call_depth, ast_depth + 1U, &vc)) return false;
         if ((va.kind != IP_K_SLICE && va.kind != IP_K_ARENA) ||
-            vb.val > va.val || (va.val - vb.val) < UINT64_C(4)) {
+            va.aux > IP_MEM_CAP || vb.val > va.val || (va.val - vb.val) < UINT64_C(4) ||
+            vb.val > (uint64_t)(IP_MEM_CAP - va.aux)) {
             *out = ip_scalar(UINT64_C(0));
             return true;
         }
         ip_mem_store(va.aux + (uint32_t)vb.val, 4U, vc.val);
         *out = ip_scalar(UINT64_C(4));
         return true;
+    case SEED_OP_SLICE_STORE_U64:
+        if (!ip_eval_node(u, fn, frame_id, n->a, call_depth, ast_depth + 1U, &va) ||
+            !ip_eval_node(u, fn, frame_id, n->b, call_depth, ast_depth + 1U, &vb) ||
+            !ip_eval_node(u, fn, frame_id, n->c, call_depth, ast_depth + 1U, &vc)) return false;
+        if ((va.kind != IP_K_SLICE && va.kind != IP_K_ARENA) ||
+            va.aux > IP_MEM_CAP || vb.val > va.val || (va.val - vb.val) < UINT64_C(8) ||
+            vb.val > (uint64_t)(IP_MEM_CAP - va.aux)) {
+            *out = ip_scalar(UINT64_C(0));
+            return true;
+        }
+        ip_mem_store(va.aux + (uint32_t)vb.val, 8U, vc.val);
+        *out = ip_scalar(UINT64_C(8));
+        return true;
+    case SEED_OP_R4_PACK: {
+        uint32_t lanes[4] = {0U, 0U, 0U, 0U};
+        uint32_t cur = n->a;
+        for (uint32_t i = 0U; i < 4U && cur > 0U && cur < u->skel_count; ++i) {
+            uint32_t en = (u->skel[cur].op == SEED_OP_ARG) ? u->skel[cur].a : cur;
+            if (!ip_eval_node(u, fn, frame_id, en, call_depth, next_d, &va)) return false;
+            lanes[i] = (uint32_t)(va.val & UINT64_C(0xFFFFFFFF));
+            cur = (u->skel[cur].op == SEED_OP_ARG) ? u->skel[cur].b : 0U;
+        }
+        *out = ip_r4(lanes[0], lanes[1], lanes[2], lanes[3]);
+        return true;
+    }
+    case SEED_OP_R4_LANE: {
+        if (!ip_eval_node(u, fn, frame_id, n->a, call_depth, next_d, &va) ||
+            !ip_eval_node(u, fn, frame_id, n->b, call_depth, next_d, &vb)) return false;
+        if (va.kind != IP_K_R4) return false;
+        *out = ip_scalar((uint64_t)va.r4[(uint32_t)(vb.val & UINT64_C(3))]);
+        return true;
+    }
+    case SEED_OP_R4_ADD:
+        if (!ip_eval_node(u, fn, frame_id, n->a, call_depth, next_d, &va) ||
+            !ip_eval_node(u, fn, frame_id, n->b, call_depth, next_d, &vb)) return false;
+        if (va.kind != IP_K_R4 || vb.kind != IP_K_R4) return false;
+        *out = ip_r4((uint32_t)(va.r4[0] + vb.r4[0]),
+                     (uint32_t)(va.r4[1] + vb.r4[1]),
+                     (uint32_t)(va.r4[2] + vb.r4[2]),
+                     (uint32_t)(va.r4[3] + vb.r4[3]));
+        return true;
+    case SEED_OP_R4_XOR:
+        if (!ip_eval_node(u, fn, frame_id, n->a, call_depth, next_d, &va) ||
+            !ip_eval_node(u, fn, frame_id, n->b, call_depth, next_d, &vb)) return false;
+        if (va.kind != IP_K_R4 || vb.kind != IP_K_R4) return false;
+        *out = ip_r4(va.r4[0] ^ vb.r4[0],
+                     va.r4[1] ^ vb.r4[1],
+                     va.r4[2] ^ vb.r4[2],
+                     va.r4[3] ^ vb.r4[3]);
+        return true;
+    case SEED_OP_R4_ROTL: {
+        if (!ip_eval_node(u, fn, frame_id, n->a, call_depth, next_d, &va) ||
+            !ip_eval_node(u, fn, frame_id, n->b, call_depth, next_d, &vb)) return false;
+        if (va.kind != IP_K_R4) return false;
+        uint32_t s = (uint32_t)(vb.val & UINT64_C(31));
+        if (s == 0U) {
+            *out = va;
+            return true;
+        }
+        uint32_t rs = 32U - s;
+        *out = ip_r4((va.r4[0] << s) | (va.r4[0] >> rs),
+                     (va.r4[1] << s) | (va.r4[1] >> rs),
+                     (va.r4[2] << s) | (va.r4[2] >> rs),
+                     (va.r4[3] << s) | (va.r4[3] >> rs));
+        return true;
+    }
+    case SEED_OP_R4_ROTR: {
+        if (!ip_eval_node(u, fn, frame_id, n->a, call_depth, next_d, &va) ||
+            !ip_eval_node(u, fn, frame_id, n->b, call_depth, next_d, &vb)) return false;
+        if (va.kind != IP_K_R4) return false;
+        uint32_t s = (uint32_t)(vb.val & UINT64_C(31));
+        if (s == 0U) {
+            *out = va;
+            return true;
+        }
+        uint32_t ls = 32U - s;
+        *out = ip_r4((va.r4[0] >> s) | (va.r4[0] << ls),
+                     (va.r4[1] >> s) | (va.r4[1] << ls),
+                     (va.r4[2] >> s) | (va.r4[2] << ls),
+                     (va.r4[3] >> s) | (va.r4[3] << ls));
+        return true;
+    }
+    case SEED_OP_R4_SHUF: {
+        if (!ip_eval_node(u, fn, frame_id, n->a, call_depth, next_d, &va) ||
+            !ip_eval_node(u, fn, frame_id, n->b, call_depth, next_d, &vb)) return false;
+        if (va.kind != IP_K_R4) return false;
+        uint32_t rot = (uint32_t)(vb.val & UINT64_C(3));
+        *out = ip_r4(va.r4[rot & 3U],
+                     va.r4[(rot + 1U) & 3U],
+                     va.r4[(rot + 2U) & 3U],
+                     va.r4[(rot + 3U) & 3U]);
+        return true;
+    }
+    case SEED_OP_R4_LOAD: {
+        if (!ip_eval_node(u, fn, frame_id, n->a, call_depth, next_d, &va) ||
+            !ip_eval_node(u, fn, frame_id, n->b, call_depth, next_d, &vb)) return false;
+        if ((va.kind != IP_K_SLICE && va.kind != IP_K_ARENA) ||
+            va.aux > IP_MEM_CAP || vb.val > va.val || (va.val - vb.val) < UINT64_C(16) ||
+            vb.val > (uint64_t)(IP_MEM_CAP - va.aux) ||
+            (IP_MEM_CAP - va.aux - (uint32_t)vb.val) < 16U) {
+            *out = ip_r4(0U, 0U, 0U, 0U);
+            return true;
+        }
+        uint32_t base = va.aux + (uint32_t)vb.val;
+        *out = ip_r4((uint32_t)ip_mem_load(base, 4U),
+                     (uint32_t)ip_mem_load(base + 4U, 4U),
+                     (uint32_t)ip_mem_load(base + 8U, 4U),
+                     (uint32_t)ip_mem_load(base + 12U, 4U));
+        return true;
+    }
+    case SEED_OP_R4_STORE: {
+        if (!ip_eval_node(u, fn, frame_id, n->a, call_depth, next_d, &va) ||
+            !ip_eval_node(u, fn, frame_id, n->b, call_depth, next_d, &vb) ||
+            !ip_eval_node(u, fn, frame_id, n->c, call_depth, next_d, &vc)) return false;
+        if (vc.kind != IP_K_R4) return false;
+        if ((va.kind != IP_K_SLICE && va.kind != IP_K_ARENA) ||
+            va.aux > IP_MEM_CAP || vb.val > va.val || (va.val - vb.val) < UINT64_C(16) ||
+            vb.val > (uint64_t)(IP_MEM_CAP - va.aux) ||
+            (IP_MEM_CAP - va.aux - (uint32_t)vb.val) < 16U) {
+            *out = ip_scalar(UINT64_C(0));
+            return true;
+        }
+        uint32_t base = va.aux + (uint32_t)vb.val;
+        ip_mem_store(base, 4U, (uint64_t)vc.r4[0]);
+        ip_mem_store(base + 4U, 4U, (uint64_t)vc.r4[1]);
+        ip_mem_store(base + 8U, 4U, (uint64_t)vc.r4[2]);
+        ip_mem_store(base + 12U, 4U, (uint64_t)vc.r4[3]);
+        *out = ip_scalar(UINT64_C(16));
+        return true;
+    }
     case SEED_OP_INDEX_GET: {
         if (!ip_eval_node(u, fn, frame_id, n->a, call_depth, ast_depth + 1U, &va) ||
             !ip_eval_node(u, fn, frame_id, n->b, call_depth, ast_depth + 1U, &vb)) return false;
@@ -781,10 +935,30 @@ static bool ip_eval_node(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_
         *out = ip_scalar(UINT64_C(0));
         return true;
     }
+    case SEED_OP_UNCOMPUTE: {
+        if (!ip_eval_node(u, fn, frame_id, n->a, call_depth, ast_depth + 1U, &va)) return false;
+        bool nz = (va.kind == IP_K_R4)
+                      ? ((va.r4[0] | va.r4[1] | va.r4[2] | va.r4[3]) != 0U)
+                      : (va.val != UINT64_C(0));
+        if (nz) {
+            g_ip_fail++;
+            if (!g_ip_silent) {
+                fprintf(stderr, "UNCOMPUTE_FAIL %s:%u anc=%llu expected=0\n",
+                        g_ip_cur_name ? g_ip_cur_name : "unnamed", n->c,
+                        (unsigned long long)(va.kind == IP_K_R4 ? (uint64_t)va.r4[0] : va.val));
+            }
+        }
+        *out = ip_scalar(UINT64_C(0));
+        return true;
+    }
     case SEED_OP_ASSERT_EQ: {
         if (!ip_eval_node(u, fn, frame_id, n->a, call_depth, ast_depth + 1U, &va) ||
             !ip_eval_node(u, fn, frame_id, n->b, call_depth, ast_depth + 1U, &vb)) return false;
-        if (va.val != vb.val) {
+        bool eq = (va.kind == IP_K_R4 && vb.kind == IP_K_R4)
+                      ? (va.r4[0] == vb.r4[0] && va.r4[1] == vb.r4[1] &&
+                         va.r4[2] == vb.r4[2] && va.r4[3] == vb.r4[3])
+                      : (va.val == vb.val);
+        if (!eq) {
             g_ip_fail++;
             if (!g_ip_silent) {
                 fprintf(stderr, "ASSERT_EQ_FAIL %s:%u got=%llu expected=%llu\n",
@@ -792,7 +966,7 @@ static bool ip_eval_node(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_
                         (unsigned long long)va.val, (unsigned long long)vb.val);
             }
         }
-        *out = ip_scalar(va.val == vb.val ? UINT64_C(1) : UINT64_C(0));
+        *out = ip_scalar(eq ? UINT64_C(1) : UINT64_C(0));
         return true;
     }
     case SEED_OP_CALL: {
@@ -861,6 +1035,13 @@ bool seed_interp_test_unit(const seed_unit_t *u, int *out_exit) {
                     uint8_t pty = (fn->params[pi].slot_idx < u->slot_count)
                                       ? u->slots[fn->params[pi].slot_idx].type_kind
                                       : (uint8_t)SEED_TY_U64;
+                    if (pty == (uint8_t)SEED_TY_R4) {
+                        uint64_t r0 = (iter < 8U) ? kEdges[iter] : ip_prop_rng(&rng);
+                        uint64_t r1 = ip_prop_rng(&rng);
+                        pargs[pi] = ip_r4((uint32_t)r0, (uint32_t)(r0 >> 32U),
+                                          (uint32_t)r1, (uint32_t)(r1 >> 32U));
+                        continue;
+                    }
                     uint64_t v = UINT64_C(0);
                     if (pty == (uint8_t)SEED_TY_BOOL) {
                         v = ip_prop_rng(&rng) & UINT64_C(1);
@@ -930,6 +1111,8 @@ bool seed_interp_run_fn(const seed_unit_t *u, uint32_t fn_idx, const uint64_t *a
             else printf("%llu", (unsigned long long)res.fields[fi]);
         }
         printf(" }\n");
+    } else if (res.kind == IP_K_R4) {
+        printf("R4(%u, %u, %u, %u)\n", res.r4[0], res.r4[1], res.r4[2], res.r4[3]);
     } else {
         printf("%llu\n", (unsigned long long)res.val);
     }

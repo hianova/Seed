@@ -1,0 +1,13 @@
+namespace oob_slice_e0302
+
+// Adversarial E0302 test: statically out-of-bounds Arena<16> u32 load (14 + 4 > 16)
+// and unproved dynamic Slice<u8> access rejected under --strict-bounds.
+
+pub fn bad_arena_oob() -> u64 {
+    let mut a: Arena<16>
+    slice_load_u32_le(a, 14)
+}
+
+pub fn bad_unproved_slice(s: Slice<u8>, off: u64) -> u64 {
+    slice_load_u32_le(s, off)
+}

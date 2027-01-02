@@ -1,0 +1,101 @@
+namespace v52_selfhost_prereqs
+
+pub struct Pair {
+    a: u64,
+    b: u64,
+}
+
+pub fn swap_and_bump(mut p: Pair, delta: u64) -> u64 {
+    let old_a: u64 = p.a
+    p.a = p.b wrap+ delta
+    p.b = old_a ^ delta
+    p.a wrap+ p.b
+}
+
+pub fn call_ten_slots(
+    s0: Slice<u8>,
+    s1: Slice<u8>,
+    s2: Slice<u8>,
+    s3: Slice<u8>,
+    x: u64,
+    y: u64,
+) -> u64 {
+    let b0: u64 = s0[0]
+    let b1: u64 = s1[0]
+    let b2: u64 = s2[0]
+    let b3: u64 = s3[0]
+    (b0 wrap+ (b1 << 8) wrap+ (b2 << 16) wrap+ (b3 << 24)) ^ (x wrap* 31 wrap+ y)
+}
+
+pub fn even_scale(d: Fin<5>, x: u64) needs [Scale(5)] -> u64 {
+    if d == 0 {
+        x
+    } else {
+        odd_scale(d wrap- 1, x wrap+ 3)
+    }
+}
+
+pub fn odd_scale(d: Fin<5>, x: u64) needs [Scale(5)] -> u64 {
+    if d == 0 {
+        x ^ 5
+    } else {
+        even_scale(d wrap- 1, x ^ 7)
+    }
+}
+
+pub fn pack_store_load_check(tag: u64) -> u64 {
+    let mut arena: Arena<16>
+    let mut s: Slice<u8> = slice_of(arena, 16)
+    let _w0 = slice_store_u64_le(s, 0, tag)
+    let _w1 = slice_store_u64_le(s, 8, tag ^ 0xA5A5A5A55A5A5A5A)
+    let r0: u64 = slice_load_u64_le(s, 0)
+    let r1: u64 = slice_load_u64_le(s, 8)
+    r0 ^ r1
+}
+
+pub fn run_ten_slot_check() -> u64 {
+    let mut a0: Arena<8>
+    let mut a1: Arena<8>
+    let mut a2: Arena<8>
+    let mut a3: Arena<8>
+    let mut s0: Slice<u8> = slice_of(a0, 8)
+    let mut s1: Slice<u8> = slice_of(a1, 8)
+    let mut s2: Slice<u8> = slice_of(a2, 8)
+    let mut s3: Slice<u8> = slice_of(a3, 8)
+    s0[0] = 0x11
+    s1[0] = 0x22
+    s2[0] = 0x33
+    s3[0] = 0x44
+    call_ten_slots(s0, s1, s2, s3, 7, 13)
+}
+
+test "mut_struct_writeback" {
+    let mut p: Pair = Pair { a: 10, b: 20 }
+    let s: u64 = swap_and_bump(p, 5)
+    assert_eq(p.a, 25)
+    assert_eq(p.b, 15)
+    assert_eq(s, 40)
+}
+
+test "ten_slot_aapcs64_overflow" {
+    let got: u64 = run_ten_slot_check()
+    let want: u64 = 0x44332211 ^ ((7 wrap* 31) wrap+ 13)
+    assert_eq(got, want)
+}
+
+test "pack_u64_and_store_load_u64_le" {
+    let tag: u64 = pack_u64("seed_v52")
+    assert_eq(tag, 0x3235765F64656573)
+    assert_eq(pack_store_load_check(tag), 0xA5A5A5A55A5A5A5A)
+}
+
+test "mutual_scale_recursion" {
+    assert_eq(even_scale(0, 10), 10)
+    assert_eq(odd_scale(0, 10), 15)
+    assert_eq(even_scale(4, 10), 10)
+    assert_eq(odd_scale(4, 10), 31)
+}
+
+property "even_scale_depth2_exact" (x: u64) {
+    assert_eq(even_scale(2, x), (x wrap+ 3) ^ 7)
+}

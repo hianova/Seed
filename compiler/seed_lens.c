@@ -414,6 +414,7 @@ static uint32_t parse_type_expr(seed_parser_t *p, uint8_t *out_ty, uint8_t *out_
     else if (seed_streq(name, "u128")) { *out_ty = SEED_TY_U128; *out_bw = 128U; }
     else if (seed_streq(name, "i128")) { *out_ty = SEED_TY_I128; *out_bw = 128U; }
     else if (seed_streq(name, "bool")) { *out_ty = SEED_TY_BOOL; *out_bw = 8U; }
+    else if (seed_streq(name, "R4")) { *out_ty = SEED_TY_R4; *out_bw = 128U; }
     else if (seed_streq(name, "Interval64")) { *out_ty = SEED_TY_INTERVAL64; *out_bw = 128U; }
     else if (seed_streq(name, "ext_f32")) { *out_ty = SEED_TY_EXT_F32; *out_bw = 32U; eff |= SEED_EFF_HOST_IO; }
     else if (seed_streq(name, "ext_f64")) { *out_ty = SEED_TY_EXT_F64; *out_bw = 64U; eff |= SEED_EFF_HOST_IO; }
@@ -741,6 +742,46 @@ static uint32_t parse_primary(seed_parser_t *p) {
         }
         if (peek(p)->kind == (uint8_t)TK_LPAREN && peek(p)->line == end_ln &&
             match_tok(p, TK_LPAREN)) {
+            if (seed_streq(name, "pack_u64") && peek(p)->kind == (uint8_t)TK_STR) {
+                const seed_tok_t *st = peek(p);
+                size_t off = (size_t)st->off;
+                size_t len = (size_t)st->len;
+                if (off <= p->src_len && len <= p->src_len - off &&
+                    len >= 2U && p->src[off] == '"' && p->src[off + len - 1U] == '"') {
+                    off++;
+                    len -= 2U;
+                }
+                if (off > p->src_len || len > p->src_len - off) {
+                    len = 0U;
+                }
+                uint64_t packed = UINT64_C(0);
+                uint32_t out_i = 0U;
+                bool bad = false;
+                for (size_t si = 0U; si < len; ++si) {
+                    uint8_t ch = (uint8_t)p->src[off + si];
+                    if (ch == '\\' && si + 1U < len) {
+                        uint8_t esc = (uint8_t)p->src[++si];
+                        if (esc == 'n') ch = 10U;
+                        else if (esc == 'r') ch = 13U;
+                        else if (esc == 't') ch = 9U;
+                        else if (esc == '0') ch = 0U;
+                        else if (esc == '\\') ch = '\\';
+                        else if (esc == '"') ch = '"';
+                        else ch = esc;
+                    }
+                    if (out_i >= 8U) { bad = true; break; }
+                    packed |= ((uint64_t)ch << (out_i * 8U));
+                    out_i++;
+                }
+                advance(p);
+                match_tok(p, TK_RPAREN);
+                if (bad) {
+                    seed_add_diag(p->u, 105U, ln, "pack_u64", "string > 8 bytes",
+                                  "split into <= 8B pack_u64 calls");
+                }
+                return seed_add_skel(p->u, SEED_OP_CONST, 0U, 0U,
+                                     (uint32_t)packed, (uint32_t)(packed >> 32U), ln);
+            }
             uint32_t arg_exprs[16];
             uint32_t argc = 0U;
             while (peek(p)->kind != (uint8_t)TK_RPAREN && peek(p)->kind != (uint8_t)TK_EOF) {
@@ -787,6 +828,9 @@ static uint32_t parse_primary(seed_parser_t *p) {
             }
             if (seed_streq(name, "observe_period")) {
                 return seed_add_skel(p->u, SEED_OP_OBSERVE_PERIOD, 0U, 0U, arg0, 0U, ln);
+            }
+            if (seed_streq(name, "uncompute")) {
+                return seed_add_skel(p->u, SEED_OP_UNCOMPUTE, 0U, 0U, arg0, 0U, ln);
             }
             if (seed_streq(name, "gauge_const")) {
                 uint32_t gid = SEED_GAUGE_EULER_GAMMA;
@@ -858,6 +902,41 @@ static uint32_t parse_primary(seed_parser_t *p) {
             if (seed_streq(name, "slice_store_u32_le")) {
                 return seed_add_skel(p->u, SEED_OP_SLICE_STORE_U32, 0U, 0U, arg0, arg1, arg2);
             }
+            if (seed_streq(name, "slice_store_u64_le")) {
+                return seed_add_skel(p->u, SEED_OP_SLICE_STORE_U64, 0U, 0U, arg0, arg1, arg2);
+            }
+            if (seed_streq(name, "r4_pack")) {
+                uint32_t arg3 = (argc >= 4U) ? arg_exprs[3] : 0U;
+                uint32_t n3 = seed_add_skel(p->u, SEED_OP_ARG, 0U, 0U, arg3, 0U, 3U);
+                uint32_t n2 = seed_add_skel(p->u, SEED_OP_ARG, 0U, 0U, arg2, n3, 2U);
+                uint32_t n1 = seed_add_skel(p->u, SEED_OP_ARG, 0U, 0U, arg1, n2, 1U);
+                uint32_t n0 = seed_add_skel(p->u, SEED_OP_ARG, 0U, 0U, arg0, n1, 0U);
+                return seed_add_skel(p->u, SEED_OP_R4_PACK, 0U, 0U, n0, 0U, 0U);
+            }
+            if (seed_streq(name, "r4_lane")) {
+                return seed_add_skel(p->u, SEED_OP_R4_LANE, 0U, 0U, arg0, arg1, 0U);
+            }
+            if (seed_streq(name, "r4_add")) {
+                return seed_add_skel(p->u, SEED_OP_R4_ADD, 0U, 0U, arg0, arg1, 0U);
+            }
+            if (seed_streq(name, "r4_xor")) {
+                return seed_add_skel(p->u, SEED_OP_R4_XOR, 0U, 0U, arg0, arg1, 0U);
+            }
+            if (seed_streq(name, "r4_rotl")) {
+                return seed_add_skel(p->u, SEED_OP_R4_ROTL, 0U, 0U, arg0, arg1, 0U);
+            }
+            if (seed_streq(name, "r4_rotr")) {
+                return seed_add_skel(p->u, SEED_OP_R4_ROTR, 0U, 0U, arg0, arg1, 0U);
+            }
+            if (seed_streq(name, "r4_shuf")) {
+                return seed_add_skel(p->u, SEED_OP_R4_SHUF, 0U, 0U, arg0, arg1, 0U);
+            }
+            if (seed_streq(name, "r4_load")) {
+                return seed_add_skel(p->u, SEED_OP_R4_LOAD, 0U, 0U, arg0, arg1, 0U);
+            }
+            if (seed_streq(name, "r4_store")) {
+                return seed_add_skel(p->u, SEED_OP_R4_STORE, 0U, 0U, arg0, arg1, arg2);
+            }
             if (seed_streq(name, "rescale")) {
                 int32_t target_exp = 0;
                 if (arg1 > 0U && arg1 < p->u->skel_count) {
@@ -873,6 +952,14 @@ static uint32_t parse_primary(seed_parser_t *p) {
             }
             if (seed_streq(name, "convolve")) {
                 return seed_add_skel(p->u, SEED_OP_CONVOLVE, 0U, 0U, arg0, arg1, ln);
+            }
+            if (seed_streq(name, "host_workspace")) {
+                uint32_t sym = seed_sym_intern(p->u, name);
+                uint32_t slot = seed_add_slot(p->u, SEED_TY_SLICE, 8U, 0, 0U, SEED_EFF_HOST_IO, 0U, ln);
+                if (slot < p->u->slot_count) {
+                    p->u->slots[slot].pad0 = (uint8_t)SEED_TY_U8;
+                }
+                return seed_add_skel(p->u, SEED_OP_CALL, 1U, (uint16_t)slot, sym, 0U, 0U);
             }
             if (seed_streq(name, "host_print") || seed_streq(name, "host_read") ||
                 seed_streq(name, "host_stdin_read") || seed_streq(name, "host_stdout_write")) {
@@ -1449,6 +1536,39 @@ static bool parse_fn(seed_parser_t *p, bool is_pub, uint32_t decl_start) {
                             uint64_t mc = 0U;
                             parse_u64_tok(p, peek(p), &mc);
                             fn->magic_cap = (uint16_t)mc;
+                            advance(p);
+                        }
+                        match_tok(p, TK_RPAREN);
+                    }
+                    match_tok(p, TK_COMMA);
+                    continue;
+                }
+                else if (tok_eq(p, et, "Erase")) {
+                    fn->effect_mask |= SEED_EFF_ERASE;
+                    advance(p);
+                    if (match_tok(p, TK_LPAREN)) {
+                        if (peek(p)->kind == (uint8_t)TK_INT) {
+                            uint64_t ec = 0U;
+                            parse_u64_tok(p, peek(p), &ec);
+                            fn->erase_cap = (ec > UINT64_C(0xFFFFFFFF))
+                                                ? UINT32_C(0xFFFFFFFF)
+                                                : (uint32_t)ec;
+                            advance(p);
+                        }
+                        match_tok(p, TK_RPAREN);
+                    }
+                    match_tok(p, TK_COMMA);
+                    continue;
+                }
+                else if (tok_eq(p, et, "Scale")) {
+                    fn->effect_mask |= SEED_EFF_SCALE;
+                    fn->scale_param_idx = 0xFFU;
+                    advance(p);
+                    if (match_tok(p, TK_LPAREN)) {
+                        if (peek(p)->kind == (uint8_t)TK_INT) {
+                            uint64_t sc = 0U;
+                            parse_u64_tok(p, peek(p), &sc);
+                            fn->scale_depth_max = (sc > 255U) ? 255U : (uint8_t)sc;
                             advance(p);
                         }
                         match_tok(p, TK_RPAREN);
@@ -2116,6 +2236,7 @@ bool seed_parse_file_with_imports(seed_unit_t *u, const char *path) {
 
 static void emit_prim_bw(seed_buf_t *out, uint8_t ty, uint8_t bw) {
     if (ty == (uint8_t)SEED_TY_BOOL) { seed_buf_puts(out, "bool"); return; }
+    if (ty == (uint8_t)SEED_TY_R4) { seed_buf_puts(out, "R4"); return; }
     bool is_u = (ty == SEED_TY_U8 || ty == SEED_TY_U16 || ty == SEED_TY_U32 ||
                  ty == SEED_TY_U64 || ty == SEED_TY_U128 || ty == SEED_TY_GROUPBITS ||
                  ty == SEED_TY_SECRET);
@@ -2145,6 +2266,7 @@ static void emit_type_slot_seed(const seed_unit_t *u, uint32_t slot_idx, seed_bu
     case SEED_TY_U128: seed_buf_puts(out, "u128"); return;
     case SEED_TY_I128: seed_buf_puts(out, "i128"); return;
     case SEED_TY_BOOL: seed_buf_puts(out, "bool"); return;
+    case SEED_TY_R4: seed_buf_puts(out, "R4"); return;
     case SEED_TY_INTERVAL64: seed_buf_puts(out, "Interval64"); return;
     case SEED_TY_EXT_F32: seed_buf_puts(out, "ext_f32"); return;
     case SEED_TY_EXT_F64: seed_buf_puts(out, "ext_f64"); return;
@@ -2421,6 +2543,89 @@ static void emit_expr_seed(const seed_unit_t *u, const seed_fn_decl_t *fn, uint3
         emit_expr_seed(u, fn, n->c, out, depth + 1U);
         seed_buf_putc(out, ')');
         return;
+    case SEED_OP_SLICE_STORE_U64:
+        seed_buf_puts(out, "slice_store_u64_le(");
+        emit_expr_seed(u, fn, n->a, out, depth + 1U);
+        seed_buf_puts(out, ", ");
+        emit_expr_seed(u, fn, n->b, out, depth + 1U);
+        seed_buf_puts(out, ", ");
+        emit_expr_seed(u, fn, n->c, out, depth + 1U);
+        seed_buf_putc(out, ')');
+        return;
+    case SEED_OP_R4_PACK: {
+        seed_buf_puts(out, "r4_pack(");
+        uint32_t cur = n->a;
+        for (uint32_t ai = 0U; ai < 4U; ++ai) {
+            if (ai > 0U) seed_buf_puts(out, ", ");
+            if (cur > 0U && cur < u->skel_count && u->skel[cur].op == SEED_OP_ARG) {
+                emit_expr_seed(u, fn, u->skel[cur].a, out, depth + 1U);
+                cur = u->skel[cur].b;
+            } else {
+                seed_buf_putc(out, '0');
+                cur = 0U;
+            }
+        }
+        seed_buf_putc(out, ')');
+        return;
+    }
+    case SEED_OP_R4_LANE:
+        seed_buf_puts(out, "r4_lane(");
+        emit_expr_seed(u, fn, n->a, out, depth + 1U);
+        seed_buf_puts(out, ", ");
+        emit_expr_seed(u, fn, n->b, out, depth + 1U);
+        seed_buf_putc(out, ')');
+        return;
+    case SEED_OP_R4_ADD:
+        seed_buf_puts(out, "r4_add(");
+        emit_expr_seed(u, fn, n->a, out, depth + 1U);
+        seed_buf_puts(out, ", ");
+        emit_expr_seed(u, fn, n->b, out, depth + 1U);
+        seed_buf_putc(out, ')');
+        return;
+    case SEED_OP_R4_XOR:
+        seed_buf_puts(out, "r4_xor(");
+        emit_expr_seed(u, fn, n->a, out, depth + 1U);
+        seed_buf_puts(out, ", ");
+        emit_expr_seed(u, fn, n->b, out, depth + 1U);
+        seed_buf_putc(out, ')');
+        return;
+    case SEED_OP_R4_ROTL:
+        seed_buf_puts(out, "r4_rotl(");
+        emit_expr_seed(u, fn, n->a, out, depth + 1U);
+        seed_buf_puts(out, ", ");
+        emit_expr_seed(u, fn, n->b, out, depth + 1U);
+        seed_buf_putc(out, ')');
+        return;
+    case SEED_OP_R4_ROTR:
+        seed_buf_puts(out, "r4_rotr(");
+        emit_expr_seed(u, fn, n->a, out, depth + 1U);
+        seed_buf_puts(out, ", ");
+        emit_expr_seed(u, fn, n->b, out, depth + 1U);
+        seed_buf_putc(out, ')');
+        return;
+    case SEED_OP_R4_SHUF:
+        seed_buf_puts(out, "r4_shuf(");
+        emit_expr_seed(u, fn, n->a, out, depth + 1U);
+        seed_buf_puts(out, ", ");
+        emit_expr_seed(u, fn, n->b, out, depth + 1U);
+        seed_buf_putc(out, ')');
+        return;
+    case SEED_OP_R4_LOAD:
+        seed_buf_puts(out, "r4_load(");
+        emit_expr_seed(u, fn, n->a, out, depth + 1U);
+        seed_buf_puts(out, ", ");
+        emit_expr_seed(u, fn, n->b, out, depth + 1U);
+        seed_buf_putc(out, ')');
+        return;
+    case SEED_OP_R4_STORE:
+        seed_buf_puts(out, "r4_store(");
+        emit_expr_seed(u, fn, n->a, out, depth + 1U);
+        seed_buf_puts(out, ", ");
+        emit_expr_seed(u, fn, n->b, out, depth + 1U);
+        seed_buf_puts(out, ", ");
+        emit_expr_seed(u, fn, n->c, out, depth + 1U);
+        seed_buf_putc(out, ')');
+        return;
     case SEED_OP_ASHR:
         seed_buf_puts(out, "ashr(");
         emit_expr_seed(u, fn, n->a, out, depth + 1U);
@@ -2455,6 +2660,11 @@ static void emit_expr_seed(const seed_unit_t *u, const seed_fn_decl_t *fn, uint3
         return;
     case SEED_OP_OBSERVE_PERIOD:
         seed_buf_puts(out, "observe_period(");
+        emit_expr_seed(u, fn, n->a, out, depth + 1U);
+        seed_buf_putc(out, ')');
+        return;
+    case SEED_OP_UNCOMPUTE:
+        seed_buf_puts(out, "uncompute(");
         emit_expr_seed(u, fn, n->a, out, depth + 1U);
         seed_buf_putc(out, ')');
         return;
@@ -2898,6 +3108,8 @@ bool seed_lens_emit_type_decl(const seed_unit_t *u, uint32_t ti, seed_buf_t *out
             seed_buf_putc(out, '>');
         } else if (f->type_kind == (uint8_t)SEED_TY_BOOL) {
             seed_buf_puts(out, "bool");
+        } else if (f->type_kind == (uint8_t)SEED_TY_R4) {
+            seed_buf_puts(out, "R4");
         } else {
             emit_prim_bw(out, f->type_kind, f->bit_width);
         }
@@ -2976,6 +3188,20 @@ bool seed_lens_emit_fn_decl(const seed_unit_t *u, uint32_t fi, seed_buf_t *out) 
         if (fn->effect_mask & SEED_EFF_GPU) {
             if (!first) seed_buf_puts(out, ", ");
             seed_buf_puts(out, "Gpu");
+            first = false;
+        }
+        if (fn->effect_mask & SEED_EFF_ERASE) {
+            if (!first) seed_buf_puts(out, ", ");
+            seed_buf_puts(out, "Erase(");
+            seed_buf_put_u64(out, (uint64_t)fn->erase_cap);
+            seed_buf_putc(out, ')');
+            first = false;
+        }
+        if (fn->effect_mask & SEED_EFF_SCALE) {
+            if (!first) seed_buf_puts(out, ", ");
+            seed_buf_puts(out, "Scale(");
+            seed_buf_put_u64(out, (uint64_t)fn->scale_depth_max);
+            seed_buf_putc(out, ')');
         }
         seed_buf_putc(out, ']');
     }

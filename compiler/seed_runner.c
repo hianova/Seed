@@ -307,6 +307,7 @@ int seed_test_cli_main(uint32_t argc, char **argv) {
         runner_print_diags(&g_run_unit);
         return 2;
     }
+    (void)seed_air_stratify_scale(&g_run_unit);
 
     if (use_arm64 && !runner_unit_uses_host_io(&g_run_unit)) {
         int arm_exit = 0;
@@ -411,6 +412,7 @@ int seed_run_cli_main(uint32_t argc, char **argv) {
         runner_print_diags(&g_run_unit);
         return 2;
     }
+    (void)seed_air_stratify_scale(&g_run_unit);
 
     uint32_t fn_idx = UINT32_MAX;
     for (uint32_t i = 0U; i < g_run_unit.fn_count; ++i) {

@@ -1,0 +1,170 @@
+namespace v54_r4_ring
+
+// ============================================================================
+// Seed v5.4 Direct-Product Ring R4 (4 x u32, 0 float, 0 cross-lane carry)
+// Exercises all 9 r4_* intrinsics + Erase(0) bijective R4 ARX roundtrip.
+// ============================================================================
+
+// Pure-leaf bijective R4 ARX round (zero Landauer erasure)
+pub fn r4_arx_bij(x: R4, k: R4) needs [Erase(0)] -> R4 {
+    r4_shuf(r4_rotl(r4_xor(r4_add(x, k), k), 12), 1)
+}
+
+pub fn r4_arx_bij_inv(y: R4, k: R4, neg_k: R4) needs [Erase(0)] -> R4 {
+    r4_add(r4_xor(r4_rotr(r4_shuf(y, 3), 12), k), neg_k)
+}
+
+// Pure-leaf memory + arithmetic R4 kernel (emits NEON under --ring-vec, Pure-GPR by default)
+pub fn r4_load_mix_store(mut ws: Slice<u8>, off: u64, k: R4) -> u64 {
+    if off + 32 <= slice_len(ws) {
+        let mut a: R4 = r4_load(ws, off)
+        let mut b: R4 = r4_load(ws, off wrap+ 16)
+        a = r4_add(a, b)
+        b = r4_rotl(r4_xor(b, a), 16)
+        a = r4_add(a, k)
+        b = r4_rotr(r4_shuf(b, 1), 7)
+        let _s0: u64 = r4_store(ws, off, a)
+        r4_store(ws, off wrap+ 16, b)
+    } else {
+        0
+    }
+}
+
+pub fn r4_try_store(mut s: Slice<u8>, off: u64, v: R4) -> u64 {
+    r4_store(s, off, v)
+}
+
+pub fn r4_try_load(s: Slice<u8>, off: u64) -> R4 {
+    r4_load(s, off)
+}
+
+pub fn r4_self_test() -> u64 {
+    let mut err: u64 = 0
+
+    // 1. r4_pack & r4_lane (including idx & 3 wrapping)
+    let p: R4 = r4_pack(0xFFFFFFFF, 0x00000001, 0x12345678, 0x89ABCDEF)
+    if (err == 0) && (r4_lane(p, 0) != 0xFFFFFFFF) { err = 1 }
+    if (err == 0) && (r4_lane(p, 1) != 0x00000001) { err = 2 }
+    if (err == 0) && (r4_lane(p, 2) != 0x12345678) { err = 3 }
+    if (err == 0) && (r4_lane(p, 3) != 0x89ABCDEF) { err = 4 }
+    if (err == 0) && (r4_lane(p, 4) != 0xFFFFFFFF) { err = 5 }
+    if (err == 0) && (r4_lane(p, 7) != 0x89ABCDEF) { err = 6 }
+
+    // 2. r4_add: zero cross-lane carry (0xFFFFFFFF + 1 == 0 in lane 0, lane 1 untouched!)
+    let a0: R4 = r4_pack(0xFFFFFFFF, 0x00000000, 0x80000000, 0xFFFFFFFE)
+    let b0: R4 = r4_pack(0x00000001, 0x00000000, 0x80000000, 0x00000005)
+    let s0: R4 = r4_add(a0, b0)
+    if (err == 0) && (r4_lane(s0, 0) != 0x00000000) { err = 10 }
+    if (err == 0) && (r4_lane(s0, 1) != 0x00000000) { err = 11 }
+    if (err == 0) && (r4_lane(s0, 2) != 0x00000000) { err = 12 }
+    if (err == 0) && (r4_lane(s0, 3) != 0x00000003) { err = 13 }
+
+    // 3. r4_xor
+    let xa: R4 = r4_pack(0xAAAAAAAA, 0x55555555, 0x12345678, 0xFFFFFFFF)
+    let xb: R4 = r4_pack(0x55555555, 0x55555555, 0xF0F0F0F0, 0x00FF00FF)
+    let xr: R4 = r4_xor(xa, xb)
+    if (err == 0) && (r4_lane(xr, 0) != 0xFFFFFFFF) { err = 20 }
+    if (err == 0) && (r4_lane(xr, 1) != 0x00000000) { err = 21 }
+    if (err == 0) && (r4_lane(xr, 2) != 0xE2C4A688) { err = 22 }
+    if (err == 0) && (r4_lane(xr, 3) != 0xFF00FF00) { err = 23 }
+
+    // 4. r4_rotl & r4_rotr (0, 8, 12, 16, 7, 32)
+    let rv: R4 = r4_pack(0x12345678, 0x80000001, 0xDEADBEEF, 0x01020304)
+    let rl0: R4 = r4_rotl(rv, 0)
+    let rl32: R4 = r4_rotl(rv, 32)
+    let rl16: R4 = r4_rotl(rv, 16)
+    let rl8: R4 = r4_rotl(rv, 8)
+    let rr0: R4 = r4_rotr(rv, 0)
+    let rr32: R4 = r4_rotr(rv, 32)
+    let rr8: R4 = r4_rotr(rv, 8)
+    let rt1: R4 = r4_rotr(r4_rotl(rv, 12), 12)
+    let rt2: R4 = r4_rotl(r4_rotr(rv, 7), 7)
+    if (err == 0) && (r4_lane(rl0, 0) != 0x12345678) { err = 30 }
+    if (err == 0) && (r4_lane(rl32, 2) != 0xDEADBEEF) { err = 31 }
+    if (err == 0) && (r4_lane(rl16, 0) != 0x56781234) { err = 32 }
+    if (err == 0) && (r4_lane(rl16, 1) != 0x00018000) { err = 33 }
+    if (err == 0) && (r4_lane(rl16, 2) != 0xBEEFDEAD) { err = 34 }
+    if (err == 0) && (r4_lane(rl16, 3) != 0x03040102) { err = 35 }
+    if (err == 0) && (r4_lane(rl8, 0) != 0x34567812) { err = 36 }
+    if (err == 0) && (r4_lane(rr0, 1) != 0x80000001) { err = 37 }
+    if (err == 0) && (r4_lane(rr32, 3) != 0x01020304) { err = 38 }
+    if (err == 0) && (r4_lane(rr8, 0) != 0x78123456) { err = 39 }
+    if (err == 0) && (r4_lane(rr8, 3) != 0x04010203) { err = 40 }
+    if (err == 0) && (r4_lane(rt1, 0) != 0x12345678) { err = 41 }
+    if (err == 0) && (r4_lane(rt2, 2) != 0xDEADBEEF) { err = 42 }
+
+    // 5. r4_shuf (rot = 0, 1, 2, 3)
+    let sv: R4 = r4_pack(10, 20, 30, 40)
+    let sh0: R4 = r4_shuf(sv, 0)
+    let sh1: R4 = r4_shuf(sv, 1)
+    let sh2: R4 = r4_shuf(sv, 2)
+    let sh3: R4 = r4_shuf(sv, 3)
+    if (err == 0) && ((r4_lane(sh0, 0) != 10) || (r4_lane(sh0, 3) != 40)) { err = 50 }
+    if (err == 0) && ((r4_lane(sh1, 0) != 20) || (r4_lane(sh1, 1) != 30) || (r4_lane(sh1, 2) != 40) || (r4_lane(sh1, 3) != 10)) { err = 51 }
+    if (err == 0) && ((r4_lane(sh2, 0) != 30) || (r4_lane(sh2, 1) != 40) || (r4_lane(sh2, 2) != 10) || (r4_lane(sh2, 3) != 20)) { err = 52 }
+    if (err == 0) && ((r4_lane(sh3, 0) != 40) || (r4_lane(sh3, 1) != 10) || (r4_lane(sh3, 2) != 20) || (r4_lane(sh3, 3) != 30)) { err = 53 }
+
+    // 6. r4_load & r4_store (LE byte order + OOB safety)
+    let mut mem: Arena<32>
+    let mut sl: Slice<u8> = slice_of(mem, 32)
+    let mv: R4 = r4_pack(0x04030201, 0x08070605, 0x0C0B0A09, 0x100F0E0D)
+    let nw: u64 = r4_store(sl, 0, mv)
+    if (err == 0) && (nw != 16) { err = 60 }
+    if (err == 0) && ((sl[0] != 0x01) || (sl[3] != 0x04) || (sl[15] != 0x10)) { err = 61 }
+    let ld: R4 = r4_load(sl, 0)
+    if (err == 0) && ((r4_lane(ld, 0) != 0x04030201) || (r4_lane(ld, 1) != 0x08070605)) { err = 62 }
+    if (err == 0) && ((r4_lane(ld, 2) != 0x0C0B0A09) || (r4_lane(ld, 3) != 0x100F0E0D)) { err = 63 }
+    let oob_w: u64 = r4_try_store(sl, 20, mv)
+    if (err == 0) && (oob_w != 0) { err = 64 }
+    let oob_l: R4 = r4_try_load(sl, 20)
+    if (err == 0) && ((r4_lane(oob_l, 0) != 0) || (r4_lane(oob_l, 3) != 0)) { err = 65 }
+
+    // 7. Erase(0) bijective R4 ARX roundtrip
+    let k: R4 = r4_pack(0x61707865, 0x3320646E, 0x79622D32, 0x6B206574)
+    let nk: R4 = r4_pack(0x9E8F879B, 0xCCDF9B92, 0x869DD2CE, 0x94DF9A8C)
+    let enc: R4 = r4_arx_bij(rv, k)
+    let dec: R4 = r4_arx_bij_inv(enc, k, nk)
+    if (err == 0) && ((r4_lane(dec, 0) != 0x12345678) || (r4_lane(dec, 1) != 0x80000001)) { err = 70 }
+    if (err == 0) && ((r4_lane(dec, 2) != 0xDEADBEEF) || (r4_lane(dec, 3) != 0x01020304)) { err = 71 }
+
+    // 8. Pure-leaf load/mix/store kernel
+    let nw2: u64 = r4_store(sl, 16, k)
+    if (err == 0) && (nw2 != 16) { err = 80 }
+    let ms: u64 = r4_load_mix_store(sl, 0, k)
+    if (err == 0) && (ms != 16) { err = 81 }
+
+    err
+}
+
+test "r4_pack_lane_add_zero_carry" {
+    let a: R4 = r4_pack(0xFFFFFFFF, 0x00000000, 0x7FFFFFFF, 0xDEADBEEF)
+    let b: R4 = r4_pack(0x00000001, 0x00000000, 0x00000001, 0x00000001)
+    let c: R4 = r4_add(a, b)
+    assert_eq(r4_lane(c, 0), 0)
+    assert_eq(r4_lane(c, 1), 0)
+    assert_eq(r4_lane(c, 2), 0x80000000)
+    assert_eq(r4_lane(c, 3), 0xDEADBEF0)
+}
+
+test "r4_xor_rot_shuf_exact" {
+    let v: R4 = r4_pack(0x12345678, 0x9ABCDEF0, 0x0F1E2D3C, 0xA5A55A5A)
+    let x: R4 = r4_xor(v, r4_pack(0xFFFFFFFF, 0x00000000, 0x0F1E2D3C, 0xFFFFFFFF))
+    assert_eq(r4_lane(x, 0), 0xEDCBA987)
+    assert_eq(r4_lane(x, 1), 0x9ABCDEF0)
+    assert_eq(r4_lane(x, 2), 0)
+    assert_eq(r4_lane(x, 3), 0x5A5AA5A5)
+    assert_eq(r4_lane(r4_rotl(v, 16), 0), 0x56781234)
+    assert_eq(r4_lane(r4_rotr(v, 8), 0), 0x78123456)
+    let s1: R4 = r4_shuf(v, 1)
+    let s2: R4 = r4_shuf(v, 2)
+    let s3: R4 = r4_shuf(v, 3)
+    assert_eq(r4_lane(s1, 0), 0x9ABCDEF0)
+    assert_eq(r4_lane(s1, 3), 0x12345678)
+    assert_eq(r4_lane(s2, 0), 0x0F1E2D3C)
+    assert_eq(r4_lane(s3, 0), 0xA5A55A5A)
+    assert_eq(r4_lane(r4_shuf(s1, 3), 0), 0x12345678)
+}
+
+test "r4_load_store_and_arx_bij" {
+    assert_eq(r4_self_test(), 0)
+}

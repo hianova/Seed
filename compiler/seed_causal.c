@@ -217,9 +217,11 @@ static const char *cg_op_name(uint8_t op) {
     case SEED_OP_SLICE_LOAD_U32: return "SLICE_LOAD_U32";
     case SEED_OP_SLICE_LOAD_U64: return "SLICE_LOAD_U64";
     case SEED_OP_SLICE_STORE_U32: return "SLICE_STORE_U32";
+    case SEED_OP_SLICE_STORE_U64: return "SLICE_STORE_U64";
     case SEED_OP_ASSERT_EQ: return "ASSERT_EQ";
     case SEED_OP_PROVIDE_SCOPE: return "PROVIDE_SCOPE";
     case SEED_OP_PERIOD_MUL: return "PERIOD_MUL";
+    case SEED_OP_UNCOMPUTE: return "UNCOMPUTE";
     default: return "OP";
     }
 }
@@ -488,7 +490,8 @@ static uint32_t cg_visit(const seed_unit_t *u, causal_graph_t *g, causal_env_t *
     }
     case SEED_OP_FIELD_SET:
     case SEED_OP_INDEX_SET:
-    case SEED_OP_SLICE_STORE_U32: {
+    case SEED_OP_SLICE_STORE_U32:
+    case SEED_OP_SLICE_STORE_U64: {
         uint32_t v_b = CAUSAL_NONE;
         uint32_t v_c = CAUSAL_NONE;
         uint32_t rb = cg_visit(u, g, env, sn->b, nd, &v_b);
@@ -563,7 +566,8 @@ static uint32_t cg_visit(const seed_unit_t *u, causal_graph_t *g, causal_env_t *
     case SEED_OP_BARRIER:
     case SEED_OP_ENTROPY:
     case SEED_OP_GAUGE_READ:
-    case SEED_OP_ASSERT_EQ: {
+    case SEED_OP_ASSERT_EQ:
+    case SEED_OP_UNCOMPUTE: {
         uint32_t va = CAUSAL_NONE;
         uint32_t vb = CAUSAL_NONE;
         uint32_t ra = CAUSAL_NONE;

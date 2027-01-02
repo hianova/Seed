@@ -1,0 +1,76 @@
+namespace v54_bounds_proof
+
+// Seed v5.4 Proof-Carrying Static Bounds Verification (100% proved, unproved=0)
+
+pub fn arena_step_shl2(seed: u64) -> u64 {
+    let mut a: Arena<64>
+    step(16) i {
+        let off: u64 = i << 2
+        let _w: u64 = slice_store_u32_le(a, off, (seed wrap+ i) & 0xFFFFFFFF)
+    }
+    let mut acc: u64 = 0
+    step(16) i {
+        acc = acc wrap+ slice_load_u32_le(a, i << 2)
+    }
+    acc
+}
+
+pub fn arena_mask_and_select(x: u64) -> u64 {
+    let mut a: Arena<64>
+    let mut s: Slice<u8> = slice_of(a, 64)
+    let sub: Slice<u8> = subslice(s, 0, 16)
+    step(64) i {
+        s[i] = i & 0xFF
+    }
+    let m: u64 = x & 0xF
+    let b0: u64 = sub[m]
+    let clamped: u64 = select(x < 60, x, 60)
+    let w0: u64 = slice_load_u32_le(s, clamped)
+    b0 wrap+ w0
+}
+
+pub fn fin_indexed_u32(idx: Fin<16>, v: u64) -> u64 {
+    let mut a: Arena<64>
+    let off: u64 = idx << 2
+    let _w: u64 = slice_store_u32_le(a, off, v & 0xFFFFFFFF)
+    slice_load_u32_le(a, off)
+}
+
+pub fn guarded_slice_u32(mut s: Slice<u8>, off: u64, v: u64) -> u64 {
+    if off + 4 <= slice_len(s) {
+        let _w: u64 = slice_store_u32_le(s, off, v & 0xFFFFFFFF)
+        slice_load_u32_le(s, off)
+    } else {
+        0
+    }
+}
+
+pub fn guarded_slice_byte(s: Slice<u8>, idx: u64) -> u64 {
+    if idx < slice_len(s) {
+        s[idx]
+    } else {
+        0
+    }
+}
+
+pub fn host_ws_proved() needs [HostIO] -> u64 {
+    let mut ws: Slice<u8> = host_workspace()
+    step(16) i {
+        let off: u64 = i << 3
+        let _w: u64 = slice_store_u64_le(ws, off, i wrap+ 1)
+    }
+    slice_load_u64_le(ws, 120)
+}
+
+test "v54_bounds_proof_runtime" {
+    assert_eq(arena_step_shl2(10), 280)
+    assert_eq(fin_indexed_u32(5, 0x12345678), 0x12345678)
+    let mut a: Arena<64>
+    let mut s: Slice<u8> = slice_of(a, 64)
+    assert_eq(guarded_slice_u32(s, 8, 0xCAFEBABE), 0xCAFEBABE)
+    assert_eq(guarded_slice_u32(s, 62, 0xDEADBEEF), 0)
+    assert_eq(guarded_slice_byte(s, 8), 0xBE)
+    assert_eq(guarded_slice_byte(s, 64), 0)
+    let r: u64 = arena_mask_and_select(3)
+    assert_eq(r, 3 wrap+ 0x06050403)
+}

@@ -360,6 +360,12 @@ static uint64_t vcs_fn_slot_hash(const seed_unit_t *u, const seed_fn_decl_t *fn)
     vcs_sha256_init(&h);
     vcs_sha256_u16(&h, fn->effect_mask);
     vcs_sha256_u16(&h, fn->magic_cap);
+    if ((fn->effect_mask & SEED_EFF_ERASE) != 0U) {
+        vcs_sha256_u32(&h, fn->erase_cap);
+    }
+    if ((fn->effect_mask & SEED_EFF_SCALE) != 0U) {
+        vcs_sha256_u8(&h, fn->scale_depth_max);
+    }
     vcs_sha256_u32(&h, fn->param_count);
     for (uint32_t pi = 0U; pi < fn->param_count; ++pi) {
         const seed_param_t *p = &fn->params[pi];

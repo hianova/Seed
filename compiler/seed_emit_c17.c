@@ -13,7 +13,9 @@
  * ============================================================================ */
 
 static void emit_c_type(seed_buf_t *out, uint8_t ty, uint8_t bw) {
-    if (ty == (uint8_t)SEED_TY_BOOL) {
+    if (ty == (uint8_t)SEED_TY_R4) {
+        seed_buf_puts(out, "seed_r4_t");
+    } else if (ty == (uint8_t)SEED_TY_BOOL) {
         seed_buf_puts(out, "uint8_t");
     } else if (ty == (uint8_t)SEED_TY_U8 || bw == 8U) {
         seed_buf_puts(out, (ty == SEED_TY_I8) ? "int8_t" : "uint8_t");
@@ -43,14 +45,79 @@ static void emit_bvar_name(const seed_unit_t *u, const seed_fn_decl_t *fn, uint3
 static uint32_t g_c_local_struct[64];
 static uint8_t g_c_local_slice_elem[64];
 static uint32_t g_c_local_arena_cap[64];
+static uint8_t g_c_local_is_r4[64];
 static bool g_c_in_test = false;
 static bool g_c_ring0_strict = false;
+static bool g_c_fn_is_secret = false;
+static uint32_t g_c_secret_locals[64];
+static uint32_t g_c_secret_local_cnt = 0U;
+
+static bool fn_ret_is_r4(const seed_unit_t *u, const seed_fn_decl_t *fn) {
+    if (!u || !fn || fn->is_test || fn->is_prop || fn->ret_slot >= u->slot_count) {
+        return false;
+    }
+    return u->slots[fn->ret_slot].type_kind == (uint8_t)SEED_TY_R4;
+}
+
+static bool param_is_r4(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t pi) {
+    if (!u || !fn || pi >= fn->param_count) return false;
+    uint32_t sl = fn->params[pi].slot_idx;
+    return sl < u->slot_count && u->slots[sl].type_kind == (uint8_t)SEED_TY_R4;
+}
+
+static void c_secret_track_local(uint32_t lidx) {
+    if (!g_c_fn_is_secret || g_c_in_test) return;
+    for (uint32_t i = 0U; i < g_c_secret_local_cnt; ++i) {
+        if (g_c_secret_locals[i] == lidx) return;
+    }
+    if (g_c_secret_local_cnt < 64U) {
+        g_c_secret_locals[g_c_secret_local_cnt++] = lidx;
+    }
+}
+
+static void emit_c_zeroize_range(const seed_unit_t *u, const seed_fn_decl_t *fn,
+                                 uint32_t from_idx, bool include_params, seed_buf_t *out) {
+    if (!g_c_fn_is_secret || g_c_in_test) return;
+    for (uint32_t i = from_idx; i < g_c_secret_local_cnt; ++i) {
+        uint32_t lidx = g_c_secret_locals[i];
+        if (lidx < 64U && g_c_local_is_r4[lidx] == 1U) {
+            seed_buf_puts(out, "    seed_zeroize_r4(&v");
+        } else {
+            seed_buf_puts(out, "    seed_zeroize_u64(&v");
+        }
+        seed_buf_put_u64(out, (uint64_t)lidx);
+        seed_buf_puts(out, ");\n");
+    }
+    if (include_params) {
+        for (uint32_t pi = 0U; pi < fn->param_count; ++pi) {
+            const seed_param_t *pr = &fn->params[pi];
+            bool is_slice = (pr->slot_idx < u->slot_count &&
+                             u->slots[pr->slot_idx].type_kind == (uint8_t)SEED_TY_SLICE);
+            bool is_struct = (pr->type_idx < u->type_count && !u->types[pr->type_idx].is_alias);
+            bool is_r4 = param_is_r4(u, fn, pi);
+            if (!is_slice && !is_struct) {
+                char pn[SEED_MAX_IDENT];
+                seed_sym_read(u, pr->name_sym, pn, sizeof(pn));
+                seed_buf_puts(out, is_r4 ? "    seed_zeroize_r4(&" : "    seed_zeroize_u64(&");
+                seed_buf_puts(out, pn);
+                seed_buf_puts(out, ");\n");
+            }
+        }
+    }
+}
 
 static const char *slice_elem_suffix(uint8_t et) {
     if (et == (uint8_t)SEED_TY_U32) return "u32";
     if (et == (uint8_t)SEED_TY_U64) return "u64";
     if (et == (uint8_t)SEED_TY_I64) return "i64";
     return "u8";
+}
+
+static const char *slice_elem_c_type(uint8_t et) {
+    if (et == (uint8_t)SEED_TY_U32) return "uint32_t";
+    if (et == (uint8_t)SEED_TY_U64) return "uint64_t";
+    if (et == (uint8_t)SEED_TY_I64) return "int64_t";
+    return "uint8_t";
 }
 
 static uint8_t expr_slice_elem(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t node,
@@ -73,6 +140,13 @@ static uint8_t expr_slice_elem(const seed_unit_t *u, const seed_fn_decl_t *fn, u
     if (n->op == SEED_OP_SLICE_FROM) {
         uint8_t et = expr_slice_elem(u, fn, n->a, depth + 1U);
         return et > 0U ? et : (uint8_t)SEED_TY_U8;
+    }
+    if (n->op == SEED_OP_CALL && n->flags == 1U) {
+        char cn[SEED_MAX_IDENT];
+        seed_sym_read(u, n->a, cn, sizeof(cn));
+        if (seed_streq(cn, "host_workspace")) {
+            return (uint8_t)SEED_TY_U8;
+        }
     }
     return 0U;
 }
@@ -161,6 +235,182 @@ static uint32_t expr_struct_idx(const seed_unit_t *u, const seed_fn_decl_t *fn,
     return UINT32_C(0xFFFFFFFF);
 }
 
+static bool field_is_r4(const seed_unit_t *u, const seed_fn_decl_t *fn,
+                        uint32_t obj_node, uint32_t field_sym) {
+    if (!u || !fn || obj_node == 0U || obj_node >= u->skel_count) return false;
+    uint32_t st_idx = UINT32_C(0xFFFFFFFF);
+    const seed_skel_node_t *on = &u->skel[obj_node];
+    if (on->op == SEED_OP_BVAR && on->a < fn->param_count &&
+        fn->params[on->a].type_idx < u->type_count &&
+        !u->types[fn->params[on->a].type_idx].is_alias) {
+        st_idx = fn->params[on->a].type_idx;
+    } else {
+        st_idx = expr_struct_idx(u, fn, obj_node, 0U);
+    }
+    if (st_idx >= u->type_count) return false;
+    char target[SEED_MAX_IDENT];
+    seed_sym_read(u, field_sym, target, sizeof(target));
+    const seed_type_decl_t *td = &u->types[st_idx];
+    for (uint32_t fi = 0U; fi < td->field_count; ++fi) {
+        char dfn[SEED_MAX_IDENT];
+        seed_sym_read(u, td->fields[fi].name_sym, dfn, sizeof(dfn));
+        if (seed_streq(dfn, target)) {
+            return td->fields[fi].type_kind == (uint8_t)SEED_TY_R4;
+        }
+    }
+    return false;
+}
+
+static bool expr_is_r4(const seed_unit_t *u, const seed_fn_decl_t *fn,
+                       uint32_t node, uint32_t depth) {
+    if (!u || !fn || node == 0U || node >= u->skel_count || depth > 256U) {
+        return false;
+    }
+    const seed_skel_node_t *n = &u->skel[node];
+    switch ((seed_op_t)n->op) {
+    case SEED_OP_R4_PACK:
+    case SEED_OP_R4_ADD:
+    case SEED_OP_R4_XOR:
+    case SEED_OP_R4_ROTL:
+    case SEED_OP_R4_ROTR:
+    case SEED_OP_R4_SHUF:
+    case SEED_OP_R4_LOAD:
+        return true;
+    case SEED_OP_BVAR:
+        if (n->a < fn->param_count) return param_is_r4(u, fn, n->a);
+        return n->a < 64U && g_c_local_is_r4[n->a] == 1U;
+    case SEED_OP_CALL: {
+        int32_t ci = c_find_fn_idx(u, n->a);
+        return ci >= 0 && fn_ret_is_r4(u, &u->fns[ci]);
+    }
+    case SEED_OP_FIELD_GET:
+        return field_is_r4(u, fn, n->a, n->b);
+    case SEED_OP_INDEX_GET:
+        return n->a > 0U && n->a < u->skel_count && u->skel[n->a].op == SEED_OP_BVAR &&
+               u->skel[n->a].a < 64U && g_c_local_is_r4[u->skel[n->a].a] == 2U;
+    case SEED_OP_SELECT:
+        return expr_is_r4(u, fn, n->b, depth + 1U);
+    case SEED_OP_IF:
+        return expr_is_r4(u, fn, n->b, depth + 1U) ||
+               expr_is_r4(u, fn, n->c & 0xFFFFU, depth + 1U);
+    case SEED_OP_MATCH: {
+        uint32_t cur = n->b;
+        uint32_t guard = 0U;
+        while (cur > 0U && cur < u->skel_count && guard < 64U) {
+            const seed_skel_node_t *arm = &u->skel[cur];
+            if (arm->op != SEED_OP_MATCH_ARM) break;
+            if (expr_is_r4(u, fn, arm->b, depth + 1U)) return true;
+            cur = arm->c;
+            guard++;
+        }
+        return false;
+    }
+    case SEED_OP_BLOCK:
+        return expr_is_r4(u, fn, n->b, depth + 1U);
+    case SEED_OP_NOP:
+        return expr_is_r4(u, fn, n->a, depth + 1U);
+    case SEED_OP_PROVIDE_SCOPE:
+        return expr_is_r4(u, fn, n->c, depth + 1U);
+    default:
+        return false;
+    }
+}
+
+static bool unit_uses_r4(const seed_unit_t *u) {
+    if (!u) return false;
+    for (uint32_t i = 0U; i < u->slot_count; ++i) {
+        if (u->slots[i].type_kind == (uint8_t)SEED_TY_R4) return true;
+    }
+    for (uint32_t i = 0U; i < u->skel_count; ++i) {
+        uint8_t op = u->skel[i].op;
+        if (op >= (uint8_t)SEED_OP_R4_PACK && op <= (uint8_t)SEED_OP_R4_STORE) return true;
+    }
+    for (uint32_t ti = 0U; ti < u->type_count; ++ti) {
+        const seed_type_decl_t *td = &u->types[ti];
+        for (uint32_t fi = 0U; fi < td->field_count; ++fi) {
+            if (td->fields[fi].type_kind == (uint8_t)SEED_TY_R4 ||
+                td->fields[fi].elem_kind == (uint8_t)SEED_TY_R4) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool slot_is_secret_c(const seed_unit_t *u, uint32_t slot_idx) {
+    if (!u || slot_idx >= u->slot_count) return false;
+    const seed_slot_rec_t *s = &u->slots[slot_idx];
+    return s->type_kind == (uint8_t)SEED_TY_SECRET || (s->effect_mask & SEED_EFF_SECRET) != 0U;
+}
+
+static bool fn_uses_secret_c(const seed_unit_t *u, const seed_fn_decl_t *fn) {
+    if (!u || !fn) return false;
+    if ((fn->effect_mask & SEED_EFF_SECRET) != 0U) return true;
+    for (uint32_t pi = 0U; pi < fn->param_count; ++pi) {
+        if (fn->params[pi].is_secret || slot_is_secret_c(u, fn->params[pi].slot_idx)) return true;
+    }
+    if (slot_is_secret_c(u, fn->ret_slot)) return true;
+    if (fn->body_root == 0U || fn->body_root >= u->skel_count) return false;
+    uint32_t stk[256];
+    uint32_t sp = 0U;
+    uint32_t steps = 0U;
+    stk[sp++] = fn->body_root;
+    while (sp > 0U && steps < 4096U) {
+        uint32_t id = stk[--sp];
+        steps++;
+        if (id == 0U || id >= u->skel_count) continue;
+        const seed_skel_node_t *n = &u->skel[id];
+        if ((n->op == SEED_OP_BVAR && (n->flags & 1U) != 0U) ||
+            (n->op == SEED_OP_LET && slot_is_secret_c(u, n->slot_idx))) {
+            return true;
+        }
+        if (n->op == SEED_OP_CALL) {
+            int32_t cfi = c_find_fn_idx(u, n->a);
+            if (cfi >= 0 && ((u->fns[cfi].effect_mask & SEED_EFF_SECRET) != 0U ||
+                slot_is_secret_c(u, u->fns[cfi].ret_slot))) {
+                return true;
+            }
+            if (n->b > 0U && sp < 256U) stk[sp++] = n->b;
+            continue;
+        }
+        if (n->op == SEED_OP_ARG) {
+            if (n->a > 0U && sp < 256U) stk[sp++] = n->a;
+            if (n->b > 0U && sp < 256U) stk[sp++] = n->b;
+            continue;
+        }
+        if (n->op == SEED_OP_MATCH_ARM) {
+            if (n->b > 0U && sp < 256U) stk[sp++] = n->b;
+            if (n->c > 0U && sp < 256U) stk[sp++] = n->c;
+            continue;
+        }
+        if (n->op == SEED_OP_SELECT || n->op == SEED_OP_SLICE_STORE_U32 ||
+            n->op == SEED_OP_SLICE_STORE_U64 || n->op == SEED_OP_SLICE_SUB ||
+            n->op == SEED_OP_INDEX_SET || n->op == SEED_OP_FIELD_SET ||
+            n->op == SEED_OP_MUL_SHR || n->op == SEED_OP_R4_STORE) {
+            if (n->a > 0U && sp < 256U) stk[sp++] = n->a;
+            if (n->b > 0U && sp < 256U) stk[sp++] = n->b;
+            if (n->c > 0U && sp < 256U) stk[sp++] = n->c;
+        } else if (n->op == SEED_OP_IF) {
+            uint32_t el = n->c & 0xFFFFU;
+            if (n->a > 0U && sp < 256U) stk[sp++] = n->a;
+            if (n->b > 0U && sp < 256U) stk[sp++] = n->b;
+            if (el > 0U && sp < 256U) stk[sp++] = el;
+        } else if (n->op == SEED_OP_PROVIDE_SCOPE) {
+            if (n->b > 0U && sp < 256U) stk[sp++] = n->b;
+            if (n->c > 0U && sp < 256U) stk[sp++] = n->c;
+        } else if (n->op == SEED_OP_STEP) {
+            if ((n->flags & 1U) != 0U && n->slot_idx > 0U && sp < 256U) stk[sp++] = n->slot_idx;
+            if (n->b > 0U && sp < 256U) stk[sp++] = n->b;
+        } else if (n->op != SEED_OP_CONST && n->op != SEED_OP_BOOL &&
+                   n->op != SEED_OP_BVAR && n->op != SEED_OP_PARAM &&
+                   n->op != SEED_OP_FN_REF) {
+            if (n->a > 0U && sp < 256U) stk[sp++] = n->a;
+            if (n->b > 0U && sp < 256U) stk[sp++] = n->b;
+        }
+    }
+    return false;
+}
+
 static bool expr_is_param_struct_ptr(const seed_unit_t *u, const seed_fn_decl_t *fn,
                                      uint32_t node) {
     if (!u || !fn || node == 0U || node >= u->skel_count) return false;
@@ -185,7 +435,9 @@ static bool stmt_has_side_effect(const seed_unit_t *u, uint32_t node, uint32_t d
     const seed_skel_node_t *n = &u->skel[cur];
     if (n->op == SEED_OP_ASSIGN || n->op == SEED_OP_FIELD_SET || n->op == SEED_OP_INDEX_SET ||
         n->op == SEED_OP_LET || n->op == SEED_OP_STEP || n->op == SEED_OP_ASSERT_EQ ||
-        n->op == SEED_OP_PROVIDE_SCOPE) {
+        n->op == SEED_OP_PROVIDE_SCOPE || n->op == SEED_OP_SLICE_COPY ||
+        n->op == SEED_OP_SLICE_STORE_U32 || n->op == SEED_OP_SLICE_STORE_U64 ||
+        n->op == SEED_OP_R4_STORE) {
         return true;
     }
     if (n->op == SEED_OP_IF) {
@@ -326,11 +578,21 @@ static void emit_struct_lit_c(const seed_unit_t *u, const seed_fn_decl_t *fn,
             }
         }
         if (f_is_vec) {
-            seed_buf_puts(out, "{(");
-            emit_c_type(out, f_tk, f_bw);
-            seed_buf_puts(out, ")(");
+            seed_buf_putc(out, '{');
+            if (f_tk != (uint8_t)SEED_TY_R4) {
+                seed_buf_putc(out, '(');
+                emit_c_type(out, f_tk, f_bw);
+                seed_buf_puts(out, ")(");
+                emit_expr_c(u, fn, arg->a, out, depth + 1U);
+                seed_buf_putc(out, ')');
+            } else {
+                emit_expr_c(u, fn, arg->a, out, depth + 1U);
+            }
+            seed_buf_putc(out, '}');
+        } else if (f_found && f_tk == (uint8_t)SEED_TY_R4) {
+            seed_buf_putc(out, '(');
             emit_expr_c(u, fn, arg->a, out, depth + 1U);
-            seed_buf_puts(out, ")}");
+            seed_buf_putc(out, ')');
         } else {
             seed_buf_putc(out, '(');
             if (f_found) emit_c_type(out, f_tk, f_bw);
@@ -372,7 +634,7 @@ static void emit_expr_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
             emit_bvar_name(u, fn, n->a, out);
             return;
         }
-        if (expr_slice_elem(u, fn, node, 0U) != 0U) {
+        if (expr_slice_elem(u, fn, node, 0U) != 0U || expr_is_r4(u, fn, node, 0U)) {
             emit_bvar_name(u, fn, n->a, out);
             return;
         }
@@ -507,7 +769,11 @@ static void emit_expr_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
         seed_buf_putc(out, ')');
         return;
     case SEED_OP_SELECT:
-        seed_buf_puts(out, "seed_secret_mux_u64(");
+        if (expr_is_r4(u, fn, n->b, 0U)) {
+            seed_buf_puts(out, "seed_r4_select(");
+        } else {
+            seed_buf_puts(out, fn_uses_secret_c(u, fn) ? "seed_secret_mux_u64(" : "seed_mux_u64(");
+        }
         emit_expr_c(u, fn, n->a, out, depth + 1U);
         seed_buf_puts(out, ", ");
         emit_expr_c(u, fn, n->b, out, depth + 1U);
@@ -536,6 +802,16 @@ static void emit_expr_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
     case SEED_OP_CMP_LE:
     case SEED_OP_CMP_GT:
     case SEED_OP_CMP_GE: {
+        if ((n->op == SEED_OP_CMP_EQ || n->op == SEED_OP_CMP_NE) &&
+            expr_is_r4(u, fn, n->a, 0U)) {
+            if (n->op == SEED_OP_CMP_NE) seed_buf_puts(out, "(uint64_t)(seed_r4_eq(");
+            else seed_buf_puts(out, "seed_r4_eq(");
+            emit_expr_c(u, fn, n->a, out, depth + 1U);
+            seed_buf_puts(out, ", ");
+            emit_expr_c(u, fn, n->b, out, depth + 1U);
+            seed_buf_puts(out, n->op == SEED_OP_CMP_NE ? ") == UINT64_C(0))" : ")");
+            return;
+        }
         const char *op = "==";
         if (n->op == SEED_OP_CMP_NE) op = "!=";
         else if (n->op == SEED_OP_CMP_LT) op = "<";
@@ -553,21 +829,37 @@ static void emit_expr_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
         return;
     }
     case SEED_OP_LAND:
-        seed_buf_puts(out, "seed_bool_and64(");
-        emit_expr_c(u, fn, n->a, out, depth + 1U);
-        seed_buf_puts(out, ", ");
-        emit_expr_c(u, fn, n->b, out, depth + 1U);
-        seed_buf_putc(out, ')');
+        if (fn_uses_secret_c(u, fn)) {
+            seed_buf_puts(out, "seed_bool_and64(");
+            emit_expr_c(u, fn, n->a, out, depth + 1U);
+            seed_buf_puts(out, ", ");
+            emit_expr_c(u, fn, n->b, out, depth + 1U);
+            seed_buf_putc(out, ')');
+        } else {
+            seed_buf_puts(out, "(uint64_t)(((");
+            emit_expr_c(u, fn, n->a, out, depth + 1U);
+            seed_buf_puts(out, ") != UINT64_C(0)) && ((");
+            emit_expr_c(u, fn, n->b, out, depth + 1U);
+            seed_buf_puts(out, ") != UINT64_C(0)))");
+        }
         return;
     case SEED_OP_LOR:
-        seed_buf_puts(out, "seed_bool_or64(");
-        emit_expr_c(u, fn, n->a, out, depth + 1U);
-        seed_buf_puts(out, ", ");
-        emit_expr_c(u, fn, n->b, out, depth + 1U);
-        seed_buf_putc(out, ')');
+        if (fn_uses_secret_c(u, fn)) {
+            seed_buf_puts(out, "seed_bool_or64(");
+            emit_expr_c(u, fn, n->a, out, depth + 1U);
+            seed_buf_puts(out, ", ");
+            emit_expr_c(u, fn, n->b, out, depth + 1U);
+            seed_buf_putc(out, ')');
+        } else {
+            seed_buf_puts(out, "(uint64_t)(((");
+            emit_expr_c(u, fn, n->a, out, depth + 1U);
+            seed_buf_puts(out, ") != UINT64_C(0)) || ((");
+            emit_expr_c(u, fn, n->b, out, depth + 1U);
+            seed_buf_puts(out, ") != UINT64_C(0)))");
+        }
         return;
     case SEED_OP_MUX:
-        seed_buf_puts(out, "seed_secret_mux_u64(");
+        seed_buf_puts(out, fn_uses_secret_c(u, fn) ? "seed_secret_mux_u64(" : "seed_mux_u64(");
         emit_expr_c(u, fn, n->a, out, depth + 1U);
         seed_buf_puts(out, ", ");
         emit_expr_c(u, fn, n->b, out, depth + 1U);
@@ -594,6 +886,14 @@ static void emit_expr_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
         emit_struct_lit_c(u, fn, n, out, depth + 1U);
         return;
     case SEED_OP_ASSERT_EQ:
+        if (expr_is_r4(u, fn, n->a, 0U)) {
+            seed_buf_puts(out, "seed_r4_eq(");
+            emit_expr_c(u, fn, n->a, out, depth + 1U);
+            seed_buf_puts(out, ", ");
+            emit_expr_c(u, fn, n->b, out, depth + 1U);
+            seed_buf_putc(out, ')');
+            return;
+        }
         seed_buf_puts(out, "(uint64_t)((uint64_t)(");
         emit_expr_c(u, fn, n->a, out, depth + 1U);
         seed_buf_puts(out, ") == (uint64_t)(");
@@ -669,21 +969,139 @@ static void emit_expr_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
         return;
     }
     case SEED_OP_SLICE_LOAD_U32:
-        seed_buf_puts(out, "seed_slice_load_u32_le(");
+        seed_buf_puts(out, (n->flags & SEED_NODE_BOUNDS_PROVED) != 0U
+                               ? "seed_slice_load_u32_le_unchecked("
+                               : "seed_slice_load_u32_le(");
         emit_slice_u8_expr_c(u, fn, n->a, out, depth + 1U);
         seed_buf_puts(out, ", ");
         emit_expr_c(u, fn, n->b, out, depth + 1U);
         seed_buf_putc(out, ')');
         return;
     case SEED_OP_SLICE_LOAD_U64:
-        seed_buf_puts(out, "seed_slice_load_u64_le(");
+        seed_buf_puts(out, (n->flags & SEED_NODE_BOUNDS_PROVED) != 0U
+                               ? "seed_slice_load_u64_le_unchecked("
+                               : "seed_slice_load_u64_le(");
         emit_slice_u8_expr_c(u, fn, n->a, out, depth + 1U);
         seed_buf_puts(out, ", ");
         emit_expr_c(u, fn, n->b, out, depth + 1U);
         seed_buf_putc(out, ')');
         return;
     case SEED_OP_SLICE_STORE_U32:
-        seed_buf_puts(out, "seed_slice_store_u32_le(");
+        seed_buf_puts(out, (n->flags & SEED_NODE_BOUNDS_PROVED) != 0U
+                               ? "seed_slice_store_u32_le_unchecked("
+                               : "seed_slice_store_u32_le(");
+        emit_slice_u8_expr_c(u, fn, n->a, out, depth + 1U);
+        seed_buf_puts(out, ", ");
+        emit_expr_c(u, fn, n->b, out, depth + 1U);
+        seed_buf_puts(out, ", ");
+        emit_expr_c(u, fn, n->c, out, depth + 1U);
+        seed_buf_putc(out, ')');
+        return;
+    case SEED_OP_SLICE_STORE_U64:
+        seed_buf_puts(out, (n->flags & SEED_NODE_BOUNDS_PROVED) != 0U
+                               ? "seed_slice_store_u64_le_unchecked("
+                               : "seed_slice_store_u64_le(");
+        emit_slice_u8_expr_c(u, fn, n->a, out, depth + 1U);
+        seed_buf_puts(out, ", ");
+        emit_expr_c(u, fn, n->b, out, depth + 1U);
+        seed_buf_puts(out, ", ");
+        emit_expr_c(u, fn, n->c, out, depth + 1U);
+        seed_buf_putc(out, ')');
+        return;
+    case SEED_OP_R4_PACK: {
+        seed_buf_puts(out, "seed_r4_pack(");
+        uint32_t cur = n->a;
+        for (uint32_t ai = 0U; ai < 4U; ++ai) {
+            if (ai > 0U) seed_buf_puts(out, ", ");
+            uint32_t elem = 0U;
+            if (cur > 0U && cur < u->skel_count) {
+                elem = (u->skel[cur].op == SEED_OP_ARG) ? u->skel[cur].a : cur;
+                cur = (u->skel[cur].op == SEED_OP_ARG) ? u->skel[cur].b : 0U;
+            }
+            emit_expr_c(u, fn, elem, out, depth + 1U);
+        }
+        seed_buf_putc(out, ')');
+        return;
+    }
+    case SEED_OP_R4_LANE:
+        seed_buf_puts(out, "seed_r4_lane(");
+        emit_expr_c(u, fn, n->a, out, depth + 1U);
+        seed_buf_puts(out, ", ");
+        emit_expr_c(u, fn, n->b, out, depth + 1U);
+        seed_buf_putc(out, ')');
+        return;
+    case SEED_OP_R4_ADD:
+        seed_buf_puts(out, "seed_r4_add(");
+        emit_expr_c(u, fn, n->a, out, depth + 1U);
+        seed_buf_puts(out, ", ");
+        emit_expr_c(u, fn, n->b, out, depth + 1U);
+        seed_buf_putc(out, ')');
+        return;
+    case SEED_OP_R4_XOR:
+        seed_buf_puts(out, "seed_r4_xor(");
+        emit_expr_c(u, fn, n->a, out, depth + 1U);
+        seed_buf_puts(out, ", ");
+        emit_expr_c(u, fn, n->b, out, depth + 1U);
+        seed_buf_putc(out, ')');
+        return;
+    case SEED_OP_R4_ROTL:
+        seed_buf_puts(out, "seed_r4_rotl(");
+        emit_expr_c(u, fn, n->a, out, depth + 1U);
+        seed_buf_puts(out, ", ");
+        emit_expr_c(u, fn, n->b, out, depth + 1U);
+        seed_buf_putc(out, ')');
+        return;
+    case SEED_OP_R4_ROTR:
+        seed_buf_puts(out, "seed_r4_rotr(");
+        emit_expr_c(u, fn, n->a, out, depth + 1U);
+        seed_buf_puts(out, ", ");
+        emit_expr_c(u, fn, n->b, out, depth + 1U);
+        seed_buf_putc(out, ')');
+        return;
+    case SEED_OP_R4_SHUF:
+        if (n->b > 0U && n->b < u->skel_count && u->skel[n->b].op == SEED_OP_CONST) {
+            uint32_t r = u->skel[n->b].a & UINT32_C(3);
+            if (r == 0U) {
+                emit_expr_c(u, fn, n->a, out, depth + 1U);
+                return;
+            }
+            if (n->a > 0U && n->a < u->skel_count && u->skel[n->a].op == SEED_OP_BVAR) {
+                seed_buf_puts(out, "((seed_r4_t){{");
+                for (uint32_t li = 0U; li < 4U; ++li) {
+                    if (li > 0U) seed_buf_puts(out, ", ");
+                    emit_bvar_name(u, fn, u->skel[n->a].a, out);
+                    seed_buf_puts(out, ".v[");
+                    seed_buf_put_u64(out, (uint64_t)((li + r) & UINT32_C(3)));
+                    seed_buf_putc(out, ']');
+                }
+                seed_buf_puts(out, "}})");
+                return;
+            }
+            seed_buf_puts(out, r == 1U ? "seed_r4_shuf1("
+                                       : (r == 2U ? "seed_r4_shuf2(" : "seed_r4_shuf3("));
+            emit_expr_c(u, fn, n->a, out, depth + 1U);
+            seed_buf_putc(out, ')');
+            return;
+        }
+        seed_buf_puts(out, "seed_r4_shuf(");
+        emit_expr_c(u, fn, n->a, out, depth + 1U);
+        seed_buf_puts(out, ", ");
+        emit_expr_c(u, fn, n->b, out, depth + 1U);
+        seed_buf_putc(out, ')');
+        return;
+    case SEED_OP_R4_LOAD:
+        seed_buf_puts(out, (n->flags & SEED_NODE_BOUNDS_PROVED) != 0U
+                               ? "seed_r4_load_unchecked("
+                               : "seed_r4_load(");
+        emit_slice_u8_expr_c(u, fn, n->a, out, depth + 1U);
+        seed_buf_puts(out, ", ");
+        emit_expr_c(u, fn, n->b, out, depth + 1U);
+        seed_buf_putc(out, ')');
+        return;
+    case SEED_OP_R4_STORE:
+        seed_buf_puts(out, (n->flags & SEED_NODE_BOUNDS_PROVED) != 0U
+                               ? "seed_r4_store_unchecked("
+                               : "seed_r4_store(");
         emit_slice_u8_expr_c(u, fn, n->a, out, depth + 1U);
         seed_buf_puts(out, ", ");
         emit_expr_c(u, fn, n->b, out, depth + 1U);
@@ -694,7 +1112,8 @@ static void emit_expr_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
     case SEED_OP_FIELD_GET: {
         char fname[SEED_MAX_IDENT];
         seed_sym_read(u, n->b, fname, sizeof(fname));
-        seed_buf_puts(out, "((uint64_t)(");
+        bool is_r4f = field_is_r4(u, fn, n->a, n->b);
+        seed_buf_puts(out, is_r4f ? "((" : "((uint64_t)(");
         if (expr_is_param_struct_ptr(u, fn, n->a)) {
             emit_bvar_name(u, fn, u->skel[n->a].a, out);
             seed_buf_puts(out, "->");
@@ -709,6 +1128,14 @@ static void emit_expr_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
     case SEED_OP_INDEX_GET: {
         uint8_t se = expr_slice_elem(u, fn, n->a, 0U);
         if (se != 0U) {
+            if ((n->flags & SEED_NODE_BOUNDS_PROVED) != 0U) {
+                seed_buf_puts(out, "((uint64_t)((");
+                emit_expr_c(u, fn, n->a, out, depth + 1U);
+                seed_buf_puts(out, ").ptr[(size_t)(");
+                emit_expr_c(u, fn, n->b, out, depth + 1U);
+                seed_buf_puts(out, ")]))");
+                return;
+            }
             seed_buf_puts(out, "seed_slice_get_");
             seed_buf_puts(out, slice_elem_suffix(se));
             seed_buf_putc(out, '(');
@@ -720,6 +1147,14 @@ static void emit_expr_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
         }
         uint32_t acap = expr_arena_cap(u, fn, n->a);
         if (acap > 0U) {
+            if ((n->flags & SEED_NODE_BOUNDS_PROVED) != 0U) {
+                seed_buf_puts(out, "((uint64_t)(");
+                emit_bvar_name(u, fn, u->skel[n->a].a, out);
+                seed_buf_puts(out, "[(size_t)(");
+                emit_expr_c(u, fn, n->b, out, depth + 1U);
+                seed_buf_puts(out, ")]))");
+                return;
+            }
             seed_buf_puts(out, "((uint64_t)(");
             emit_expr_c(u, fn, n->b, out, depth + 1U);
             seed_buf_puts(out, " < UINT64_C(");
@@ -731,7 +1166,10 @@ static void emit_expr_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
             seed_buf_puts(out, "] : 0U))");
             return;
         }
-        seed_buf_puts(out, "((uint64_t)(");
+        bool is_r4_arr = (n->a > 0U && n->a < u->skel_count &&
+                          u->skel[n->a].op == SEED_OP_BVAR && u->skel[n->a].a < 64U &&
+                          g_c_local_is_r4[u->skel[n->a].a] == 2U);
+        seed_buf_puts(out, is_r4_arr ? "(" : "((uint64_t)(");
         if (n->a > 0U && n->a < u->skel_count && u->skel[n->a].op == SEED_OP_BVAR) {
             emit_bvar_name(u, fn, u->skel[n->a].a, out);
         } else {
@@ -739,7 +1177,7 @@ static void emit_expr_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
         }
         seed_buf_putc(out, '[');
         emit_expr_c(u, fn, n->b, out, depth + 1U);
-        seed_buf_puts(out, "]))");
+        seed_buf_puts(out, is_r4_arr ? "])" : "]))");
         return;
     }
     case SEED_OP_CALL: {
@@ -813,6 +1251,7 @@ static void emit_expr_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
 }
 
 static void emit_ret_zero_c(const seed_unit_t *u, const seed_fn_decl_t *fn, seed_buf_t *out) {
+    emit_c_zeroize_range(u, fn, 0U, true, out);
     uint32_t ret_st = seed_fn_ret_struct_idx(u, fn);
     if (ret_st < u->type_count) {
         char tn[SEED_MAX_IDENT];
@@ -820,9 +1259,37 @@ static void emit_ret_zero_c(const seed_unit_t *u, const seed_fn_decl_t *fn, seed
         seed_buf_puts(out, "    return (seed_pod_");
         seed_buf_puts(out, tn);
         seed_buf_puts(out, "){0};\n");
+    } else if (fn_ret_is_r4(u, fn)) {
+        seed_buf_puts(out, "    return (seed_r4_t){{UINT32_C(0), UINT32_C(0), UINT32_C(0), UINT32_C(0)}};\n");
     } else {
         seed_buf_puts(out, "    return UINT64_C(0);\n");
     }
+}
+
+static void emit_ret_expr_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t node,
+                            seed_buf_t *out, uint32_t depth) {
+    if (g_c_fn_is_secret && !g_c_in_test) {
+        uint32_t ret_st = seed_fn_ret_struct_idx(u, fn);
+        if (ret_st < u->type_count) {
+            char tn[SEED_MAX_IDENT];
+            seed_sym_read(u, u->types[ret_st].name_sym, tn, sizeof(tn));
+            seed_buf_puts(out, "    { seed_pod_");
+            seed_buf_puts(out, tn);
+            seed_buf_puts(out, " seed_ret = ");
+        } else if (fn_ret_is_r4(u, fn)) {
+            seed_buf_puts(out, "    { seed_r4_t seed_ret = ");
+        } else {
+            seed_buf_puts(out, "    { uint64_t seed_ret = ");
+        }
+        emit_expr_c(u, fn, node, out, depth);
+        seed_buf_puts(out, ";\n");
+        emit_c_zeroize_range(u, fn, 0U, true, out);
+        seed_buf_puts(out, "    return seed_ret; }\n");
+        return;
+    }
+    seed_buf_puts(out, "    return ");
+    emit_expr_c(u, fn, node, out, depth);
+    seed_buf_puts(out, ";\n");
 }
 
 static void emit_assign_target_stmt_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t node,
@@ -939,13 +1406,14 @@ static void emit_stmt_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
                 g_c_local_arena_cap[n->a] = acap;
                 g_c_local_slice_elem[n->a] = 0U;
                 g_c_local_struct[n->a] = UINT32_C(0xFFFFFFFF);
+                g_c_local_is_r4[n->a] = 0U;
             }
             seed_buf_puts(out, "    uint8_t v");
             seed_buf_put_u64(out, (uint64_t)n->a);
             seed_buf_putc(out, '[');
             seed_buf_put_u64(out, (uint64_t)acap);
             seed_buf_puts(out, "] = {0};\n");
-            if (is_tail) seed_buf_puts(out, "    return UINT64_C(0);\n");
+            if (is_tail) emit_ret_zero_c(u, fn, out);
             return;
         }
         uint8_t let_se = 0U;
@@ -960,6 +1428,7 @@ static void emit_stmt_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
                 g_c_local_slice_elem[n->a] = let_se;
                 g_c_local_arena_cap[n->a] = 0U;
                 g_c_local_struct[n->a] = UINT32_C(0xFFFFFFFF);
+                g_c_local_is_r4[n->a] = 0U;
             }
             seed_buf_puts(out, "    seed_slice_");
             seed_buf_puts(out, slice_elem_suffix(let_se));
@@ -968,7 +1437,7 @@ static void emit_stmt_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
             seed_buf_puts(out, " = ");
             emit_expr_c(u, fn, n->b, out, nd);
             seed_buf_puts(out, ";\n");
-            if (is_tail) seed_buf_puts(out, "    return UINT64_C(0);\n");
+            if (is_tail) emit_ret_zero_c(u, fn, out);
             return;
         }
         bool is_vec = (n->slot_idx < u->slot_count &&
@@ -980,12 +1449,23 @@ static void emit_stmt_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
             const seed_skel_node_t *arr = &u->skel[n->b];
             uint32_t alen = arr->b > 0U ? arr->b : 1U;
             bool is_mut = (n->flags & 1U) != 0U;
+            uint32_t first_elem = (arr->c == 1U) ? arr->a
+                                                 : ((arr->a > 0U && arr->a < u->skel_count &&
+                                                     u->skel[arr->a].op == SEED_OP_ARG)
+                                                        ? u->skel[arr->a].a
+                                                        : arr->a);
+            bool arr_is_r4 = expr_is_r4(u, fn, first_elem, 0U);
             if (n->a < 64U) {
                 g_c_local_struct[n->a] = UINT32_C(0xFFFFFFFF);
                 g_c_local_slice_elem[n->a] = 0U;
                 g_c_local_arena_cap[n->a] = 0U;
+                g_c_local_is_r4[n->a] = arr_is_r4 ? 2U : 0U;
             }
-            seed_buf_puts(out, is_mut ? "    uint64_t v" : "    static const uint64_t v");
+            if (arr_is_r4) {
+                seed_buf_puts(out, is_mut ? "    seed_r4_t v" : "    const seed_r4_t v");
+            } else {
+                seed_buf_puts(out, is_mut ? "    uint64_t v" : "    static const uint64_t v");
+            }
             seed_buf_put_u64(out, (uint64_t)n->a);
             seed_buf_putc(out, '[');
             seed_buf_put_u64(out, (uint64_t)alen);
@@ -1007,7 +1487,61 @@ static void emit_stmt_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
             }
             seed_buf_puts(out, "};\n");
             if (is_tail) {
-                seed_buf_puts(out, "    return UINT64_C(0);\n");
+                emit_ret_zero_c(u, fn, out);
+            }
+            return;
+        }
+        bool is_r4_let = (n->slot_idx > 0U && n->slot_idx < u->slot_count &&
+                          u->slots[n->slot_idx].type_kind == (uint8_t)SEED_TY_R4) ||
+                         expr_is_r4(u, fn, n->b, 0U);
+        if (is_r4_let) {
+            if (n->a < 64U) {
+                g_c_local_struct[n->a] = UINT32_C(0xFFFFFFFF);
+                g_c_local_slice_elem[n->a] = 0U;
+                g_c_local_arena_cap[n->a] = 0U;
+                g_c_local_is_r4[n->a] = 1U;
+            }
+            if (stmt_has_side_effect(u, n->b, 0U) ||
+                (g_c_ring0_strict && n->b > 0U && n->b < u->skel_count &&
+                 u->skel[n->b].op == SEED_OP_MATCH)) {
+                seed_buf_puts(out, "    seed_r4_t seed_let_");
+                seed_buf_put_u64(out, (uint64_t)node);
+                seed_buf_puts(out, " = {{UINT32_C(0), UINT32_C(0), UINT32_C(0), UINT32_C(0)}};\n");
+                emit_assign_target_stmt_c(u, fn, n->b, node, out, nd);
+                seed_buf_puts(out, "    seed_r4_t v");
+                seed_buf_put_u64(out, (uint64_t)n->a);
+                seed_buf_puts(out, " = seed_let_");
+                seed_buf_put_u64(out, (uint64_t)node);
+                seed_buf_puts(out, ";\n    (void)v");
+                seed_buf_put_u64(out, (uint64_t)n->a);
+                seed_buf_puts(out, ";\n");
+                if (g_c_fn_is_secret && !g_c_in_test) {
+                    seed_buf_puts(out, "    seed_zeroize_r4(&seed_let_");
+                    seed_buf_put_u64(out, (uint64_t)node);
+                    seed_buf_puts(out, ");\n");
+                }
+            } else {
+                seed_buf_puts(out, "    seed_r4_t v");
+                seed_buf_put_u64(out, (uint64_t)n->a);
+                seed_buf_puts(out, " = ");
+                emit_expr_c(u, fn, n->b, out, nd);
+                seed_buf_puts(out, ";\n    (void)v");
+                seed_buf_put_u64(out, (uint64_t)n->a);
+                seed_buf_puts(out, ";\n");
+            }
+            c_secret_track_local(n->a);
+            if (is_tail) {
+                if (g_c_fn_is_secret && !g_c_in_test) {
+                    seed_buf_puts(out, "    { seed_r4_t seed_ret = v");
+                    seed_buf_put_u64(out, (uint64_t)n->a);
+                    seed_buf_puts(out, ";\n");
+                    emit_c_zeroize_range(u, fn, 0U, true, out);
+                    seed_buf_puts(out, "    return seed_ret; }\n");
+                } else {
+                    seed_buf_puts(out, "    return v");
+                    seed_buf_put_u64(out, (uint64_t)n->a);
+                    seed_buf_puts(out, ";\n");
+                }
             }
             return;
         }
@@ -1026,6 +1560,7 @@ static void emit_stmt_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
                 g_c_local_struct[n->a] = st_idx;
                 g_c_local_slice_elem[n->a] = 0U;
                 g_c_local_arena_cap[n->a] = 0U;
+                g_c_local_is_r4[n->a] = 0U;
             }
             char tn[SEED_MAX_IDENT];
             seed_sym_read(u, u->types[st_idx].name_sym, tn, sizeof(tn));
@@ -1057,9 +1592,19 @@ static void emit_stmt_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
                 seed_buf_puts(out, ";\n");
             }
             if (is_tail) {
-                seed_buf_puts(out, "    return v");
-                seed_buf_put_u64(out, (uint64_t)n->a);
-                seed_buf_puts(out, ";\n");
+                if (g_c_fn_is_secret && !g_c_in_test) {
+                    seed_buf_puts(out, "    { seed_pod_");
+                    seed_buf_puts(out, tn);
+                    seed_buf_puts(out, " seed_ret = v");
+                    seed_buf_put_u64(out, (uint64_t)n->a);
+                    seed_buf_puts(out, ";\n");
+                    emit_c_zeroize_range(u, fn, 0U, true, out);
+                    seed_buf_puts(out, "    return seed_ret; }\n");
+                } else {
+                    seed_buf_puts(out, "    return v");
+                    seed_buf_put_u64(out, (uint64_t)n->a);
+                    seed_buf_puts(out, ";\n");
+                }
             }
             return;
         }
@@ -1067,6 +1612,7 @@ static void emit_stmt_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
             g_c_local_struct[n->a] = UINT32_C(0xFFFFFFFF);
             g_c_local_slice_elem[n->a] = 0U;
             g_c_local_arena_cap[n->a] = 0U;
+            g_c_local_is_r4[n->a] = 0U;
         }
         if (stmt_has_side_effect(u, n->b, 0U) ||
             (g_c_ring0_strict && n->b > 0U && n->b < u->skel_count &&
@@ -1082,6 +1628,11 @@ static void emit_stmt_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
             seed_buf_puts(out, ";\n    (void)v");
             seed_buf_put_u64(out, (uint64_t)n->a);
             seed_buf_puts(out, ";\n");
+            if (g_c_fn_is_secret && !g_c_in_test) {
+                seed_buf_puts(out, "    seed_zeroize_u64(&seed_let_");
+                seed_buf_put_u64(out, (uint64_t)node);
+                seed_buf_puts(out, ");\n");
+            }
         } else {
             seed_buf_puts(out, "    uint64_t v");
             seed_buf_put_u64(out, (uint64_t)n->a);
@@ -1091,10 +1642,19 @@ static void emit_stmt_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
             seed_buf_put_u64(out, (uint64_t)n->a);
             seed_buf_puts(out, ";\n");
         }
+        c_secret_track_local(n->a);
         if (is_tail) {
-            seed_buf_puts(out, "    return v");
-            seed_buf_put_u64(out, (uint64_t)n->a);
-            seed_buf_puts(out, ";\n");
+            if (g_c_fn_is_secret && !g_c_in_test) {
+                seed_buf_puts(out, "    { uint64_t seed_ret = v");
+                seed_buf_put_u64(out, (uint64_t)n->a);
+                seed_buf_puts(out, ";\n");
+                emit_c_zeroize_range(u, fn, 0U, true, out);
+                seed_buf_puts(out, "    return seed_ret; }\n");
+            } else {
+                seed_buf_puts(out, "    return v");
+                seed_buf_put_u64(out, (uint64_t)n->a);
+                seed_buf_puts(out, ";\n");
+            }
         }
         return;
     }
@@ -1109,7 +1669,7 @@ static void emit_stmt_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
         emit_expr_c(u, fn, n->b, out, nd);
         seed_buf_puts(out, ";\n");
         if (is_tail) {
-            seed_buf_puts(out, "    return UINT64_C(0);\n");
+            emit_ret_zero_c(u, fn, out);
         }
         return;
     }
@@ -1136,32 +1696,54 @@ static void emit_stmt_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
     if (n->op == SEED_OP_INDEX_SET) {
         uint8_t se = expr_slice_elem(u, fn, n->a, 0U);
         if (se != 0U) {
-            seed_buf_puts(out, "    seed_slice_set_");
-            seed_buf_puts(out, slice_elem_suffix(se));
-            seed_buf_putc(out, '(');
-            emit_expr_c(u, fn, n->a, out, nd);
-            seed_buf_puts(out, ", ");
-            emit_expr_c(u, fn, n->b, out, nd);
-            seed_buf_puts(out, ", ");
-            emit_expr_c(u, fn, n->c, out, nd);
-            seed_buf_puts(out, ");\n");
-            if (is_tail) seed_buf_puts(out, "    return UINT64_C(0);\n");
+            if ((n->flags & SEED_NODE_BOUNDS_PROVED) != 0U) {
+                seed_buf_puts(out, "    (");
+                emit_expr_c(u, fn, n->a, out, nd);
+                seed_buf_puts(out, ").ptr[(size_t)(");
+                emit_expr_c(u, fn, n->b, out, nd);
+                seed_buf_puts(out, ")] = (");
+                seed_buf_puts(out, slice_elem_c_type(se));
+                seed_buf_puts(out, ")(");
+                emit_expr_c(u, fn, n->c, out, nd);
+                seed_buf_puts(out, ");\n");
+            } else {
+                seed_buf_puts(out, "    seed_slice_set_");
+                seed_buf_puts(out, slice_elem_suffix(se));
+                seed_buf_putc(out, '(');
+                emit_expr_c(u, fn, n->a, out, nd);
+                seed_buf_puts(out, ", ");
+                emit_expr_c(u, fn, n->b, out, nd);
+                seed_buf_puts(out, ", ");
+                emit_expr_c(u, fn, n->c, out, nd);
+                seed_buf_puts(out, ");\n");
+            }
+            if (is_tail) emit_ret_zero_c(u, fn, out);
             return;
         }
         uint32_t acap = expr_arena_cap(u, fn, n->a);
         if (acap > 0U) {
-            seed_buf_puts(out, "    if ((");
-            emit_expr_c(u, fn, n->b, out, nd);
-            seed_buf_puts(out, ") < UINT64_C(");
-            seed_buf_put_u64(out, (uint64_t)acap);
-            seed_buf_puts(out, ")) { ");
-            emit_bvar_name(u, fn, u->skel[n->a].a, out);
-            seed_buf_putc(out, '[');
-            emit_expr_c(u, fn, n->b, out, nd);
-            seed_buf_puts(out, "] = (uint8_t)(");
-            emit_expr_c(u, fn, n->c, out, nd);
-            seed_buf_puts(out, "); }\n");
-            if (is_tail) seed_buf_puts(out, "    return UINT64_C(0);\n");
+            if ((n->flags & SEED_NODE_BOUNDS_PROVED) != 0U) {
+                seed_buf_puts(out, "    ");
+                emit_bvar_name(u, fn, u->skel[n->a].a, out);
+                seed_buf_puts(out, "[(size_t)(");
+                emit_expr_c(u, fn, n->b, out, nd);
+                seed_buf_puts(out, ")] = (uint8_t)(");
+                emit_expr_c(u, fn, n->c, out, nd);
+                seed_buf_puts(out, ");\n");
+            } else {
+                seed_buf_puts(out, "    if ((");
+                emit_expr_c(u, fn, n->b, out, nd);
+                seed_buf_puts(out, ") < UINT64_C(");
+                seed_buf_put_u64(out, (uint64_t)acap);
+                seed_buf_puts(out, ")) { ");
+                emit_bvar_name(u, fn, u->skel[n->a].a, out);
+                seed_buf_putc(out, '[');
+                emit_expr_c(u, fn, n->b, out, nd);
+                seed_buf_puts(out, "] = (uint8_t)(");
+                emit_expr_c(u, fn, n->c, out, nd);
+                seed_buf_puts(out, "); }\n");
+            }
+            if (is_tail) emit_ret_zero_c(u, fn, out);
             return;
         }
         seed_buf_puts(out, "    ");
@@ -1210,7 +1792,10 @@ static void emit_stmt_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
             seed_buf_puts(out, "; ++v");
             seed_buf_put_u64(out, (uint64_t)loop_lidx);
             seed_buf_puts(out, ") {\n");
+            uint32_t saved_sc = g_c_secret_local_cnt;
             emit_stmt_c(u, fn, body_node, out, nd, false);
+            emit_c_zeroize_range(u, fn, saved_sc, false, out);
+            g_c_secret_local_cnt = saved_sc;
             seed_buf_puts(out, "    } }\n");
         } else {
             seed_buf_puts(out, "    for (uint64_t v");
@@ -1228,29 +1813,60 @@ static void emit_stmt_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
             seed_buf_puts(out, "; ++v");
             seed_buf_put_u64(out, (uint64_t)loop_lidx);
             seed_buf_puts(out, ") {\n");
+            uint32_t saved_sc = g_c_secret_local_cnt;
             emit_stmt_c(u, fn, body_node, out, nd, false);
+            emit_c_zeroize_range(u, fn, saved_sc, false, out);
+            g_c_secret_local_cnt = saved_sc;
             seed_buf_puts(out, "    }\n");
         }
         if (is_tail) {
-            seed_buf_puts(out, "    return UINT64_C(0);\n");
+            emit_ret_zero_c(u, fn, out);
+        }
+        return;
+    }
+    if (n->op == SEED_OP_UNCOMPUTE) {
+        if (is_tail) {
+            emit_ret_zero_c(u, fn, out);
+        } else {
+            seed_buf_puts(out, "    (void)0;\n");
         }
         return;
     }
     if (n->op == SEED_OP_IF && (!is_tail || stmt_has_side_effect(u, node, 0U))) {
         uint32_t el = n->c & 0xFFFFU;
+        uint32_t saved_sc = g_c_secret_local_cnt;
         seed_buf_puts(out, "    if ((");
         emit_expr_c(u, fn, n->a, out, nd);
         seed_buf_puts(out, ") != UINT64_C(0)) {\n");
         emit_stmt_c(u, fn, n->b, out, nd, is_tail);
+        if (!is_tail) emit_c_zeroize_range(u, fn, saved_sc, false, out);
+        g_c_secret_local_cnt = saved_sc;
         if (el != 0U) {
             seed_buf_puts(out, "    } else {\n");
             emit_stmt_c(u, fn, el, out, nd, is_tail);
+            if (!is_tail) emit_c_zeroize_range(u, fn, saved_sc, false, out);
+            g_c_secret_local_cnt = saved_sc;
         }
         seed_buf_puts(out, "    }\n");
         return;
     }
+    if (n->op == SEED_OP_RET) {
+        emit_ret_expr_c(u, fn, n->a, out, nd);
+        return;
+    }
     if (n->op == SEED_OP_ASSERT_EQ) {
         if (g_c_in_test) {
+            if (expr_is_r4(u, fn, n->a, 0U)) {
+                seed_buf_puts(out, "    seed_assert_eq64(seed_r4_eq(");
+                emit_expr_c(u, fn, n->a, out, nd);
+                seed_buf_puts(out, ", ");
+                emit_expr_c(u, fn, n->b, out, nd);
+                seed_buf_puts(out, "), UINT64_C(1), UINT64_C(");
+                seed_buf_put_u64(out, (uint64_t)n->c);
+                seed_buf_puts(out, "));\n");
+                if (is_tail) emit_ret_zero_c(u, fn, out);
+                return;
+            }
             seed_buf_puts(out, "    seed_assert_eq64((uint64_t)(");
             emit_expr_c(u, fn, n->a, out, nd);
             seed_buf_puts(out, "), (uint64_t)(");
@@ -1262,9 +1878,7 @@ static void emit_stmt_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
             return;
         }
         if (is_tail) {
-            seed_buf_puts(out, "    return ");
-            emit_expr_c(u, fn, node, out, nd);
-            seed_buf_puts(out, ";\n");
+            emit_ret_expr_c(u, fn, node, out, nd);
         } else {
             seed_buf_puts(out, "    (void)(");
             emit_expr_c(u, fn, node, out, nd);
@@ -1275,6 +1889,7 @@ static void emit_stmt_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
     if (n->op == SEED_OP_PROVIDE_SCOPE) {
         char cname[SEED_MAX_IDENT];
         seed_sym_read(u, n->a, cname, sizeof(cname));
+        uint32_t saved_sc = g_c_secret_local_cnt;
         seed_buf_puts(out, "    {\n    uint64_t seed_cap_");
         seed_buf_puts(out, cname[0] ? cname : "cap");
         seed_buf_puts(out, " = ");
@@ -1283,6 +1898,8 @@ static void emit_stmt_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
         seed_buf_puts(out, cname[0] ? cname : "cap");
         seed_buf_puts(out, ";\n");
         emit_stmt_c(u, fn, n->c, out, nd, is_tail);
+        if (!is_tail) emit_c_zeroize_range(u, fn, saved_sc, false, out);
+        g_c_secret_local_cnt = saved_sc;
         seed_buf_puts(out, "    }\n");
         return;
     }
@@ -1290,12 +1907,15 @@ static void emit_stmt_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
         (g_c_ring0_strict || !is_tail || stmt_has_side_effect(u, node, 0U))) {
         uint32_t cur = n->b;
         uint32_t guard = 0U;
+        uint32_t saved_sc = g_c_secret_local_cnt;
         while (cur > 0U && cur < u->skel_count && guard < 64U) {
             const seed_skel_node_t *arm = &u->skel[cur];
             if (arm->op != SEED_OP_MATCH_ARM) break;
             if ((arm->flags & 1U) != 0U || arm->c == 0U) {
                 seed_buf_puts(out, guard == 0U ? "    {\n" : "    } else {\n");
                 emit_stmt_c(u, fn, arm->b, out, nd, is_tail);
+                if (!is_tail) emit_c_zeroize_range(u, fn, saved_sc, false, out);
+                g_c_secret_local_cnt = saved_sc;
                 seed_buf_puts(out, "    }\n");
                 break;
             }
@@ -1303,20 +1923,247 @@ static void emit_stmt_c(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t
             emit_match_pat_cond_c(u, fn, n->a, arm, out, nd);
             seed_buf_puts(out, ") {\n");
             emit_stmt_c(u, fn, arm->b, out, nd, is_tail);
+            if (!is_tail) emit_c_zeroize_range(u, fn, saved_sc, false, out);
+            g_c_secret_local_cnt = saved_sc;
             cur = arm->c;
             guard++;
         }
         return;
     }
     if (is_tail) {
-        seed_buf_puts(out, "    return ");
-        emit_expr_c(u, fn, node, out, nd);
-        seed_buf_puts(out, ";\n");
+        emit_ret_expr_c(u, fn, node, out, nd);
     } else {
         seed_buf_puts(out, "    (void)(");
         emit_expr_c(u, fn, node, out, nd);
         seed_buf_puts(out, ");\n");
     }
+}
+
+static void emit_fn_sig_c(const seed_unit_t *u, const seed_fn_decl_t *fn, seed_buf_t *out) {
+    char fname[SEED_MAX_IDENT];
+    seed_sym_read(u, fn->name_sym, fname, sizeof(fname));
+    uint32_t ret_st = seed_fn_ret_struct_idx(u, fn);
+    if (ret_st < u->type_count) {
+        char rtn[SEED_MAX_IDENT];
+        seed_sym_read(u, u->types[ret_st].name_sym, rtn, sizeof(rtn));
+        seed_buf_puts(out, "static inline seed_pod_");
+        seed_buf_puts(out, rtn);
+        seed_buf_puts(out, " seed_fn_");
+    } else if (fn_ret_is_r4(u, fn)) {
+        seed_buf_puts(out, "static inline seed_r4_t seed_fn_");
+    } else {
+        seed_buf_puts(out, "static inline uint64_t seed_fn_");
+    }
+    seed_buf_puts(out, fname);
+    seed_buf_putc(out, '(');
+    if (fn->param_count == 0U) {
+        seed_buf_puts(out, "void");
+    } else {
+        for (uint32_t pi = 0U; pi < fn->param_count; ++pi) {
+            if (pi > 0U) seed_buf_puts(out, ", ");
+            const seed_param_t *pr = &fn->params[pi];
+            char pn[SEED_MAX_IDENT];
+            seed_sym_read(u, pr->name_sym, pn, sizeof(pn));
+            if (pr->slot_idx < u->slot_count &&
+                u->slots[pr->slot_idx].type_kind == (uint8_t)SEED_TY_SLICE) {
+                uint8_t se = u->slots[pr->slot_idx].pad0 > 0U
+                                 ? u->slots[pr->slot_idx].pad0
+                                 : (uint8_t)SEED_TY_U8;
+                seed_buf_puts(out, "seed_slice_");
+                seed_buf_puts(out, slice_elem_suffix(se));
+                seed_buf_puts(out, "_t ");
+                seed_buf_puts(out, pn);
+            } else if (param_is_r4(u, fn, pi)) {
+                seed_buf_puts(out, "seed_r4_t ");
+                seed_buf_puts(out, pn);
+            } else if (pr->type_idx < u->type_count && !u->types[pr->type_idx].is_alias) {
+                char tn[SEED_MAX_IDENT];
+                seed_sym_read(u, u->types[pr->type_idx].name_sym, tn, sizeof(tn));
+                seed_buf_puts(out, pr->is_mut ? "seed_pod_" : "const seed_pod_");
+                seed_buf_puts(out, tn);
+                seed_buf_puts(out, " *");
+                seed_buf_puts(out, pn);
+            } else {
+                seed_buf_puts(out, "uint64_t ");
+                seed_buf_puts(out, pn);
+            }
+        }
+    }
+    seed_buf_putc(out, ')');
+}
+
+static void emit_r4_helpers_c(seed_buf_t *out, bool ring0_strict) {
+    seed_buf_puts(out,
+        "#ifndef SEED_GEN_R4_HELPERS_H\n"
+        "#define SEED_GEN_R4_HELPERS_H\n\n");
+    if (ring0_strict) {
+        seed_buf_puts(out,
+            "#ifndef SEED_RING0_STRICT\n"
+            "#define SEED_RING0_STRICT 1\n"
+            "#endif\n");
+    }
+    seed_buf_puts(out,
+        "#if !defined(SEED_RING0_STRICT) && (defined(__ARM_NEON) || defined(__SSE2__)) && \\\n"
+        "    (defined(__clang__) || defined(__GNUC__))\n"
+        "typedef uint32_t seed_r4_vec_t __attribute__((__vector_size__(16)));\n"
+        "typedef struct { seed_r4_vec_t v; } seed_r4_t;\n"
+        "#define SEED_R4_USE_VEC 1\n"
+        "#else\n"
+        "typedef struct { uint32_t v[4]; } seed_r4_t;\n"
+        "#define SEED_R4_USE_VEC 0\n"
+        "#endif\n\n"
+        "static inline seed_r4_t seed_r4_pack(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {\n"
+        "    seed_r4_t r = {{(uint32_t)a, (uint32_t)b, (uint32_t)c, (uint32_t)d}};\n"
+        "    return r;\n"
+        "}\n"
+        "static inline uint64_t seed_r4_lane(seed_r4_t x, uint64_t idx) {\n"
+        "    return (uint64_t)x.v[idx & UINT64_C(3)];\n"
+        "}\n"
+        "static inline seed_r4_t seed_r4_add(seed_r4_t a, seed_r4_t b) {\n"
+        "    seed_r4_t r;\n"
+        "#if SEED_R4_USE_VEC\n"
+        "    r.v = a.v + b.v;\n"
+        "#else\n"
+        "    r.v[0] = (uint32_t)(a.v[0] + b.v[0]);\n"
+        "    r.v[1] = (uint32_t)(a.v[1] + b.v[1]);\n"
+        "    r.v[2] = (uint32_t)(a.v[2] + b.v[2]);\n"
+        "    r.v[3] = (uint32_t)(a.v[3] + b.v[3]);\n"
+        "#endif\n"
+        "    return r;\n"
+        "}\n"
+        "static inline seed_r4_t seed_r4_xor(seed_r4_t a, seed_r4_t b) {\n"
+        "    seed_r4_t r;\n"
+        "#if SEED_R4_USE_VEC\n"
+        "    r.v = a.v ^ b.v;\n"
+        "#else\n"
+        "    r.v[0] = a.v[0] ^ b.v[0];\n"
+        "    r.v[1] = a.v[1] ^ b.v[1];\n"
+        "    r.v[2] = a.v[2] ^ b.v[2];\n"
+        "    r.v[3] = a.v[3] ^ b.v[3];\n"
+        "#endif\n"
+        "    return r;\n"
+        "}\n"
+        "static inline seed_r4_t seed_r4_rotl(seed_r4_t a, uint64_t k) {\n"
+        "    uint32_t s = (uint32_t)(k & UINT64_C(31));\n"
+        "    if (s == UINT32_C(0)) { return a; }\n"
+        "    uint32_t rs = UINT32_C(32) - s;\n"
+        "    seed_r4_t r;\n"
+        "#if SEED_R4_USE_VEC\n"
+        "    r.v = (a.v << s) | (a.v >> rs);\n"
+        "#else\n"
+        "    r.v[0] = (a.v[0] << s) | (a.v[0] >> rs);\n"
+        "    r.v[1] = (a.v[1] << s) | (a.v[1] >> rs);\n"
+        "    r.v[2] = (a.v[2] << s) | (a.v[2] >> rs);\n"
+        "    r.v[3] = (a.v[3] << s) | (a.v[3] >> rs);\n"
+        "#endif\n"
+        "    return r;\n"
+        "}\n"
+        "static inline seed_r4_t seed_r4_rotr(seed_r4_t a, uint64_t k) {\n"
+        "    uint32_t s = (uint32_t)(k & UINT64_C(31));\n"
+        "    if (s == UINT32_C(0)) { return a; }\n"
+        "    uint32_t ls = UINT32_C(32) - s;\n"
+        "    seed_r4_t r;\n"
+        "#if SEED_R4_USE_VEC\n"
+        "    r.v = (a.v >> s) | (a.v << ls);\n"
+        "#else\n"
+        "    r.v[0] = (a.v[0] >> s) | (a.v[0] << ls);\n"
+        "    r.v[1] = (a.v[1] >> s) | (a.v[1] << ls);\n"
+        "    r.v[2] = (a.v[2] >> s) | (a.v[2] << ls);\n"
+        "    r.v[3] = (a.v[3] >> s) | (a.v[3] << ls);\n"
+        "#endif\n"
+        "    return r;\n"
+        "}\n"
+        "static inline seed_r4_t seed_r4_shuf1(seed_r4_t a) {\n"
+        "    seed_r4_t r = {{a.v[1], a.v[2], a.v[3], a.v[0]}};\n"
+        "    return r;\n"
+        "}\n"
+        "static inline seed_r4_t seed_r4_shuf2(seed_r4_t a) {\n"
+        "    seed_r4_t r = {{a.v[2], a.v[3], a.v[0], a.v[1]}};\n"
+        "    return r;\n"
+        "}\n"
+        "static inline seed_r4_t seed_r4_shuf3(seed_r4_t a) {\n"
+        "    seed_r4_t r = {{a.v[3], a.v[0], a.v[1], a.v[2]}};\n"
+        "    return r;\n"
+        "}\n"
+        "static inline seed_r4_t seed_r4_shuf(seed_r4_t a, uint64_t rot) {\n"
+        "    uint32_t k = (uint32_t)(rot & UINT64_C(3));\n"
+        "    seed_r4_t r = {{\n"
+        "        a.v[k],\n"
+        "        a.v[(k + UINT32_C(1)) & UINT32_C(3)],\n"
+        "        a.v[(k + UINT32_C(2)) & UINT32_C(3)],\n"
+        "        a.v[(k + UINT32_C(3)) & UINT32_C(3)]\n"
+        "    }};\n"
+        "    return r;\n"
+        "}\n"
+        "static inline seed_r4_t seed_r4_load_unchecked(seed_slice_u8_t s, uint64_t off) {\n"
+        "    const uint8_t *p = s.ptr + off;\n"
+        "    seed_r4_t r = {{\n"
+        "        (uint32_t)p[0]  | ((uint32_t)p[1]  << 8U) | ((uint32_t)p[2]  << 16U) | ((uint32_t)p[3]  << 24U),\n"
+        "        (uint32_t)p[4]  | ((uint32_t)p[5]  << 8U) | ((uint32_t)p[6]  << 16U) | ((uint32_t)p[7]  << 24U),\n"
+        "        (uint32_t)p[8]  | ((uint32_t)p[9]  << 8U) | ((uint32_t)p[10] << 16U) | ((uint32_t)p[11] << 24U),\n"
+        "        (uint32_t)p[12] | ((uint32_t)p[13] << 8U) | ((uint32_t)p[14] << 16U) | ((uint32_t)p[15] << 24U)\n"
+        "    }};\n"
+        "    return r;\n"
+        "}\n"
+        "static inline seed_r4_t seed_r4_load(seed_slice_u8_t s, uint64_t off) {\n"
+        "    if (off > s.len || (s.len - off) < UINT64_C(16)) {\n"
+        "        seed_r4_t z = {{UINT32_C(0), UINT32_C(0), UINT32_C(0), UINT32_C(0)}};\n"
+        "        return z;\n"
+        "    }\n"
+        "    return seed_r4_load_unchecked(s, off);\n"
+        "}\n"
+        "static inline uint64_t seed_r4_store_unchecked(seed_slice_u8_t s, uint64_t off, seed_r4_t x) {\n"
+        "    uint8_t *p = s.ptr + off;\n"
+        "    uint32_t w0 = x.v[0], w1 = x.v[1], w2 = x.v[2], w3 = x.v[3];\n"
+        "    p[0]  = (uint8_t)(w0 & UINT32_C(0xFF));\n"
+        "    p[1]  = (uint8_t)((w0 >> 8U) & UINT32_C(0xFF));\n"
+        "    p[2]  = (uint8_t)((w0 >> 16U) & UINT32_C(0xFF));\n"
+        "    p[3]  = (uint8_t)((w0 >> 24U) & UINT32_C(0xFF));\n"
+        "    p[4]  = (uint8_t)(w1 & UINT32_C(0xFF));\n"
+        "    p[5]  = (uint8_t)((w1 >> 8U) & UINT32_C(0xFF));\n"
+        "    p[6]  = (uint8_t)((w1 >> 16U) & UINT32_C(0xFF));\n"
+        "    p[7]  = (uint8_t)((w1 >> 24U) & UINT32_C(0xFF));\n"
+        "    p[8]  = (uint8_t)(w2 & UINT32_C(0xFF));\n"
+        "    p[9]  = (uint8_t)((w2 >> 8U) & UINT32_C(0xFF));\n"
+        "    p[10] = (uint8_t)((w2 >> 16U) & UINT32_C(0xFF));\n"
+        "    p[11] = (uint8_t)((w2 >> 24U) & UINT32_C(0xFF));\n"
+        "    p[12] = (uint8_t)(w3 & UINT32_C(0xFF));\n"
+        "    p[13] = (uint8_t)((w3 >> 8U) & UINT32_C(0xFF));\n"
+        "    p[14] = (uint8_t)((w3 >> 16U) & UINT32_C(0xFF));\n"
+        "    p[15] = (uint8_t)((w3 >> 24U) & UINT32_C(0xFF));\n"
+        "    return UINT64_C(16);\n"
+        "}\n"
+        "static inline uint64_t seed_r4_store(seed_slice_u8_t s, uint64_t off, seed_r4_t x) {\n"
+        "    if (off > s.len || (s.len - off) < UINT64_C(16)) { return UINT64_C(0); }\n"
+        "    return seed_r4_store_unchecked(s, off, x);\n"
+        "}\n"
+        "static inline seed_r4_t seed_r4_select(uint64_t cond, seed_r4_t t, seed_r4_t f) {\n"
+        "    uint32_t m = UINT32_C(0) - (uint32_t)(cond != UINT64_C(0));\n"
+        "#if !defined(SEED_REFINE_MODE) && (defined(__GNUC__) || defined(__clang__))\n"
+        "    __asm__(\"\" : \"+r\"(m));\n"
+        "#endif\n"
+        "    seed_r4_t r;\n"
+        "#if SEED_R4_USE_VEC\n"
+        "    seed_r4_vec_t mv = {m, m, m, m};\n"
+        "    r.v = (t.v & mv) | (f.v & ~mv);\n"
+        "#else\n"
+        "    r.v[0] = (t.v[0] & m) | (f.v[0] & ~m);\n"
+        "    r.v[1] = (t.v[1] & m) | (f.v[1] & ~m);\n"
+        "    r.v[2] = (t.v[2] & m) | (f.v[2] & ~m);\n"
+        "    r.v[3] = (t.v[3] & m) | (f.v[3] & ~m);\n"
+        "#endif\n"
+        "    return r;\n"
+        "}\n"
+        "static inline uint64_t seed_r4_eq(seed_r4_t a, seed_r4_t b) {\n"
+        "    return (uint64_t)(a.v[0] == b.v[0] && a.v[1] == b.v[1] &&\n"
+        "                      a.v[2] == b.v[2] && a.v[3] == b.v[3]);\n"
+        "}\n"
+        "static inline void seed_zeroize_r4(seed_r4_t *x) {\n"
+        "    volatile seed_r4_t *p = x;\n"
+        "    seed_r4_t z = {{UINT32_C(0), UINT32_C(0), UINT32_C(0), UINT32_C(0)}};\n"
+        "    *p = z;\n"
+        "}\n\n"
+        "#endif /* SEED_GEN_R4_HELPERS_H */\n\n");
 }
 
 bool seed_emit_c17_ex(const seed_unit_t *u, seed_buf_t *out, bool include_pod_abi,
@@ -1332,7 +2179,8 @@ bool seed_emit_c17_ex(const seed_unit_t *u, seed_buf_t *out, bool include_pod_ab
         "#ifndef SEED_GEN_RING0_HELPERS_H\n"
         "#define SEED_GEN_RING0_HELPERS_H\n\n"
         "#include <stdint.h>\n"
-        "#include <stdbool.h>\n\n");
+        "#include <stdbool.h>\n"
+        "#include <stddef.h>\n\n");
     /* Helper prologue guarded separately so multiple namespaces can share one TU */
     seed_buf_puts(out,
         "static inline uint64_t seed_wrap_add64(uint64_t a, uint64_t b) { return a + b; }\n"
@@ -1358,6 +2206,10 @@ bool seed_emit_c17_ex(const seed_unit_t *u, seed_buf_t *out, bool include_pod_ab
         "    __asm__(\"\" : \"+r\"(m));\n"
         "#endif\n"
         "    return (t & m) | (f & ~m);\n"
+        "}\n\n"
+        "static inline void seed_zeroize_u64(uint64_t *x) {\n"
+        "    volatile uint64_t *p = x;\n"
+        "    *p = UINT64_C(0);\n"
         "}\n\n"
         "static inline uint64_t seed_ashr_i64(uint64_t ux, uint64_t sh) {\n"
         "    uint64_t s = sh & UINT64_C(63);\n"
@@ -1467,30 +2319,67 @@ bool seed_emit_c17_ex(const seed_unit_t *u, seed_buf_t *out, bool include_pod_ab
         "    n = (n < sa) ? n : sa;\n"
         "    uint8_t *dp = dst.ptr + dst_off;\n"
         "    const uint8_t *sp = src.ptr + src_off;\n"
-        "    for (uint64_t i = UINT64_C(0); i < n; ++i) { dp[i] = sp[i]; }\n"
+        "    uint64_t i = UINT64_C(0);\n"
+        "    if ((uintptr_t)dp < (uintptr_t)sp || ((uintptr_t)dp - (uintptr_t)sp) >= (uintptr_t)8) {\n"
+        "        for (; i + UINT64_C(8) <= n; i += UINT64_C(8)) {\n"
+        "            uint64_t w = (uint64_t)sp[i] | ((uint64_t)sp[i + 1] << UINT64_C(8)) | ((uint64_t)sp[i + 2] << UINT64_C(16)) | ((uint64_t)sp[i + 3] << UINT64_C(24)) | ((uint64_t)sp[i + 4] << UINT64_C(32)) | ((uint64_t)sp[i + 5] << UINT64_C(40)) | ((uint64_t)sp[i + 6] << UINT64_C(48)) | ((uint64_t)sp[i + 7] << UINT64_C(56));\n"
+        "            dp[i] = (uint8_t)w; dp[i + 1] = (uint8_t)(w >> UINT64_C(8)); dp[i + 2] = (uint8_t)(w >> UINT64_C(16)); dp[i + 3] = (uint8_t)(w >> UINT64_C(24));\n"
+        "            dp[i + 4] = (uint8_t)(w >> UINT64_C(32)); dp[i + 5] = (uint8_t)(w >> UINT64_C(40)); dp[i + 6] = (uint8_t)(w >> UINT64_C(48)); dp[i + 7] = (uint8_t)(w >> UINT64_C(56));\n"
+        "        }\n"
+        "    }\n"
+        "    for (; i < n; ++i) { dp[i] = sp[i]; }\n"
         "    return n;\n"
         "}\n"
-        "static inline uint64_t seed_slice_load_u32_le(seed_slice_u8_t src, uint64_t off) {\n"
-        "    if (off > src.len || (src.len - off) < UINT64_C(4)) { return UINT64_C(0); }\n"
+        "static inline uint64_t seed_slice_load_u32_le_unchecked(seed_slice_u8_t src, uint64_t off) {\n"
         "    const uint8_t *p = src.ptr + off;\n"
         "    return (uint64_t)p[0] | ((uint64_t)p[1] << UINT64_C(8)) | ((uint64_t)p[2] << UINT64_C(16)) | ((uint64_t)p[3] << UINT64_C(24));\n"
         "}\n"
-        "static inline uint64_t seed_slice_load_u64_le(seed_slice_u8_t src, uint64_t off) {\n"
-        "    if (off > src.len || (src.len - off) < UINT64_C(8)) { return UINT64_C(0); }\n"
+        "static inline uint64_t seed_slice_load_u32_le(seed_slice_u8_t src, uint64_t off) {\n"
+        "    if (off > src.len || (src.len - off) < UINT64_C(4)) { return UINT64_C(0); }\n"
+        "    return seed_slice_load_u32_le_unchecked(src, off);\n"
+        "}\n"
+        "static inline uint64_t seed_slice_load_u64_le_unchecked(seed_slice_u8_t src, uint64_t off) {\n"
         "    const uint8_t *p = src.ptr + off;\n"
         "    return (uint64_t)p[0] | ((uint64_t)p[1] << UINT64_C(8)) | ((uint64_t)p[2] << UINT64_C(16)) | ((uint64_t)p[3] << UINT64_C(24)) | ((uint64_t)p[4] << UINT64_C(32)) | ((uint64_t)p[5] << UINT64_C(40)) | ((uint64_t)p[6] << UINT64_C(48)) | ((uint64_t)p[7] << UINT64_C(56));\n"
         "}\n"
-        "static inline uint64_t seed_slice_store_u32_le(seed_slice_u8_t dst, uint64_t off, uint64_t val) {\n"
-        "    if (off > dst.len || (dst.len - off) < UINT64_C(4)) { return UINT64_C(0); }\n"
+        "static inline uint64_t seed_slice_load_u64_le(seed_slice_u8_t src, uint64_t off) {\n"
+        "    if (off > src.len || (src.len - off) < UINT64_C(8)) { return UINT64_C(0); }\n"
+        "    return seed_slice_load_u64_le_unchecked(src, off);\n"
+        "}\n"
+        "static inline uint64_t seed_slice_store_u32_le_unchecked(seed_slice_u8_t dst, uint64_t off, uint64_t val) {\n"
         "    uint8_t *p = dst.ptr + off;\n"
         "    p[0] = (uint8_t)(val & UINT64_C(0xFF));\n"
         "    p[1] = (uint8_t)((val >> UINT64_C(8)) & UINT64_C(0xFF));\n"
         "    p[2] = (uint8_t)((val >> UINT64_C(16)) & UINT64_C(0xFF));\n"
         "    p[3] = (uint8_t)((val >> UINT64_C(24)) & UINT64_C(0xFF));\n"
         "    return UINT64_C(4);\n"
+        "}\n"
+        "static inline uint64_t seed_slice_store_u32_le(seed_slice_u8_t dst, uint64_t off, uint64_t val) {\n"
+        "    if (off > dst.len || (dst.len - off) < UINT64_C(4)) { return UINT64_C(0); }\n"
+        "    return seed_slice_store_u32_le_unchecked(dst, off, val);\n"
+        "}\n"
+        "static inline uint64_t seed_slice_store_u64_le_unchecked(seed_slice_u8_t dst, uint64_t off, uint64_t val) {\n"
+        "    uint8_t *p = dst.ptr + off;\n"
+        "    p[0] = (uint8_t)(val & UINT64_C(0xFF));\n"
+        "    p[1] = (uint8_t)((val >> UINT64_C(8)) & UINT64_C(0xFF));\n"
+        "    p[2] = (uint8_t)((val >> UINT64_C(16)) & UINT64_C(0xFF));\n"
+        "    p[3] = (uint8_t)((val >> UINT64_C(24)) & UINT64_C(0xFF));\n"
+        "    p[4] = (uint8_t)((val >> UINT64_C(32)) & UINT64_C(0xFF));\n"
+        "    p[5] = (uint8_t)((val >> UINT64_C(40)) & UINT64_C(0xFF));\n"
+        "    p[6] = (uint8_t)((val >> UINT64_C(48)) & UINT64_C(0xFF));\n"
+        "    p[7] = (uint8_t)((val >> UINT64_C(56)) & UINT64_C(0xFF));\n"
+        "    return UINT64_C(8);\n"
+        "}\n"
+        "static inline uint64_t seed_slice_store_u64_le(seed_slice_u8_t dst, uint64_t off, uint64_t val) {\n"
+        "    if (off > dst.len || (dst.len - off) < UINT64_C(8)) { return UINT64_C(0); }\n"
+        "    return seed_slice_store_u64_le_unchecked(dst, off, val);\n"
         "}\n\n"
         "#ifdef SEED_ENABLE_HOST_IO\n"
         "#include <stdio.h>\n"
+        "static uint8_t seed_host_ws_mem[4194304];\n"
+        "static inline seed_slice_u8_t seed_fn_host_workspace(void) {\n"
+        "    seed_slice_u8_t s; s.ptr = seed_host_ws_mem; s.len = UINT64_C(4194304); return s;\n"
+        "}\n"
         "static inline uint64_t seed_fn_host_stdin_read(seed_slice_u8_t dst) {\n"
         "    if (dst.len == UINT64_C(0)) { return UINT64_C(0); }\n"
         "    return (uint64_t)fread(dst.ptr, 1U, (size_t)dst.len, stdin);\n"
@@ -1501,6 +2390,10 @@ bool seed_emit_c17_ex(const seed_unit_t *u, seed_buf_t *out, bool include_pod_ab
         "}\n"
         "#endif /* SEED_ENABLE_HOST_IO */\n\n"
         "#endif /* SEED_GEN_RING0_HELPERS_H */\n\n");
+
+    if (unit_uses_r4(u)) {
+        emit_r4_helpers_c(out, ring0_strict);
+    }
 
     seed_buf_puts(out, "#ifndef SEED_GEN_");
     seed_buf_puts(out, u->ns_name);
@@ -1558,6 +2451,19 @@ bool seed_emit_c17_ex(const seed_unit_t *u, seed_buf_t *out, bool include_pod_ab
     g_c_in_test = false;
     for (uint32_t fi = 0U; fi < u->fn_count; ++fi) {
         const seed_fn_decl_t *fn = &u->fns[fi];
+        if (fn->is_test || fn->is_prop || (fn->effect_mask & SEED_EFF_GPU) != 0U) {
+            continue;
+        }
+        bool is_host_io = (fn->effect_mask & SEED_EFF_HOST_IO) != 0U;
+        if (is_host_io) seed_buf_puts(out, "#ifdef SEED_ENABLE_HOST_IO\n");
+        emit_fn_sig_c(u, fn, out);
+        seed_buf_puts(out, ";\n");
+        if (is_host_io) seed_buf_puts(out, "#endif /* SEED_ENABLE_HOST_IO */\n");
+    }
+    seed_buf_putc(out, '\n');
+
+    for (uint32_t fi = 0U; fi < u->fn_count; ++fi) {
+        const seed_fn_decl_t *fn = &u->fns[fi];
         if (fn->is_test || fn->is_prop) {
             continue;
         }
@@ -1565,6 +2471,7 @@ bool seed_emit_c17_ex(const seed_unit_t *u, seed_buf_t *out, bool include_pod_ab
             g_c_local_struct[li] = UINT32_C(0xFFFFFFFF);
             g_c_local_slice_elem[li] = 0U;
             g_c_local_arena_cap[li] = 0U;
+            g_c_local_is_r4[li] = 0U;
         }
         char fname[SEED_MAX_IDENT];
         seed_sym_read(u, fn->name_sym, fname, sizeof(fname));
@@ -1578,59 +2485,26 @@ bool seed_emit_c17_ex(const seed_unit_t *u, seed_buf_t *out, bool include_pod_ab
         if (is_host_io) {
             seed_buf_puts(out, "#ifdef SEED_ENABLE_HOST_IO\n");
         }
-        uint32_t ret_st = seed_fn_ret_struct_idx(u, fn);
-        if (ret_st < u->type_count) {
-            char rtn[SEED_MAX_IDENT];
-            seed_sym_read(u, u->types[ret_st].name_sym, rtn, sizeof(rtn));
-            seed_buf_puts(out, "static inline seed_pod_");
-            seed_buf_puts(out, rtn);
-            seed_buf_puts(out, " seed_fn_");
-        } else {
-            seed_buf_puts(out, "static inline uint64_t seed_fn_");
-        }
-        seed_buf_puts(out, fname);
-        seed_buf_putc(out, '(');
-        if (fn->param_count == 0U) {
-            seed_buf_puts(out, "void");
-        } else {
-            for (uint32_t pi = 0U; pi < fn->param_count; ++pi) {
-                if (pi > 0U) seed_buf_puts(out, ", ");
-                const seed_param_t *pr = &fn->params[pi];
-                char pn[SEED_MAX_IDENT];
-                seed_sym_read(u, pr->name_sym, pn, sizeof(pn));
-                if (pr->slot_idx < u->slot_count &&
-                    u->slots[pr->slot_idx].type_kind == (uint8_t)SEED_TY_SLICE) {
-                    uint8_t se = u->slots[pr->slot_idx].pad0 > 0U
-                                     ? u->slots[pr->slot_idx].pad0
-                                     : (uint8_t)SEED_TY_U8;
-                    seed_buf_puts(out, "seed_slice_");
-                    seed_buf_puts(out, slice_elem_suffix(se));
-                    seed_buf_puts(out, "_t ");
-                    seed_buf_puts(out, pn);
-                } else if (pr->type_idx < u->type_count && !u->types[pr->type_idx].is_alias) {
-                    char tn[SEED_MAX_IDENT];
-                    seed_sym_read(u, u->types[pr->type_idx].name_sym, tn, sizeof(tn));
-                    seed_buf_puts(out, pr->is_mut ? "seed_pod_" : "const seed_pod_");
-                    seed_buf_puts(out, tn);
-                    seed_buf_puts(out, " *");
-                    seed_buf_puts(out, pn);
-                } else {
-                    seed_buf_puts(out, "uint64_t ");
-                    seed_buf_puts(out, pn);
-                }
-            }
-        }
-        seed_buf_puts(out, ") {\n    uint64_t seed_sink = UINT64_C(0);\n    (void)seed_sink;\n");
+        emit_fn_sig_c(u, fn, out);
+        seed_buf_puts(out, " {\n    uint64_t seed_sink = UINT64_C(0);\n    (void)seed_sink;\n");
         for (uint32_t pi = 0U; pi < fn->param_count; ++pi) {
             char pn[SEED_MAX_IDENT];
             seed_sym_read(u, fn->params[pi].name_sym, pn, sizeof(pn));
-            if (pn[0] == '_') {
+            bool is_strat_scale_param = (fn->scale_stratified != 0U &&
+                                         (fn->effect_mask & SEED_EFF_SCALE) == 0U &&
+                                         fn->scale_param_idx < fn->param_count &&
+                                         pi == (uint32_t)fn->scale_param_idx);
+            if (pn[0] == '_' || is_strat_scale_param) {
                 seed_buf_puts(out, "    (void)");
                 seed_buf_puts(out, pn);
                 seed_buf_puts(out, ";\n");
             }
         }
+        g_c_fn_is_secret = fn_uses_secret_c(u, fn);
+        g_c_secret_local_cnt = 0U;
         emit_stmt_c(u, fn, fn->body_root, out, 0U, true);
+        g_c_fn_is_secret = false;
+        g_c_secret_local_cnt = 0U;
         seed_buf_puts(out, "}\n");
         if (is_host_io) {
             seed_buf_puts(out, "#endif /* SEED_ENABLE_HOST_IO */\n");
@@ -1689,6 +2563,7 @@ bool seed_emit_c17_test_runner(const seed_unit_t *u, seed_buf_t *out) {
             g_c_local_struct[li] = UINT32_C(0xFFFFFFFF);
             g_c_local_slice_elem[li] = 0U;
             g_c_local_arena_cap[li] = 0U;
+            g_c_local_is_r4[li] = 0U;
         }
         seed_buf_puts(out, "static void seed_test_fn_");
         seed_buf_put_u64(out, (uint64_t)fi);
@@ -1700,7 +2575,7 @@ bool seed_emit_c17_test_runner(const seed_unit_t *u, seed_buf_t *out) {
                 if (pi > 0U) seed_buf_puts(out, ", ");
                 char pn[SEED_MAX_IDENT];
                 seed_sym_read(u, fn->params[pi].name_sym, pn, sizeof(pn));
-                seed_buf_puts(out, "uint64_t ");
+                seed_buf_puts(out, param_is_r4(u, fn, pi) ? "seed_r4_t " : "uint64_t ");
                 seed_buf_puts(out, pn);
             }
         }
@@ -1742,7 +2617,9 @@ bool seed_emit_c17_test_runner(const seed_unit_t *u, seed_buf_t *out) {
                 if (fn->params[pi].slot_idx < u->slot_count) {
                     pty = u->slots[fn->params[pi].slot_idx].type_kind;
                 }
-                if (pty == (uint8_t)SEED_TY_BOOL) {
+                if (pty == (uint8_t)SEED_TY_R4) {
+                    seed_buf_puts(out, "seed_r4_pack(seed_prop_rng(&rng), seed_prop_rng(&rng), seed_prop_rng(&rng), seed_prop_rng(&rng))");
+                } else if (pty == (uint8_t)SEED_TY_BOOL) {
                     seed_buf_puts(out, "(seed_prop_rng(&rng) & UINT64_C(1))");
                 } else if (pty == (uint8_t)SEED_TY_U8 || pty == (uint8_t)SEED_TY_I8) {
                     seed_buf_puts(out, "(iter < 8U ? kEdges[iter] & UINT64_C(0xFF) : (seed_prop_rng(&rng) & UINT64_C(0xFF)))");

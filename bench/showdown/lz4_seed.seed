@@ -188,16 +188,25 @@ pub fn lz4_compress_block(src: Slice<u8>, mut dst: Slice<u8>, mut hash_tab: Slic
             if matched == 0 {
                 ip = ip wrap+ 1
             } else {
-                // Extend match forward 4 bytes at a time, then 0..3 tail bytes
+                // Extend match forward 8 bytes at a time via u64 XOR + ctz, then 0..7 tail bytes
                 let mut mlen: u64 = 4
                 let max_ext: u64 = matchlimit wrap- (ip wrap+ 4)
-                step(65536, max_ext >> 2) e where slice_load_u32_le(src, ip wrap+ mlen) == slice_load_u32_le(src, ref_pos wrap+ mlen) {
-                    mlen = mlen wrap+ 4
+                let mut ext_done: u64 = 0
+                step(32768, max_ext >> 3) e where ext_done == 0 {
+                    let d: u64 = slice_load_u64_le(src, ip wrap+ mlen) ^ slice_load_u64_le(src, ref_pos wrap+ mlen)
+                    if d == 0 {
+                        mlen = mlen wrap+ 8
+                    } else {
+                        mlen = mlen wrap+ (ctz(d) >> 3)
+                        ext_done = 1
+                    }
                 }
-                let rem_ext: u64 = max_ext wrap- (mlen wrap- 4)
-                let rem_tail: u64 = select(rem_ext < 3, rem_ext, 3)
-                step(4, rem_tail) e where (src[ip wrap+ mlen] & 0xFF) == (src[ref_pos wrap+ mlen] & 0xFF) {
-                    mlen = mlen wrap+ 1
+                if ext_done == 0 {
+                    let rem_ext: u64 = max_ext wrap- (mlen wrap- 4)
+                    let rem_tail: u64 = select(rem_ext < 7, rem_ext, 7)
+                    step(8, rem_tail) e where (src[ip wrap+ mlen] & 0xFF) == (src[ref_pos wrap+ mlen] & 0xFF) {
+                        mlen = mlen wrap+ 1
+                    }
                 }
 
                 let lit_len: u64 = ip wrap- anchor
@@ -252,7 +261,15 @@ pub fn lz4_compress_block(src: Slice<u8>, mut dst: Slice<u8>, mut hash_tab: Slic
 
 pub fn lz4_copy_match(mut dst: Slice<u8>, di: u64, off: u64, mlen: u64) -> u64 {
     let mp: u64 = di wrap- off
-    if off >= 4 {
+    if off >= 8 {
+        let n8: u64 = mlen >> 3
+        step(32768, n8) k {
+            let o: u64 = k << 3
+            let _w: u64 = slice_store_u64_le(dst, di wrap+ o, slice_load_u64_le(dst, mp wrap+ o))
+        }
+        let tail: u64 = n8 << 3
+        let _c: u64 = slice_copy(dst, di wrap+ tail, dst, mp wrap+ tail, mlen wrap- tail)
+    } else if off >= 4 {
         let n4: u64 = mlen >> 2
         step(65536, n4) k {
             let o: u64 = k << 2

@@ -96,6 +96,7 @@ typedef struct {
     uint32_t slice_load_u32_idx;
     uint32_t slice_load_u64_idx;
     uint32_t slice_store_u32_idx;
+    uint32_t slice_store_u64_idx;
     uint32_t struct_alloc_idx;
     uint32_t field_load_idx;
     uint32_t field_store_idx;
@@ -237,7 +238,7 @@ static bool wasm_node_is_slice_or_arena(const seed_unit_t *u, uint32_t node) {
            n->op == SEED_OP_SLICE_FROM || n->op == SEED_OP_INDEX_GET ||
            n->op == SEED_OP_INDEX_SET || n->op == SEED_OP_SLICE_COPY ||
            n->op == SEED_OP_SLICE_LOAD_U32 || n->op == SEED_OP_SLICE_LOAD_U64 ||
-           n->op == SEED_OP_SLICE_STORE_U32;
+           n->op == SEED_OP_SLICE_STORE_U32 || n->op == SEED_OP_SLICE_STORE_U64;
 }
 
 static void scan_wasm_node(const seed_unit_t *u, uint32_t node, uint32_t depth,
@@ -336,7 +337,7 @@ static void scan_wasm_node(const seed_unit_t *u, uint32_t node, uint32_t depth,
     }
     if (n->op == SEED_OP_MUL_SHR || n->op == SEED_OP_SELECT ||
         n->op == SEED_OP_SLICE_SUB || n->op == SEED_OP_INDEX_SET ||
-        n->op == SEED_OP_SLICE_STORE_U32) {
+        n->op == SEED_OP_SLICE_STORE_U32 || n->op == SEED_OP_SLICE_STORE_U64) {
         scan_wasm_node(u, n->a, depth + 1U, ctx, max_local, fn_has_arena, fn_has_struct_lit);
         scan_wasm_node(u, n->b, depth + 1U, ctx, max_local, fn_has_arena, fn_has_struct_lit);
         scan_wasm_node(u, n->c, depth + 1U, ctx, max_local, fn_has_arena, fn_has_struct_lit);
@@ -392,6 +393,7 @@ static bool wasm_node_has_call_or_struct(const seed_unit_t *u, uint32_t node, ui
     if (n->op == SEED_OP_CALL || n->op == SEED_OP_STRUCT_LIT ||
         n->op == SEED_OP_FIELD_SET || n->op == SEED_OP_INDEX_SET ||
         n->op == SEED_OP_SLICE_COPY || n->op == SEED_OP_SLICE_STORE_U32 ||
+        n->op == SEED_OP_SLICE_STORE_U64 ||
         n->op == SEED_OP_ASSIGN || n->op == SEED_OP_LET || n->op == SEED_OP_STEP) {
         return true;
     }
@@ -443,6 +445,7 @@ static bool wasm_stmt_has_side_effect(const seed_unit_t *u, uint32_t node, uint3
     const seed_skel_node_t *n = &u->skel[cur];
     if (n->op == SEED_OP_ASSIGN || n->op == SEED_OP_INDEX_SET || n->op == SEED_OP_FIELD_SET ||
         n->op == SEED_OP_SLICE_COPY || n->op == SEED_OP_SLICE_STORE_U32 ||
+        n->op == SEED_OP_SLICE_STORE_U64 ||
         n->op == SEED_OP_LET || n->op == SEED_OP_STEP) {
         return true;
     }
@@ -817,6 +820,11 @@ static bool emit_expr_wasm(const seed_unit_t *u, const seed_fn_decl_t *fn, const
                emit_expr_wasm(u, fn, ctx, n->b, b, cap, pos, depth + 1U) &&
                emit_expr_wasm(u, fn, ctx, n->c, b, cap, pos, depth + 1U) &&
                wb_put(b, cap, pos, 0x10U) && wb_uleb(b, cap, pos, (uint64_t)ctx->slice_store_u32_idx);
+    case SEED_OP_SLICE_STORE_U64:
+        return emit_expr_wasm(u, fn, ctx, n->a, b, cap, pos, depth + 1U) &&
+               emit_expr_wasm(u, fn, ctx, n->b, b, cap, pos, depth + 1U) &&
+               emit_expr_wasm(u, fn, ctx, n->c, b, cap, pos, depth + 1U) &&
+               wb_put(b, cap, pos, 0x10U) && wb_uleb(b, cap, pos, (uint64_t)ctx->slice_store_u64_idx);
     case SEED_OP_PROVIDE_SCOPE:
         return emit_expr_wasm(u, fn, ctx, n->c, b, cap, pos, depth + 1U);
     case SEED_OP_BLOCK:
@@ -1010,6 +1018,9 @@ static bool emit_stmt_wasm(const seed_unit_t *u, const seed_fn_decl_t *fn, const
     }
     if (n->op == SEED_OP_MATCH && (!is_tail || wasm_stmt_has_side_effect(u, node, 0U))) {
         return emit_match_wasm(u, fn, ctx, n, b, cap, pos, depth, is_tail);
+    }
+    if (n->op == SEED_OP_UNCOMPUTE) {
+        return is_tail ? (wb_put(b, cap, pos, 0x42U) && wb_sleb(b, cap, pos, 0)) : true;
     }
     if (!emit_expr_wasm(u, fn, ctx, node, b, cap, pos, depth + 1U)) return false;
     if (!is_tail) {
@@ -1694,9 +1705,11 @@ static bool emit_wasm_helper_slice_load_u64(const wasm_ctx_t *ctx, uint8_t *code
     return true;
 }
 
-/* Private helper: slice_store_u32(dst, off, val) -> i64
+/* Private helper: slice_store_n(dst, off, val) -> i64
  * locals: 3=len, 4=addr */
-static bool emit_wasm_helper_slice_store_u32(const wasm_ctx_t *ctx, uint8_t *code, size_t cap, size_t *cp) {
+static bool emit_wasm_helper_slice_store_n(const wasm_ctx_t *ctx, uint32_t width,
+                                             uint8_t store_op, uint8_t *code, size_t cap,
+                                             size_t *cp) {
     uint8_t b[128];
     size_t bp = 0U;
     wb_put(b, sizeof(b), &bp, 0x01U); wb_put(b, sizeof(b), &bp, 2U); wb_put(b, sizeof(b), &bp, 0x7EU);
@@ -1707,7 +1720,7 @@ static bool emit_wasm_helper_slice_store_u32(const wasm_ctx_t *ctx, uint8_t *cod
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 3U); wb_put(b, sizeof(b), &bp, 0x56U);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 3U);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 1U); wb_put(b, sizeof(b), &bp, 0x7DU);
-    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, 4); wb_put(b, sizeof(b), &bp, 0x54U);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)width); wb_put(b, sizeof(b), &bp, 0x54U);
     wb_put(b, sizeof(b), &bp, 0x72U);
     wb_put(b, sizeof(b), &bp, 0x04U); wb_put(b, sizeof(b), &bp, 0x7EU);
     wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, 0);
@@ -1717,14 +1730,14 @@ static bool emit_wasm_helper_slice_store_u32(const wasm_ctx_t *ctx, uint8_t *cod
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 1U); wb_put(b, sizeof(b), &bp, 0x7CU);
     wb_put(b, sizeof(b), &bp, 0x21U); wb_put(b, sizeof(b), &bp, 4U);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 4U);
-    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)(ctx->mem_bytes - 4U)); wb_put(b, sizeof(b), &bp, 0x56U);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)(ctx->mem_bytes - width)); wb_put(b, sizeof(b), &bp, 0x56U);
     wb_put(b, sizeof(b), &bp, 0x04U); wb_put(b, sizeof(b), &bp, 0x7EU);
     wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, 0);
     wb_put(b, sizeof(b), &bp, 0x05U);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 4U); wb_put(b, sizeof(b), &bp, 0xA7U);
     wb_put(b, sizeof(b), &bp, 0x20U); wb_put(b, sizeof(b), &bp, 2U);
-    wb_put(b, sizeof(b), &bp, 0x3EU); wb_put(b, sizeof(b), &bp, 0x00U); wb_put(b, sizeof(b), &bp, 0x00U);
-    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, 4);
+    wb_put(b, sizeof(b), &bp, store_op); wb_put(b, sizeof(b), &bp, 0x00U); wb_put(b, sizeof(b), &bp, 0x00U);
+    wb_put(b, sizeof(b), &bp, 0x42U); wb_sleb(b, sizeof(b), &bp, (int64_t)width);
     wb_put(b, sizeof(b), &bp, 0x0BU);
     wb_put(b, sizeof(b), &bp, 0x0BU);
     wb_put(b, sizeof(b), &bp, 0x0BU);
@@ -2037,6 +2050,7 @@ size_t seed_emit_wasm_ex(const seed_unit_t *u, uint8_t *out, size_t cap, uint32_
         ctx.slice_load_u32_idx = total_fns++;
         ctx.slice_load_u64_idx = total_fns++;
         ctx.slice_store_u32_idx = total_fns++;
+        ctx.slice_store_u64_idx = total_fns++;
     }
     if (ctx.need_struct) {
         ctx.struct_alloc_idx = total_fns++;
@@ -2071,6 +2085,7 @@ size_t seed_emit_wasm_ex(const seed_unit_t *u, uint8_t *out, size_t cap, uint32_
         if (!wb_emit_sig(sec, sizeof(sec), &sp, 2U)) return 0U; /* slice_load_u32 */
         if (!wb_emit_sig(sec, sizeof(sec), &sp, 2U)) return 0U; /* slice_load_u64 */
         if (!wb_emit_sig(sec, sizeof(sec), &sp, 3U)) return 0U; /* slice_store_u32 */
+        if (!wb_emit_sig(sec, sizeof(sec), &sp, 3U)) return 0U; /* slice_store_u64 */
     }
     if (ctx.need_struct) {
         if (!wb_emit_sig(sec, sizeof(sec), &sp, 1U)) return 0U; /* struct_alloc */
@@ -2211,7 +2226,8 @@ size_t seed_emit_wasm_ex(const seed_unit_t *u, uint8_t *out, size_t cap, uint32_
         if (!emit_wasm_helper_slice_copy(&ctx, g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
         if (!emit_wasm_helper_slice_load_u32(&ctx, g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
         if (!emit_wasm_helper_slice_load_u64(&ctx, g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
-        if (!emit_wasm_helper_slice_store_u32(&ctx, g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
+        if (!emit_wasm_helper_slice_store_n(&ctx, 4U, 0x3EU, g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
+        if (!emit_wasm_helper_slice_store_n(&ctx, 8U, 0x37U, g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;
     }
     if (ctx.need_struct) {
         if (!emit_wasm_helper_struct_alloc(&ctx, g_wasm_code, sizeof(g_wasm_code), &cp)) return 0U;

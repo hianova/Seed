@@ -1,0 +1,78 @@
+namespace v53_tv_dag
+
+// Compositional DAG-Branch & Bounded-Loop ARM64 Translation Validation Suite
+// Exercises: if/else clamp, Fin<4> exhaustive match, nested if,
+// constant-bound step(4) accumulator, Secret<u64> branchless select,
+// and compositional cross-call DAG verification.
+
+pub fn clamp_u64(x: u64, lo: u64, hi: u64) needs [Magic(4)] -> u64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+pub fn dispatch_fin4(tag: Fin<4>, a: u64, b: u64) -> u64 {
+    match tag {
+        0 => a wrap+ b,
+        1 => a wrap- b,
+        2 => a ^ b,
+        3 => (a wrap* 3) wrap+ (b >> 1),
+    }
+}
+
+pub fn classify_nested(x: i64, y: i64) needs [Magic(6)] -> i64 {
+    if x < 0 {
+        if y < 0 {
+            1
+        } else {
+            2
+        }
+    } else {
+        if y < 0 {
+            3
+        } else {
+            4
+        }
+    }
+}
+
+pub fn accum_step4(base: u64, delta: u64) needs [Magic(8)] -> u64 {
+    let mut acc: u64 = base
+    step(4) i {
+        acc = acc wrap+ (delta wrap* (i wrap+ 1))
+    }
+    acc
+}
+
+pub fn secret_mux_u64(cond: Secret<bool>, a: Secret<u64>, b: Secret<u64>) -> Secret<u64> {
+    select(cond, a ^ 0x5A5A5A5A, b wrap+ 1)
+}
+
+pub fn composed_dag(tag: Fin<4>, x: u64, lo: u64, hi: u64) needs [Magic(6)] -> u64 {
+    let c = clamp_u64(x, lo, hi)
+    dispatch_fin4(tag, c, lo ^ hi)
+}
+
+test "v53_tv_dag_clamp_and_match" {
+    assert_eq(clamp_u64(5, 10, 20), 10)
+    assert_eq(clamp_u64(15, 10, 20), 15)
+    assert_eq(clamp_u64(25, 10, 20), 20)
+    assert_eq(dispatch_fin4(0, 10, 4), 14)
+    assert_eq(dispatch_fin4(1, 10, 4), 6)
+    assert_eq(dispatch_fin4(2, 0xF0, 0x0F), 0xFF)
+    assert_eq(dispatch_fin4(3, 5, 8), 19)
+}
+
+test "v53_tv_dag_nested_step_secret_composed" {
+    assert_eq(classify_nested(-3, -2), 1)
+    assert_eq(classify_nested(-3, 5), 2)
+    assert_eq(classify_nested(0, -1), 3)
+    assert_eq(classify_nested(7, 9), 4)
+    assert_eq(accum_step4(10, 3), 40)
+    assert_eq(composed_dag(0, 5, 10, 20), 10 wrap+ (10 ^ 20))
+    assert_eq(composed_dag(2, 15, 10, 20), 15 ^ (10 ^ 20))
+}

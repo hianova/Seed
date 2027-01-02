@@ -1,0 +1,2112 @@
+namespace seedc
+
+// ============================================================================
+// SEEDC — Zero-C Self-Hosting Seed -> Signed macOS ARM64 MH_EXECUTE Compiler
+// ============================================================================
+// Single 4 MiB workspace (host_workspace()), zero heap, zero float, zero div,
+// zero clang, zero ld, zero codesign, zero libc imports.
+//
+// Memory map inside ws (0x000000 .. 0x400000):
+//   0x000000..0x040000  src         (256 KiB, stdin read loop)
+//   0x040000..0x100000  toks        (768 KiB, 16 B/tok, max 49,152 toks)
+//   0x100000..0x110000  fns         (64 KiB, 32 B/fn, max 2,048 fns)
+//   0x110000..0x120000  locals      (64 KiB, 16 B/local, max 64/fn)
+//   0x120000..0x13E000  bl_patches  (120 KiB, 8 B/entry, max 15,360)
+//   0x13E000..0x140000  ws_patches  (8 KiB, 4 B/entry, max 2,048)
+//   0x140000..0x240000  code        (1 MiB, ARM64 u32 words, max 262,144)
+//   0x240000..0x3C0000  out         (1.5 MiB, Mach-O MH_EXECUTE output)
+//   0x3C0000..0x3C0600  sha256      K[64], H[8], W[64], blk[64], dig[32]
+//   0x3D0000..0x3E0000  op_stk      (64 KiB, 16 B/entry, max 4,096)
+//   0x3E0000..0x3E8000  blk_stk     (32 KiB, 32 B/entry, max 1,024)
+//   0x3E8000..0x3F0000  else_list   (32 KiB, 8 B/entry, max 4,096)
+//   0x3F0000..0x400000  state       u64 slots st_get(ws, idx) / st_set(ws, idx, v)
+// ============================================================================
+
+// --- State slot indices (0x3F0000 + idx*8) ---
+// 0: src_len      1: ntoks        2: pos          3: nfns
+// 4: nlocals      5: nbl          6: nws          7: code_len
+// 8: out_len      9: op_sp       10: blk_sp       11: else_sp
+// 12: err        13: cur_fn      14: tmp0         15: tmp1
+// 16: cur_fn_ret_off (unused)    17: last_val_is_slice
+// 18: blk_id_ctr 19: next_slot
+
+pub fn st_get(ws: Slice<u8>, idx: u64) -> u64 {
+    slice_load_u64_le(ws, 0x3F0000 wrap+ (idx << 3))
+}
+
+pub fn st_set(mut ws: Slice<u8>, idx: u64, val: u64) -> u64 {
+    let _w = slice_store_u64_le(ws, 0x3F0000 wrap+ (idx << 3), val)
+    val
+}
+
+// --- Memory helpers ---
+pub fn put_u32_le(mut ws: Slice<u8>, off: u64, val: u64) -> u64 {
+    slice_store_u32_le(ws, off, val & 0xFFFFFFFF)
+}
+
+pub fn put_u64_le(mut ws: Slice<u8>, off: u64, val: u64) -> u64 {
+    slice_store_u64_le(ws, off, val)
+}
+
+pub fn put_u32_be(mut ws: Slice<u8>, off: u64, val: u64) -> u64 {
+    ws[off] = (val >> 24) & 0xFF
+    ws[off wrap+ 1] = (val >> 16) & 0xFF
+    ws[off wrap+ 2] = (val >> 8) & 0xFF
+    ws[off wrap+ 3] = val & 0xFF
+    0
+}
+
+pub fn put_u64_be(mut ws: Slice<u8>, off: u64, val: u64) -> u64 {
+    let _a = put_u32_be(ws, off, val >> 32)
+    put_u32_be(ws, off wrap+ 4, val & 0xFFFFFFFF)
+}
+
+pub fn out_u32_le(mut ws: Slice<u8>, val: u64) -> u64 {
+    let p: u64 = st_get(ws, 8)
+    let _a = put_u32_le(ws, 0x240000 wrap+ p, val)
+    st_set(ws, 8, p wrap+ 4)
+}
+
+pub fn out_u64_le(mut ws: Slice<u8>, val: u64) -> u64 {
+    let p: u64 = st_get(ws, 8)
+    let _a = put_u64_le(ws, 0x240000 wrap+ p, val)
+    st_set(ws, 8, p wrap+ 8)
+}
+
+pub fn out_u32_be(mut ws: Slice<u8>, val: u64) -> u64 {
+    let p: u64 = st_get(ws, 8)
+    let _a = put_u32_be(ws, 0x240000 wrap+ p, val)
+    st_set(ws, 8, p wrap+ 4)
+}
+
+pub fn out_u64_be(mut ws: Slice<u8>, val: u64) -> u64 {
+    let p: u64 = st_get(ws, 8)
+    let _a = put_u64_be(ws, 0x240000 wrap+ p, val)
+    st_set(ws, 8, p wrap+ 8)
+}
+
+pub fn out_zeros(mut ws: Slice<u8>, n: u64) -> u64 {
+    let p: u64 = st_get(ws, 8)
+    let base: u64 = 0x240000 wrap+ p
+    step(16384, n) i {
+        ws[base wrap+ i] = 0
+    }
+    st_set(ws, 8, p wrap+ n)
+}
+
+pub fn out_pack8(mut ws: Slice<u8>, off: u64, v: u64, len: u64) -> u64 {
+    let base: u64 = 0x240000 wrap+ off
+    step(8, len) i {
+        ws[base wrap+ i] = (v >> (i << 3)) & 0xFF
+    }
+    0
+}
+
+// --- Character classification ---
+pub fn is_alpha(c: u64) -> u64 {
+    let lo: u64 = select((c >= 97) && (c <= 122), 1, 0)
+    let hi: u64 = select((c >= 65) && (c <= 90), 1, 0)
+    let un: u64 = select(c == 95, 1, 0)
+    lo | hi | un
+}
+
+pub fn is_digit(c: u64) -> u64 {
+    select((c >= 48) && (c <= 57), 1, 0)
+}
+
+pub fn is_alnum(c: u64) -> u64 {
+    is_alpha(c) | is_digit(c)
+}
+
+pub fn hex_val(c: u64) -> u64 {
+    let d: u64 = select((c >= 48) && (c <= 57), c wrap- 48, 0)
+    let lo: u64 = select((c >= 97) && (c <= 102), (c wrap- 97) wrap+ 10, 0)
+    let hi: u64 = select((c >= 65) && (c <= 70), (c wrap- 65) wrap+ 10, 0)
+    d | lo | hi
+}
+
+// --- Token table helpers (0x040000, 16 B/tok: kind, off, len, aux) ---
+pub fn tok_push(mut ws: Slice<u8>, kind: u64, off: u64, len: u64) -> u64 {
+    let n: u64 = st_get(ws, 1)
+    if n < 49152 {
+        let base: u64 = 0x040000 wrap+ (n << 4)
+        let _a = put_u32_le(ws, base, kind)
+        let _b = put_u32_le(ws, base wrap+ 4, off)
+        let _c = put_u32_le(ws, base wrap+ 8, len)
+        let _d = put_u32_le(ws, base wrap+ 12, 0)
+        let _e = st_set(ws, 1, n wrap+ 1)
+    } else {
+        let _e = st_set(ws, 12, 1)
+    }
+    0
+}
+
+pub fn tok_kind(ws: Slice<u8>, idx: u64) -> u64 {
+    let n: u64 = st_get(ws, 1)
+    select(idx < n, slice_load_u32_le(ws, 0x040000 wrap+ (idx << 4)), 0)
+}
+
+pub fn tok_off(ws: Slice<u8>, idx: u64) -> u64 {
+    slice_load_u32_le(ws, (0x040000 wrap+ (idx << 4)) wrap+ 4)
+}
+
+pub fn tok_len(ws: Slice<u8>, idx: u64) -> u64 {
+    slice_load_u32_le(ws, (0x040000 wrap+ (idx << 4)) wrap+ 8)
+}
+
+pub fn pk_kind(ws: Slice<u8>) -> u64 {
+    tok_kind(ws, st_get(ws, 2))
+}
+
+pub fn pk_adv(mut ws: Slice<u8>) -> u64 {
+    let p: u64 = st_get(ws, 2)
+    st_set(ws, 2, p wrap+ 1)
+}
+
+pub fn src_eq_pack8(ws: Slice<u8>, off: u64, len: u64, p0: u64, want_len: u64) -> u64 {
+    let mut ok: u64 = select(len == want_len, 1, 0)
+    if ok == 1 {
+        step(8, want_len) i {
+            let b: u64 = (p0 >> (i << 3)) & 0xFF
+            if ws[off wrap+ i] != b {
+                ok = 0
+            }
+        }
+    }
+    ok
+}
+
+pub fn src_eq_pack16(ws: Slice<u8>, off: u64, len: u64, p0: u64, p1: u64, want_len: u64) -> u64 {
+    let mut ok: u64 = select(len == want_len, 1, 0)
+    if ok == 1 {
+        step(8) i {
+            let b: u64 = (p0 >> (i << 3)) & 0xFF
+            if ws[off wrap+ i] != b {
+                ok = 0
+            }
+        }
+        let rem: u64 = want_len wrap- 8
+        step(8, rem) i {
+            let b: u64 = (p1 >> (i << 3)) & 0xFF
+            if ws[(off wrap+ 8) wrap+ i] != b {
+                ok = 0
+            }
+        }
+    }
+    ok
+}
+
+pub fn src_eq_pack24(
+    ws: Slice<u8>,
+    off: u64,
+    len: u64,
+    p0: u64,
+    p1: u64,
+    p2: u64,
+) -> u64 {
+    let mut ok: u64 = select(len <= 24, 1, 0)
+    let rem_len: u64 = select(len >= 16, len wrap- 16, 0)
+    if (ok == 1) && (len >= 16) {
+        step(8) i {
+            if ws[off wrap+ i] != ((p0 >> (i << 3)) & 0xFF) { ok = 0 }
+        }
+        step(8) i {
+            if ws[(off wrap+ 8) wrap+ i] != ((p1 >> (i << 3)) & 0xFF) { ok = 0 }
+        }
+        step(8, rem_len) i {
+            if ws[(off wrap+ 16) wrap+ i] != ((p2 >> (i << 3)) & 0xFF) { ok = 0 }
+        }
+    } else {
+        ok = 0
+    }
+    ok
+}
+
+pub fn tok_eq8(ws: Slice<u8>, idx: u64, p0: u64, want_len: u64) -> u64 {
+    let k: u64 = tok_kind(ws, idx)
+    if k != 1 {
+        0
+    } else {
+        src_eq_pack8(ws, tok_off(ws, idx), tok_len(ws, idx), p0, want_len)
+    }
+}
+
+pub fn src_eq_span(ws: Slice<u8>, o1: u64, l1: u64, o2: u64, l2: u64) -> u64 {
+    let mut ok: u64 = select(l1 == l2, 1, 0)
+    if (ok == 1) && (l1 > 0) && (ws[o1] != ws[o2]) {
+        ok = 0
+    }
+    if ok == 1 {
+        step(64, l1) i where ok == 1 {
+            if ws[o1 wrap+ i] != ws[o2 wrap+ i] {
+                ok = 0
+            }
+        }
+    }
+    ok
+}
+
+// --- Lexer ---
+// Token kinds:
+//  0 EOF, 1 IDENT, 2 INT, 3 STR
+// 10 {  11 }  12 (  13 )  14 [  15 ]  16 <  17 >  18 :  19 ;  20 ,  21 .
+// 22 =  23 == 24 != 25 <= 26 >= 27 << 28 >> 29 -> 30 =>
+// 31 +  32 -  33 *  34 &  35 |  36 ^  37 !  38 ~  39 && 40 ||
+// 41 wrap+  42 wrap-  43 wrap*
+pub fn lex_punct_two(ws: Slice<u8>, c: u64, c2: u64) -> u64 {
+    let mut k: u64 = 0
+    if (c == 61) && (c2 == 61) { k = 23 }
+    else if (c == 33) && (c2 == 61) { k = 24 }
+    else if (c == 60) && (c2 == 61) { k = 25 }
+    else if (c == 62) && (c2 == 61) { k = 26 }
+    else if (c == 60) && (c2 == 60) { k = 27 }
+    else if (c == 62) && (c2 == 62) { k = 28 }
+    else if (c == 45) && (c2 == 62) { k = 29 }
+    else if (c == 61) && (c2 == 62) { k = 30 }
+    else if (c == 38) && (c2 == 38) { k = 39 }
+    else if (c == 124) && (c2 == 124) { k = 40 }
+    k
+}
+
+pub fn lex_punct_one(c: u64) -> u64 {
+    let mut k: u64 = 0
+    if c == 123 { k = 10 }
+    else if c == 125 { k = 11 }
+    else if c == 40 { k = 12 }
+    else if c == 41 { k = 13 }
+    else if c == 91 { k = 14 }
+    else if c == 93 { k = 15 }
+    else if c == 60 { k = 16 }
+    else if c == 62 { k = 17 }
+    else if c == 58 { k = 18 }
+    else if c == 59 { k = 19 }
+    else if c == 44 { k = 20 }
+    else if c == 46 { k = 21 }
+    else if c == 61 { k = 22 }
+    else if c == 43 { k = 31 }
+    else if c == 45 { k = 32 }
+    else if c == 42 { k = 33 }
+    else if c == 38 { k = 34 }
+    else if c == 124 { k = 35 }
+    else if c == 94 { k = 36 }
+    else if c == 33 { k = 37 }
+    else if c == 126 { k = 38 }
+    k
+}
+
+pub fn lex_all(mut ws: Slice<u8>) -> u64 {
+    let n: u64 = st_get(ws, 0)
+    let mut i: u64 = 0
+    step(262144, n) _k where i < n {
+        let c: u64 = ws[i]
+        let c2: u64 = select((i wrap+ 1) < n, ws[i wrap+ 1], 0)
+        if (c == 32) || (c == 9) || (c == 10) || (c == 13) {
+            i = i wrap+ 1
+        } else if (c == 47) && (c2 == 47) {
+            step(4096) _j where (i < n) && (ws[i] != 10) {
+                i = i wrap+ 1
+            }
+        } else if c == 34 {
+            let st: u64 = i wrap+ 1
+            i = st
+            step(4096) _j where (i < n) && (ws[i] != 34) {
+                if (ws[i] == 92) && ((i wrap+ 1) < n) {
+                    i = i wrap+ 2
+                } else {
+                    i = i wrap+ 1
+                }
+            }
+            let _t = tok_push(ws, 3, st, i wrap- st)
+            if i < n { i = i wrap+ 1 }
+        } else if is_digit(c) == 1 {
+            let st: u64 = i
+            step(128) _j where (i < n) && ((is_alnum(ws[i]) == 1) || (ws[i] == 95)) {
+                i = i wrap+ 1
+            }
+            let _t = tok_push(ws, 2, st, i wrap- st)
+        } else if is_alpha(c) == 1 {
+            let st: u64 = i
+            step(128) _j where (i < n) && (is_alnum(ws[i]) == 1) {
+                i = i wrap+ 1
+            }
+            let len: u64 = i wrap- st
+            let nxt: u64 = select(i < n, ws[i], 0)
+            let is_w: u64 = src_eq_pack8(ws, st, len, pack_u64("wrap"), 4)
+            if (is_w == 1) && (nxt == 43) {
+                let _t = tok_push(ws, 41, st, 5)
+                i = i wrap+ 1
+            } else if (is_w == 1) && (nxt == 45) {
+                let _t = tok_push(ws, 42, st, 5)
+                i = i wrap+ 1
+            } else if (is_w == 1) && (nxt == 42) {
+                let _t = tok_push(ws, 43, st, 5)
+                i = i wrap+ 1
+            } else {
+                let _t = tok_push(ws, 1, st, len)
+            }
+        } else {
+            let k2: u64 = lex_punct_two(ws, c, c2)
+            if k2 != 0 {
+                let _t = tok_push(ws, k2, i, 2)
+                i = i wrap+ 2
+            } else {
+                let k1: u64 = lex_punct_one(c)
+                if k1 != 0 {
+                    let _t = tok_push(ws, k1, i, 1)
+                }
+                i = i wrap+ 1
+            }
+        }
+    }
+    tok_push(ws, 0, n, 0)
+}
+
+// --- Literal parsers ---
+pub fn parse_u64_src(ws: Slice<u8>, off: u64, len: u64) -> u64 {
+    let mut val: u64 = 0
+    let mut i: u64 = 0
+    let mut base: u64 = 10
+    if (len >= 2) && (ws[off] == 48) && ((ws[off wrap+ 1] == 120) || (ws[off wrap+ 1] == 88)) {
+        base = 16
+        i = 2
+    }
+    step(128, len) _k where i < len {
+        let c: u64 = ws[off wrap+ i]
+        if c != 95 {
+            if base == 16 {
+                val = (val << 4) | hex_val(c)
+            } else {
+                val = (val wrap* 10) wrap+ (c wrap- 48)
+            }
+        }
+        i = i wrap+ 1
+    }
+    val
+}
+
+pub fn parse_pack_u64_src(ws: Slice<u8>, off: u64, len: u64) -> u64 {
+    let mut val: u64 = 0
+    let mut i: u64 = 0
+    let mut bi: u64 = 0
+    step(32, len) _k where (i < len) && (bi < 8) {
+        let mut b: u64 = ws[off wrap+ i]
+        if (b == 92) && ((i wrap+ 1) < len) {
+            let e: u64 = ws[(off wrap+ i) wrap+ 1]
+            if e == 110 { b = 10 }
+            else if e == 114 { b = 13 }
+            else if e == 116 { b = 9 }
+            else if e == 48 { b = 0 }
+            else if e == 92 { b = 92 }
+            else if e == 34 { b = 34 }
+            else { b = e }
+            i = i wrap+ 2
+        } else {
+            i = i wrap+ 1
+        }
+        val = val | ((b & 0xFF) << (bi << 3))
+        bi = bi wrap+ 1
+    }
+    val
+}
+
+// --- ARM64 Code buffer & Pure-GPR instruction encoders (0x140000) ---
+pub fn emit(mut ws: Slice<u8>, insn: u64) -> u64 {
+    let cl: u64 = st_get(ws, 7)
+    if cl < 262144 {
+        let _a = put_u32_le(ws, 0x140000 wrap+ (cl << 2), insn)
+        let _b = st_set(ws, 7, cl wrap+ 1)
+    } else {
+        let _b = st_set(ws, 12, 2)
+    }
+    cl
+}
+
+pub fn code_set(mut ws: Slice<u8>, idx: u64, insn: u64) -> u64 {
+    put_u32_le(ws, 0x140000 wrap+ (idx << 2), insn)
+}
+
+pub fn code_get(ws: Slice<u8>, idx: u64) -> u64 {
+    slice_load_u32_le(ws, 0x140000 wrap+ (idx << 2))
+}
+
+pub fn enc_movz(rd: u64, imm16: u64, hw: u64) -> u64 {
+    0xD2800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31)
+}
+
+pub fn enc_movk(rd: u64, imm16: u64, hw: u64) -> u64 {
+    0xF2800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31)
+}
+
+pub fn enc_add_reg(rd: u64, rn: u64, rm: u64) -> u64 {
+    0x8B000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn enc_add_imm(rd: u64, rn: u64, imm12: u64) -> u64 {
+    0x91000000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn enc_sub_reg(rd: u64, rn: u64, rm: u64) -> u64 {
+    0xCB000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn enc_mul(rd: u64, rn: u64, rm: u64) -> u64 {
+    0x9B007C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn enc_and(rd: u64, rn: u64, rm: u64) -> u64 {
+    0x8A000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn enc_orr(rd: u64, rn: u64, rm: u64) -> u64 {
+    0xAA000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn enc_eor(rd: u64, rn: u64, rm: u64) -> u64 {
+    0xCA000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn enc_mvn(rd: u64, rm: u64) -> u64 {
+    0xAA2003E0 | ((rm & 31) << 16) | (rd & 31)
+}
+
+pub fn enc_mov_reg(rd: u64, rm: u64) -> u64 {
+    0xAA0003E0 | ((rm & 31) << 16) | (rd & 31)
+}
+
+pub fn enc_neg_reg(rd: u64, rm: u64) -> u64 {
+    0xCB0003E0 | ((rm & 31) << 16) | (rd & 31)
+}
+
+pub fn enc_lslv(rd: u64, rn: u64, rm: u64) -> u64 {
+    0x9AC02000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn enc_lsrv(rd: u64, rn: u64, rm: u64) -> u64 {
+    0x9AC02400 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn enc_rorv(rd: u64, rn: u64, rm: u64) -> u64 {
+    0x9AC02C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn enc_cmp(rn: u64, rm: u64) -> u64 {
+    0xEB00001F | ((rm & 31) << 16) | ((rn & 31) << 5)
+}
+
+pub fn enc_cmp_imm(rn: u64, imm12: u64) -> u64 {
+    0xF100001F | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5)
+}
+
+pub fn enc_csel(rd: u64, rn: u64, rm: u64, cond: u64) -> u64 {
+    0x9A800000 | ((rm & 31) << 16) | ((cond & 15) << 12) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn enc_cset(rd: u64, cond: u64) -> u64 {
+    0x9A9F07E0 | (((cond ^ 1) & 15) << 12) | (rd & 31)
+}
+
+pub fn enc_ldr_x_off(rt: u64, rn: u64, byte_off: u64) -> u64 {
+    0xF9400000 | (((byte_off >> 3) & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn enc_str_x_off(rt: u64, rn: u64, byte_off: u64) -> u64 {
+    0xF9000000 | (((byte_off >> 3) & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn enc_push(rt: u64) -> u64 {
+    0xF81F0FE0 | (rt & 31)
+}
+
+pub fn enc_pop(rt: u64) -> u64 {
+    0xF84107E0 | (rt & 31)
+}
+
+pub fn label_mark(mut ws: Slice<u8>) -> u64 {
+    st_set(ws, 16, st_get(ws, 7))
+}
+
+pub fn emit_pop_opt(mut ws: Slice<u8>, rt: u64) -> u64 {
+    let cl: u64 = st_get(ws, 7)
+    let lbl: u64 = st_get(ws, 16)
+    if cl > lbl {
+        let prev: u64 = code_get(ws, cl wrap- 1)
+        if (prev & 0xFFFFFFE0) == 0xF81F0FE0 {
+            let src: u64 = prev & 31
+            if src == (rt & 31) {
+                let _s = st_set(ws, 7, cl wrap- 1)
+                cl wrap- 1
+            } else {
+                let _c = code_set(ws, cl wrap- 1, enc_mov_reg(rt, src))
+                cl wrap- 1
+            }
+        } else {
+            emit(ws, enc_pop(rt))
+        }
+    } else {
+        emit(ws, enc_pop(rt))
+    }
+}
+
+pub fn enc_b(delta_words: u64) -> u64 {
+    0x14000000 | (delta_words & 0x03FFFFFF)
+}
+
+pub fn enc_bl(delta_words: u64) -> u64 {
+    0x94000000 | (delta_words & 0x03FFFFFF)
+}
+
+pub fn enc_bcond(cond: u64, delta_words: u64) -> u64 {
+    0x54000000 | ((delta_words & 0x7FFFF) << 5) | (cond & 15)
+}
+
+pub fn enc_cbz(rt: u64, delta_words: u64) -> u64 {
+    0xB4000000 | ((delta_words & 0x7FFFF) << 5) | (rt & 31)
+}
+
+pub fn enc_adrp(rd: u64, page_delta: u64) -> u64 {
+    let lo2: u64 = page_delta & 3
+    let hi19: u64 = (page_delta >> 2) & 0x7FFFF
+    0x90000000 | (lo2 << 29) | (hi19 << 5) | (rd & 31)
+}
+
+pub fn emit_load_u64(mut ws: Slice<u8>, rd: u64, val: u64) -> u64 {
+    let _a = emit(ws, enc_movz(rd, val & 0xFFFF, 0))
+    let w1: u64 = (val >> 16) & 0xFFFF
+    let w2: u64 = (val >> 32) & 0xFFFF
+    let w3: u64 = (val >> 48) & 0xFFFF
+    if w1 != 0 { let _b = emit(ws, enc_movk(rd, w1, 1)) }
+    if w2 != 0 { let _c = emit(ws, enc_movk(rd, w2, 2)) }
+    if w3 != 0 { let _d = emit(ws, enc_movk(rd, w3, 3)) }
+    0
+}
+
+pub fn patch_branch_to(mut ws: Slice<u8>, p_idx: u64, target_idx: u64) -> u64 {
+    let w: u64 = code_get(ws, p_idx)
+    let diff: u64 = target_idx wrap- p_idx
+    if (w & 0xFC000000) == 0x14000000 {
+        code_set(ws, p_idx, enc_b(diff))
+    } else if (w & 0xFF000010) == 0x54000000 {
+        code_set(ws, p_idx, enc_bcond(w & 15, diff))
+    } else if (w & 0xFF000000) == 0xB4000000 {
+        code_set(ws, p_idx, enc_cbz(w & 31, diff))
+    } else {
+        0
+    }
+}
+
+// --- Function table (0x100000, 32 B/fn) & patches ---
+// +0: name_off, +4: name_len, +8: code_off, +12: param_slots, +16: defined, +20: pad
+pub fn fn_find(ws: Slice<u8>, name_off: u64, name_len: u64) -> u64 {
+    let nf: u64 = st_get(ws, 3)
+    let mut found: u64 = 0xFFFFFFFF
+    step(2048, nf) fi where found == 0xFFFFFFFF {
+        let b: u64 = 0x100000 wrap+ (fi << 5)
+        let fo: u64 = slice_load_u32_le(ws, b)
+        let fl: u64 = slice_load_u32_le(ws, b wrap+ 4)
+        if src_eq_span(ws, fo, fl, name_off, name_len) == 1 {
+            found = fi
+        }
+    }
+    found
+}
+
+pub fn fn_find_or_add(mut ws: Slice<u8>, name_off: u64, name_len: u64) -> u64 {
+    let ex: u64 = fn_find(ws, name_off, name_len)
+    if ex != 0xFFFFFFFF {
+        ex
+    } else {
+        let nf: u64 = st_get(ws, 3)
+        if nf < 2048 {
+            let b: u64 = 0x100000 wrap+ (nf << 5)
+            let _a = put_u32_le(ws, b, name_off)
+            let _b = put_u32_le(ws, b wrap+ 4, name_len)
+            let _c = put_u32_le(ws, b wrap+ 8, 0)
+            let _d = put_u32_le(ws, b wrap+ 12, 0)
+            let _e = put_u32_le(ws, b wrap+ 16, 0)
+            let _f = st_set(ws, 3, nf wrap+ 1)
+            nf
+        } else {
+            let _e = st_set(ws, 12, 5)
+            0
+        }
+    }
+}
+
+pub fn fn_find_pack8(ws: Slice<u8>, p0: u64, want_len: u64) -> u64 {
+    let nf: u64 = st_get(ws, 3)
+    let mut found: u64 = 0xFFFFFFFF
+    step(2048, nf) fi where found == 0xFFFFFFFF {
+        let b: u64 = 0x100000 wrap+ (fi << 5)
+        let fo: u64 = slice_load_u32_le(ws, b)
+        let fl: u64 = slice_load_u32_le(ws, b wrap+ 4)
+        if src_eq_pack8(ws, fo, fl, p0, want_len) == 1 {
+            found = fi
+        }
+    }
+    found
+}
+
+pub fn bl_add(mut ws: Slice<u8>, word_idx: u64, fi: u64) -> u64 {
+    let n: u64 = st_get(ws, 5)
+    if n < 15360 {
+        let b: u64 = 0x120000 wrap+ (n << 3)
+        let _a = put_u32_le(ws, b, word_idx)
+        let _b = put_u32_le(ws, b wrap+ 4, fi)
+        let _c = st_set(ws, 5, n wrap+ 1)
+    } else {
+        let _e = st_set(ws, 12, 6)
+    }
+    0
+}
+
+pub fn ws_patch_add(mut ws: Slice<u8>, word_idx: u64) -> u64 {
+    let n: u64 = st_get(ws, 6)
+    if n < 2048 {
+        let _a = put_u32_le(ws, 0x13E000 wrap+ (n << 2), word_idx)
+        let _b = st_set(ws, 6, n wrap+ 1)
+    } else {
+        let _e = st_set(ws, 12, 7)
+    }
+    0
+}
+
+// --- Local table (0x110000, 16 B/local: name_off, name_len, slot, is_slice) ---
+pub fn loc_add(mut ws: Slice<u8>, name_off: u64, name_len: u64, is_slice: u64) -> u64 {
+    let nl: u64 = st_get(ws, 4)
+    if nl < 64 {
+        let b: u64 = 0x110000 wrap+ (nl << 4)
+        let _a = put_u32_le(ws, b, name_off)
+        let _b = put_u32_le(ws, b wrap+ 4, name_len)
+        let _c = put_u32_le(ws, b wrap+ 8, nl)
+        let _d = put_u32_le(ws, b wrap+ 12, is_slice)
+        let _e = st_set(ws, 4, nl wrap+ 1)
+        nl
+    } else {
+        let _e = st_set(ws, 12, 3)
+        0
+    }
+}
+
+pub fn loc_find(ws: Slice<u8>, name_off: u64, name_len: u64) -> u64 {
+    let nl: u64 = st_get(ws, 4)
+    let mut found: u64 = 0xFFFFFFFF
+    step(64, nl) k where found == 0xFFFFFFFF {
+        let idx: u64 = (nl wrap- 1) wrap- k
+        let b: u64 = 0x110000 wrap+ (idx << 4)
+        let lo: u64 = slice_load_u32_le(ws, b)
+        let ll: u64 = slice_load_u32_le(ws, b wrap+ 4)
+        if src_eq_span(ws, lo, ll, name_off, name_len) == 1 {
+            found = idx
+        }
+    }
+    found
+}
+
+pub fn loc_slot(ws: Slice<u8>, idx: u64) -> u64 {
+    slice_load_u32_le(ws, (0x110000 wrap+ (idx << 4)) wrap+ 8)
+}
+
+pub fn loc_is_slice(ws: Slice<u8>, idx: u64) -> u64 {
+    slice_load_u32_le(ws, (0x110000 wrap+ (idx << 4)) wrap+ 12)
+}
+
+// --- Builtin recognition (returns id 1..11, or 0 for user fn) ---
+pub fn lookup_builtin(ws: Slice<u8>, off: u64, len: u64) -> u64 {
+    let mut id: u64 = 0
+    if src_eq_pack16(ws, off, len, pack_u64("host_wor"), pack_u64("kspace"), 14) == 1 { id = 1 }
+    else if src_eq_pack16(ws, off, len, pack_u64("host_std"), pack_u64("in_read"), 15) == 1 { id = 2 }
+    else if src_eq_pack24(ws, off, len, pack_u64("host_std"), pack_u64("out_writ"), pack_u64("e")) == 1 {
+        if len == 17 { id = 3 }
+    }
+    else if src_eq_pack8(ws, off, len, pack_u64("subslice"), 8) == 1 { id = 4 }
+    else if src_eq_pack16(ws, off, len, pack_u64("slice_le"), pack_u64("n"), 9) == 1 { id = 5 }
+    else if src_eq_pack24(ws, off, len, pack_u64("slice_lo"), pack_u64("ad_u32_l"), pack_u64("e")) == 1 {
+        if len == 17 { id = 6 }
+    }
+    else if src_eq_pack24(ws, off, len, pack_u64("slice_lo"), pack_u64("ad_u64_l"), pack_u64("e")) == 1 {
+        if len == 17 { id = 7 }
+    }
+    else if src_eq_pack24(ws, off, len, pack_u64("slice_st"), pack_u64("ore_u32_"), pack_u64("le")) == 1 {
+        if len == 18 { id = 8 }
+    }
+    else if src_eq_pack24(ws, off, len, pack_u64("slice_st"), pack_u64("ore_u64_"), pack_u64("le")) == 1 {
+        if len == 18 { id = 9 }
+    }
+    else if src_eq_pack8(ws, off, len, pack_u64("select"), 6) == 1 { id = 10 }
+    else if src_eq_pack8(ws, off, len, pack_u64("rotl"), 4) == 1 { id = 11 }
+    else if src_eq_pack8(ws, off, len, pack_u64("rotr"), 4) == 1 { id = 12 }
+    id
+}
+
+// --- Emit call / builtin ---
+pub fn emit_builtin(mut ws: Slice<u8>, bid: u64) -> u64 {
+    if bid == 1 {
+        // host_workspace(): push ptr, push len
+        let wi: u64 = emit(ws, 0xD503201F)
+        let _w = ws_patch_add(ws, wi)
+        let _p = emit(ws, enc_push(9))
+        let _l = emit_load_u64(ws, 9, 4194304)
+        emit(ws, enc_push(9))
+    } else if bid == 2 {
+        // host_stdin_read(s) -> pop len(X2), ptr(X1), SYS_read=3
+        let _a = emit_pop_opt(ws, 2)
+        let _b = emit_pop_opt(ws, 1)
+        let _c = emit(ws, enc_movz(0, 0, 0))
+        let _d = emit(ws, enc_movz(16, 3, 0))
+        let _e = emit(ws, 0xD4001001)
+        let _f = emit(ws, enc_csel(9, 31, 0, 2))
+        emit(ws, enc_push(9))
+    } else if bid == 3 {
+        // host_stdout_write(s) -> pop len(X2), ptr(X1), SYS_write=4
+        let _a = emit_pop_opt(ws, 2)
+        let _b = emit_pop_opt(ws, 1)
+        let _c = emit(ws, enc_movz(0, 1, 0))
+        let _d = emit(ws, enc_movz(16, 4, 0))
+        let _e = emit(ws, 0xD4001001)
+        let _f = emit(ws, enc_csel(9, 31, 0, 2))
+        emit(ws, enc_push(9))
+    } else if bid == 4 {
+        // subslice(s, off, len) -> pop new_len(X12), off(X11), old_len(X10), old_ptr(X9)
+        let _a = emit_pop_opt(ws, 12)
+        let _b = emit_pop_opt(ws, 11)
+        let _c = emit_pop_opt(ws, 10)
+        let _d = emit_pop_opt(ws, 9)
+        let _e = emit(ws, enc_cmp(11, 10))
+        let _f = emit(ws, enc_sub_reg(13, 10, 11))
+        let _g = emit(ws, enc_csel(13, 13, 31, 3))
+        let _g0 = emit(ws, enc_csel(11, 11, 31, 3))
+        let _h = emit(ws, enc_cmp(12, 13))
+        let _i = emit(ws, enc_csel(12, 12, 13, 9))
+        let _j = emit(ws, enc_add_reg(9, 9, 11))
+        let _k = emit(ws, enc_push(9))
+        emit(ws, enc_push(12))
+    } else if bid == 5 {
+        // slice_len(s)
+        let _a = emit_pop_opt(ws, 9)
+        let _b = emit_pop_opt(ws, 10)
+        emit(ws, enc_push(9))
+    } else if (bid == 6) || (bid == 7) {
+        // slice_load_u32_le(s, off) / slice_load_u64_le(s, off)
+        let w: u64 = select(bid == 6, 4, 8)
+        let _a = emit_pop_opt(ws, 11)
+        let _b = emit_pop_opt(ws, 10)
+        let _c = emit_pop_opt(ws, 9)
+        let _d = emit(ws, enc_movz(13, w, 0))
+        let _e = emit(ws, enc_cmp(11, 10))
+        let pb0: u64 = emit(ws, enc_bcond(8, 0))
+        let _f = emit(ws, enc_sub_reg(14, 10, 11))
+        let _f2 = emit(ws, enc_cmp(14, 13))
+        let pb1: u64 = emit(ws, enc_bcond(3, 0))
+        let _g = emit(ws, enc_add_reg(9, 9, 11))
+        let _h = emit(ws, select(bid == 6, 0xB9400129, 0xF9400129))
+        let pe: u64 = emit(ws, enc_b(0))
+        let _p0 = patch_branch_to(ws, pb0, st_get(ws, 7))
+        let _p1 = patch_branch_to(ws, pb1, st_get(ws, 7))
+        let _lm0 = label_mark(ws)
+        let _z = emit(ws, enc_movz(9, 0, 0))
+        let _p2 = patch_branch_to(ws, pe, st_get(ws, 7))
+        let _lm1 = label_mark(ws)
+        emit(ws, enc_push(9))
+    } else if (bid == 8) || (bid == 9) {
+        // slice_store_u32_le(s, off, val) / slice_store_u64_le(s, off, val)
+        let w: u64 = select(bid == 8, 4, 8)
+        let _v = emit_pop_opt(ws, 12)
+        let _a = emit_pop_opt(ws, 11)
+        let _b = emit_pop_opt(ws, 10)
+        let _c = emit_pop_opt(ws, 9)
+        let _d = emit(ws, enc_movz(13, w, 0))
+        let _e = emit(ws, enc_cmp(11, 10))
+        let pb0: u64 = emit(ws, enc_bcond(8, 0))
+        let _f = emit(ws, enc_sub_reg(14, 10, 11))
+        let _f2 = emit(ws, enc_cmp(14, 13))
+        let pb1: u64 = emit(ws, enc_bcond(3, 0))
+        let _g = emit(ws, enc_add_reg(9, 9, 11))
+        let _h = emit(ws, select(bid == 8, 0xB900012C, 0xF900012C))
+        let _ok = emit(ws, enc_movz(9, w, 0))
+        let pe: u64 = emit(ws, enc_b(0))
+        let _p0 = patch_branch_to(ws, pb0, st_get(ws, 7))
+        let _p1 = patch_branch_to(ws, pb1, st_get(ws, 7))
+        let _lm0 = label_mark(ws)
+        let _z = emit(ws, enc_movz(9, 0, 0))
+        let _p2 = patch_branch_to(ws, pe, st_get(ws, 7))
+        let _lm1 = label_mark(ws)
+        emit(ws, enc_push(9))
+    } else if bid == 10 {
+        // select(c, a, b)
+        let _a = emit_pop_opt(ws, 11)
+        let _b = emit_pop_opt(ws, 10)
+        let _c = emit_pop_opt(ws, 9)
+        let _d = emit(ws, enc_cmp_imm(9, 0))
+        let _e = emit(ws, enc_csel(9, 10, 11, 1))
+        emit(ws, enc_push(9))
+    } else if bid == 11 {
+        // rotl(x, k)
+        let _a = emit_pop_opt(ws, 10)
+        let _b = emit_pop_opt(ws, 9)
+        let _c = emit(ws, enc_neg_reg(10, 10))
+        let _d = emit(ws, enc_rorv(9, 9, 10))
+        emit(ws, enc_push(9))
+    } else {
+        // rotr(x, k)
+        let _a = emit_pop_opt(ws, 10)
+        let _b = emit_pop_opt(ws, 9)
+        let _d = emit(ws, enc_rorv(9, 9, 10))
+        emit(ws, enc_push(9))
+    }
+}
+
+pub fn emit_user_call(mut ws: Slice<u8>, fi: u64, nslots: u64) -> u64 {
+    step(8, nslots) i {
+        let reg: u64 = (nslots wrap- 1) wrap- i
+        let _p = emit_pop_opt(ws, reg)
+    }
+    let bi: u64 = emit(ws, enc_bl(0))
+    let _a = bl_add(ws, bi, fi)
+    emit(ws, enc_push(0))
+}
+
+// --- Emit unary / binary operators ---
+pub fn op_prec(tk: u64) -> u64 {
+    let mut p: u64 = 0
+    if (tk == 33) || (tk == 43) { p = 10 }
+    else if (tk == 31) || (tk == 32) || (tk == 41) || (tk == 42) { p = 9 }
+    else if (tk == 27) || (tk == 28) { p = 8 }
+    else if (tk == 16) || (tk == 17) || (tk == 25) || (tk == 26) { p = 7 }
+    else if (tk == 23) || (tk == 24) { p = 6 }
+    else if tk == 34 { p = 5 }
+    else if tk == 36 { p = 4 }
+    else if tk == 35 { p = 3 }
+    else if tk == 39 { p = 2 }
+    else if tk == 40 { p = 1 }
+    p
+}
+
+pub fn emit_unop(mut ws: Slice<u8>, op: u64) -> u64 {
+    let _a = emit_pop_opt(ws, 9)
+    if op == 32 {
+        let _b = emit(ws, enc_neg_reg(9, 9))
+    } else if op == 38 {
+        let _b = emit(ws, enc_mvn(9, 9))
+    } else {
+        let _b = emit(ws, enc_cmp_imm(9, 0))
+        let _c = emit(ws, enc_cset(9, 0))
+    }
+    emit(ws, enc_push(9))
+}
+
+pub fn emit_binop(mut ws: Slice<u8>, op: u64) -> u64 {
+    let _a = emit_pop_opt(ws, 10)
+    let _b = emit_pop_opt(ws, 9)
+    if (op == 31) || (op == 41) { let _c = emit(ws, enc_add_reg(9, 9, 10)) }
+    else if (op == 32) || (op == 42) { let _c = emit(ws, enc_sub_reg(9, 9, 10)) }
+    else if (op == 33) || (op == 43) { let _c = emit(ws, enc_mul(9, 9, 10)) }
+    else if op == 34 { let _c = emit(ws, enc_and(9, 9, 10)) }
+    else if op == 35 { let _c = emit(ws, enc_orr(9, 9, 10)) }
+    else if op == 36 { let _c = emit(ws, enc_eor(9, 9, 10)) }
+    else if op == 27 { let _c = emit(ws, enc_lslv(9, 9, 10)) }
+    else if op == 28 { let _c = emit(ws, enc_lsrv(9, 9, 10)) }
+    else if op == 23 {
+        let _c = emit(ws, enc_cmp(9, 10))
+        let _d = emit(ws, enc_cset(9, 0))
+    } else if op == 24 {
+        let _c = emit(ws, enc_cmp(9, 10))
+        let _d = emit(ws, enc_cset(9, 1))
+    } else if op == 16 {
+        let _c = emit(ws, enc_cmp(9, 10))
+        let _d = emit(ws, enc_cset(9, 3))
+    } else if op == 25 {
+        let _c = emit(ws, enc_cmp(9, 10))
+        let _d = emit(ws, enc_cset(9, 9))
+    } else if op == 17 {
+        let _c = emit(ws, enc_cmp(9, 10))
+        let _d = emit(ws, enc_cset(9, 8))
+    } else if op == 26 {
+        let _c = emit(ws, enc_cmp(9, 10))
+        let _d = emit(ws, enc_cset(9, 2))
+    } else if op == 39 {
+        let _c = emit(ws, enc_cmp_imm(9, 0))
+        let _d = emit(ws, enc_cset(9, 1))
+        let _e = emit(ws, enc_cmp_imm(10, 0))
+        let _f = emit(ws, enc_cset(10, 1))
+        let _g = emit(ws, enc_and(9, 9, 10))
+    } else {
+        let _c = emit(ws, enc_orr(9, 9, 10))
+        let _d = emit(ws, enc_cmp_imm(9, 0))
+        let _e = emit(ws, enc_cset(9, 1))
+    }
+    emit(ws, enc_push(9))
+}
+
+pub fn emit_idx_get(mut ws: Slice<u8>) -> u64 {
+    let _a = emit_pop_opt(ws, 11)
+    let _b = emit_pop_opt(ws, 10)
+    let _c = emit_pop_opt(ws, 9)
+    let _d = emit(ws, enc_cmp(11, 10))
+    let pb: u64 = emit(ws, enc_bcond(2, 0))
+    let _e = emit(ws, enc_add_reg(9, 9, 11))
+    let _f = emit(ws, 0x39400129)
+    let pe: u64 = emit(ws, enc_b(0))
+    let _p1 = patch_branch_to(ws, pb, st_get(ws, 7))
+    let _lm0 = label_mark(ws)
+    let _z = emit(ws, enc_movz(9, 0, 0))
+    let _p2 = patch_branch_to(ws, pe, st_get(ws, 7))
+    let _lm1 = label_mark(ws)
+    emit(ws, enc_push(9))
+}
+
+// --- Shunting-yard operator stack (0x3D0000, 16 B/entry) ---
+// kind: 1=binop, 2=unop, 3=lparen, 4=call, 5=lbrack
+pub fn op_push(mut ws: Slice<u8>, kind: u64, aux0: u64, aux1: u64, aux2: u64) -> u64 {
+    let sp: u64 = st_get(ws, 9)
+    if sp < 4096 {
+        let b: u64 = 0x3D0000 wrap+ (sp << 4)
+        let _a = put_u32_le(ws, b, kind)
+        let _b = put_u32_le(ws, b wrap+ 4, aux0)
+        let _c = put_u32_le(ws, b wrap+ 8, aux1)
+        let _d = put_u32_le(ws, b wrap+ 12, aux2)
+        st_set(ws, 9, sp wrap+ 1)
+    } else {
+        let _e = st_set(ws, 12, 8)
+        sp
+    }
+}
+
+pub fn op_top_kind(ws: Slice<u8>) -> u64 {
+    let sp: u64 = st_get(ws, 9)
+    slice_load_u32_le(ws, 0x3D0000 wrap+ ((sp wrap- 1) << 4))
+}
+
+pub fn op_pop_emit(mut ws: Slice<u8>) -> u64 {
+    let sp: u64 = st_get(ws, 9) wrap- 1
+    let b: u64 = 0x3D0000 wrap+ (sp << 4)
+    let k: u64 = slice_load_u32_le(ws, b)
+    let a0: u64 = slice_load_u32_le(ws, b wrap+ 4)
+    let a1: u64 = slice_load_u32_le(ws, b wrap+ 8)
+    let _s = st_set(ws, 9, sp)
+    if k == 1 {
+        emit_binop(ws, a0)
+    } else if k == 2 {
+        emit_unop(ws, a0)
+    } else if k == 4 {
+        if a0 == 1 { emit_builtin(ws, a1) }
+        else { emit_user_call(ws, a1, slice_load_u32_le(ws, b wrap+ 12)) }
+    } else if k == 5 {
+        emit_idx_get(ws)
+    } else {
+        0
+    }
+}
+
+pub fn op_flush_to_delim(mut ws: Slice<u8>, base_sp: u64) -> u64 {
+    let mut stop: u64 = 0
+    step(256) _i where (st_get(ws, 9) > base_sp) && (stop == 0) {
+        let k: u64 = op_top_kind(ws)
+        if (k == 1) || (k == 2) {
+            let _e = op_pop_emit(ws)
+        } else {
+            stop = 1
+        }
+    }
+    0
+}
+
+pub fn op_flush_all(mut ws: Slice<u8>, base_sp: u64) -> u64 {
+    step(256) _i where st_get(ws, 9) > base_sp {
+        let _e = op_pop_emit(ws)
+    }
+    0
+}
+
+pub fn op_flush_prec_clean(mut ws: Slice<u8>, base_sp: u64, min_prec: u64) -> u64 {
+    let mut stop: u64 = 0
+    step(256) _i where (st_get(ws, 9) > base_sp) && (stop == 0) {
+        let sp: u64 = st_get(ws, 9)
+        let b: u64 = 0x3D0000 wrap+ ((sp wrap- 1) << 4)
+        let k: u64 = slice_load_u32_le(ws, b)
+        let p: u64 = slice_load_u32_le(ws, b wrap+ 8)
+        if (k == 2) || ((k == 1) && (p >= min_prec)) {
+            let _e = op_pop_emit(ws)
+        } else {
+            stop = 1
+        }
+    }
+    0
+}
+
+// Track argument slot counts for active call frames in op_stk aux2
+pub fn op_top_inc_slots(mut ws: Slice<u8>, add_slots: u64) -> u64 {
+    let sp: u64 = st_get(ws, 9)
+    let mut found: u64 = 0
+    step(64, sp) k where found == 0 {
+        let idx: u64 = (sp wrap- 1) wrap- k
+        let b: u64 = 0x3D0000 wrap+ (idx << 4)
+        let kind: u64 = slice_load_u32_le(ws, b)
+        if kind == 4 {
+            let cur: u64 = slice_load_u32_le(ws, b wrap+ 12)
+            let _u = put_u32_le(ws, b wrap+ 12, cur wrap+ add_slots)
+            found = 1
+        } else if (kind == 3) || (kind == 5) {
+            found = 1
+        }
+    }
+    0
+}
+
+pub fn compile_expr(mut ws: Slice<u8>) -> u64 {
+    let base_sp: u64 = st_get(ws, 9)
+    let mut expect_op: u64 = 1
+    let mut done: u64 = 0
+    let _sl = st_set(ws, 17, 0)
+    step(2048) _i where done == 0 {
+        let p: u64 = st_get(ws, 2)
+        let k: u64 = tok_kind(ws, p)
+        if expect_op == 1 {
+            if k == 2 {
+                let v: u64 = parse_u64_src(ws, tok_off(ws, p), tok_len(ws, p))
+                let _a = emit_load_u64(ws, 9, v)
+                let _b = emit(ws, enc_push(9))
+                let _c = pk_adv(ws)
+                expect_op = 0
+            } else if (k == 32) || (k == 37) || (k == 38) {
+                let _a = op_push(ws, 2, k, 11, 0)
+                let _c = pk_adv(ws)
+            } else if k == 12 {
+                let _a = op_push(ws, 3, 0, 0, 0)
+                let _c = pk_adv(ws)
+            } else if k == 1 {
+                let no: u64 = tok_off(ws, p)
+                let nl: u64 = tok_len(ws, p)
+                let nxt: u64 = tok_kind(ws, p wrap+ 1)
+                if nxt == 12 {
+                    if src_eq_pack8(ws, no, nl, pack_u64("pack_u64"), 8) == 1 {
+                        let so: u64 = tok_off(ws, p wrap+ 2)
+                        let sl: u64 = tok_len(ws, p wrap+ 2)
+                        let pv: u64 = parse_pack_u64_src(ws, so, sl)
+                        let _a = emit_load_u64(ws, 9, pv)
+                        let _b = emit(ws, enc_push(9))
+                        let _c = st_set(ws, 2, p wrap+ 4)
+                        expect_op = 0
+                    } else {
+                        let bid: u64 = lookup_builtin(ws, no, nl)
+                        let _c = st_set(ws, 2, p wrap+ 2)
+                        if bid == 1 {
+                            let _e = emit_builtin(ws, 1)
+                            let _s = st_set(ws, 17, 1)
+                            let _a = pk_adv(ws)
+                            expect_op = 0
+                        } else if bid != 0 {
+                            let _o = op_push(ws, 4, 1, bid, 0)
+                            if pk_kind(ws) == 13 {
+                                let _e = op_pop_emit(ws)
+                                let _a = pk_adv(ws)
+                                expect_op = 0
+                            }
+                        } else {
+                            let fi: u64 = fn_find_or_add(ws, no, nl)
+                            let _o = op_push(ws, 4, 0, fi, 0)
+                            if pk_kind(ws) == 13 {
+                                let _e = op_pop_emit(ws)
+                                let _a = pk_adv(ws)
+                                expect_op = 0
+                            }
+                        }
+                    }
+                } else {
+                    let li: u64 = loc_find(ws, no, nl)
+                    let sl: u64 = loc_slot(ws, li)
+                    let is_sl: u64 = loc_is_slice(ws, li)
+                    let _a = emit(ws, enc_ldr_x_off(9, 29, sl << 4))
+                    let _b = emit(ws, enc_push(9))
+                    if is_sl == 1 {
+                        let _c = emit(ws, enc_ldr_x_off(9, 29, (sl << 4) wrap+ 8))
+                        let _d = emit(ws, enc_push(9))
+                        let _s = st_set(ws, 17, 1)
+                    } else {
+                        let _s = st_set(ws, 17, 0)
+                    }
+                    let _adv = pk_adv(ws)
+                    expect_op = 0
+                }
+            } else {
+                done = 1
+            }
+        } else {
+            if k == 14 {
+                let _o = op_push(ws, 5, 0, 0, 0)
+                let _adv = pk_adv(ws)
+                expect_op = 1
+            } else if k == 15 {
+                let _f = op_flush_to_delim(ws, base_sp)
+                if (st_get(ws, 9) > base_sp) && (op_top_kind(ws) == 5) {
+                    let _e = op_pop_emit(ws)
+                    let _adv = pk_adv(ws)
+                } else {
+                    done = 1
+                }
+            } else if k == 20 {
+                let _f = op_flush_to_delim(ws, base_sp)
+                if (st_get(ws, 9) > base_sp) && (op_top_kind(ws) == 4) {
+                    let add_s: u64 = select(st_get(ws, 17) == 1, 2, 1)
+                    let _u = op_top_inc_slots(ws, add_s)
+                    let _s = st_set(ws, 17, 0)
+                    let _adv = pk_adv(ws)
+                    expect_op = 1
+                } else {
+                    done = 1
+                }
+            } else if k == 13 {
+                let _f = op_flush_to_delim(ws, base_sp)
+                if st_get(ws, 9) > base_sp {
+                    let tk: u64 = op_top_kind(ws)
+                    if tk == 3 {
+                        let _p = st_set(ws, 9, st_get(ws, 9) wrap- 1)
+                        let _adv = pk_adv(ws)
+                    } else if tk == 4 {
+                        let add_s: u64 = select(st_get(ws, 17) == 1, 2, 1)
+                        let _u = op_top_inc_slots(ws, add_s)
+                        let sp0: u64 = st_get(ws, 9) wrap- 1
+                        let b0: u64 = 0x3D0000 wrap+ (sp0 << 4)
+                        let is_sub: u64 = select((slice_load_u32_le(ws, b0 wrap+ 4) == 1) && (slice_load_u32_le(ws, b0 wrap+ 8) == 4), 1, 0)
+                        let _e = op_pop_emit(ws)
+                        let _s = st_set(ws, 17, is_sub)
+                        let _adv = pk_adv(ws)
+                    } else {
+                        done = 1
+                    }
+                } else {
+                    done = 1
+                }
+            } else {
+                let pr: u64 = op_prec(k)
+                if pr != 0 {
+                    let _f = op_flush_prec_clean(ws, base_sp, pr)
+                    let _o = op_push(ws, 1, k, pr, 0)
+                    let _s = st_set(ws, 17, 0)
+                    let _adv = pk_adv(ws)
+                    expect_op = 1
+                } else {
+                    done = 1
+                }
+            }
+        }
+    }
+    op_flush_all(ws, base_sp)
+}
+
+// --- Type annotation skipping & Slice<u8> detection ---
+pub fn skip_type_ann(mut ws: Slice<u8>) -> u64 {
+    let mut is_sl: u64 = 0
+    if pk_kind(ws) == 18 {
+        let _a = pk_adv(ws)
+        let p: u64 = st_get(ws, 2)
+        if tok_eq8(ws, p, pack_u64("Slice"), 5) == 1 {
+            is_sl = 1
+        }
+        let mut depth: u64 = 0
+        let mut stop: u64 = 0
+        step(32) _i where stop == 0 {
+            let k: u64 = pk_kind(ws)
+            if k == 16 {
+                depth = depth wrap+ 1
+                let _b = pk_adv(ws)
+            } else if k == 17 {
+                if depth > 0 {
+                    depth = depth wrap- 1
+                    let _b = pk_adv(ws)
+                } else {
+                    stop = 1
+                }
+            } else if (depth > 0) || (k == 1) || (k == 2) {
+                let _b = pk_adv(ws)
+            } else {
+                stop = 1
+            }
+        }
+    }
+    is_sl
+}
+
+// --- Block control stack (0x3E0000, 32 B/entry) ---
+// kind: 1=FN, 2=IF, 3=ELSE, 4=STEP
+pub fn blk_push(
+    mut ws: Slice<u8>,
+    kind: u64,
+    saved_locs: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> u64 {
+    let sp: u64 = st_get(ws, 10)
+    if sp < 1024 {
+        let id: u64 = st_get(ws, 18) wrap+ 1
+        let _i = st_set(ws, 18, id)
+        let b: u64 = 0x3E0000 wrap+ (sp << 5)
+        let _a = put_u32_le(ws, b, kind)
+        let _b = put_u32_le(ws, b wrap+ 4, saved_locs)
+        let _c = put_u32_le(ws, b wrap+ 8, a0)
+        let _d = put_u32_le(ws, b wrap+ 12, a1)
+        let _e = put_u32_le(ws, b wrap+ 16, a2)
+        let _f = put_u32_le(ws, b wrap+ 20, a3)
+        let _g = put_u32_le(ws, b wrap+ 24, id)
+        st_set(ws, 10, sp wrap+ 1)
+    } else {
+        let _e = st_set(ws, 12, 9)
+        sp
+    }
+}
+
+pub fn else_add(mut ws: Slice<u8>, blk_id: u64, patch_idx: u64) -> u64 {
+    let sp: u64 = st_get(ws, 11)
+    if sp < 4096 {
+        let b: u64 = 0x3E8000 wrap+ (sp << 3)
+        let _a = put_u32_le(ws, b, blk_id)
+        let _b = put_u32_le(ws, b wrap+ 4, patch_idx)
+        st_set(ws, 11, sp wrap+ 1)
+    } else {
+        let _e = st_set(ws, 12, 11)
+        sp
+    }
+}
+
+pub fn else_patch_id(mut ws: Slice<u8>, blk_id: u64, target_idx: u64) -> u64 {
+    let sp: u64 = st_get(ws, 11)
+    let mut keep: u64 = 0
+    step(4096, sp) i {
+        let b: u64 = 0x3E8000 wrap+ (i << 3)
+        let id: u64 = slice_load_u32_le(ws, b)
+        let pi: u64 = slice_load_u32_le(ws, b wrap+ 4)
+        if id == blk_id {
+            let _p = patch_branch_to(ws, pi, target_idx)
+        } else {
+            let kb: u64 = 0x3E8000 wrap+ (keep << 3)
+            let _a = put_u32_le(ws, kb, id)
+            let _c = put_u32_le(ws, kb wrap+ 4, pi)
+            keep = keep wrap+ 1
+        }
+    }
+    st_set(ws, 11, keep)
+}
+
+pub fn emit_fn_epilogue(mut ws: Slice<u8>) -> u64 {
+    let _a = emit(ws, enc_mov_reg(0, 9))
+    let _b = emit(ws, 0x911003BF) // add sp, x29, #1024
+    let _c = emit(ws, 0xA8C17BFD) // ldp x29, x30, [sp], #16
+    emit(ws, 0xD65F03C0)          // ret
+}
+
+pub fn parse_fn_header(mut ws: Slice<u8>) -> u64 {
+    let _adv_fn = pk_adv(ws) // skip "fn"
+    let np: u64 = st_get(ws, 2)
+    let fi: u64 = fn_find_or_add(ws, tok_off(ws, np), tok_len(ws, np))
+    let _adv_name = pk_adv(ws)
+    let _adv_lp = pk_adv(ws) // skip "("
+    let _rst_loc = st_set(ws, 4, 0)
+    let _cf = st_set(ws, 13, fi)
+    let mut rslots: u64 = 0
+    step(16) _i where (pk_kind(ws) != 13) && (pk_kind(ws) != 0) {
+        if tok_eq8(ws, st_get(ws, 2), pack_u64("mut"), 3) == 1 {
+            let _m = pk_adv(ws)
+        }
+        let pp: u64 = st_get(ws, 2)
+        let po: u64 = tok_off(ws, pp)
+        let pl: u64 = tok_len(ws, pp)
+        let _pn = pk_adv(ws)
+        let is_sl: u64 = skip_type_ann(ws)
+        let _la = loc_add(ws, po, pl, is_sl)
+        rslots = rslots wrap+ select(is_sl == 1, 2, 1)
+        if pk_kind(ws) == 20 { let _cm = pk_adv(ws) }
+    }
+    if pk_kind(ws) == 13 { let _rp = pk_adv(ws) }
+    // Skip optional needs [...] and -> Type up to '{'
+    step(64) _i where (pk_kind(ws) != 10) && (pk_kind(ws) != 0) {
+        let _sk = pk_adv(ws)
+    }
+    if pk_kind(ws) == 10 { let _lb = pk_adv(ws) }
+    // Record function metadata & emit prologue
+    let fbase: u64 = 0x100000 wrap+ (fi << 5)
+    let _fc = put_u32_le(ws, fbase wrap+ 8, st_get(ws, 7))
+    let _lm = label_mark(ws)
+    let _fp = put_u32_le(ws, fbase wrap+ 12, rslots)
+    let _fd = put_u32_le(ws, fbase wrap+ 16, 1)
+    let _p0 = emit(ws, 0xA9BF7BFD) // stp x29, x30, [sp, #-16]!
+    let _p1 = emit(ws, 0xD11003FF) // sub sp, sp, #1024
+    let _p2 = emit(ws, 0x910003FD) // mov x29, sp
+    // Store incoming register args X0..X7 into local slots
+    let nl: u64 = st_get(ws, 4)
+    let mut reg: u64 = 0
+    step(16, nl) li {
+        let is_sl: u64 = loc_is_slice(ws, li)
+        let _s0 = emit(ws, enc_str_x_off(reg, 29, li << 4))
+        reg = reg wrap+ 1
+        if is_sl == 1 {
+            let _s1 = emit(ws, enc_str_x_off(reg, 29, (li << 4) wrap+ 8))
+            reg = reg wrap+ 1
+        }
+    }
+    blk_push(ws, 1, 0, fi, 0, 0, 0)
+}
+
+pub fn handle_close_brace(mut ws: Slice<u8>) -> u64 {
+    let _rb = pk_adv(ws)
+    let sp: u64 = st_get(ws, 10) wrap- 1
+    let b: u64 = 0x3E0000 wrap+ (sp << 5)
+    let kind: u64 = slice_load_u32_le(ws, b)
+    let saved_locs: u64 = slice_load_u32_le(ws, b wrap+ 4)
+    let a0: u64 = slice_load_u32_le(ws, b wrap+ 8)
+    let a1: u64 = slice_load_u32_le(ws, b wrap+ 12)
+    let a2: u64 = slice_load_u32_le(ws, b wrap+ 16)
+    let a3: u64 = slice_load_u32_le(ws, b wrap+ 20)
+    let bid: u64 = slice_load_u32_le(ws, b wrap+ 24)
+    let _sp = st_set(ws, 10, sp)
+    let _rl = st_set(ws, 4, saved_locs)
+    if kind == 1 {
+        emit_fn_epilogue(ws)
+    } else if kind == 4 {
+        // STEP epilogue: ivar++, jump back to hdr, patch exit & where exit
+        let _l0 = emit(ws, enc_ldr_x_off(9, 29, a3 << 4))
+        let _l1 = emit(ws, enc_add_imm(9, 9, 1))
+        let _l2 = emit(ws, enc_str_x_off(9, 29, a3 << 4))
+        let cl: u64 = st_get(ws, 7)
+        let _jb = emit(ws, enc_b(a0 wrap- cl))
+        let end_pc: u64 = st_get(ws, 7)
+        let _p1 = patch_branch_to(ws, a1, end_pc)
+        if a2 != 0xFFFFFFFF {
+            let _p2 = patch_branch_to(ws, a2, end_pc)
+        }
+        let _lm = label_mark(ws)
+        emit(ws, enc_movz(9, 0, 0))
+    } else if kind == 2 {
+        // IF closing: check if followed by `else`
+        if tok_eq8(ws, st_get(ws, 2), pack_u64("else"), 4) == 1 {
+            let p_end: u64 = emit(ws, enc_b(0))
+            let _ea = else_add(ws, a1, p_end)
+            let _pf = patch_branch_to(ws, a0, st_get(ws, 7))
+            let _lm = label_mark(ws)
+            let _adv = pk_adv(ws) // skip "else"
+            if tok_eq8(ws, st_get(ws, 2), pack_u64("if"), 2) == 1 {
+                let _ai = pk_adv(ws)
+                let _ce = compile_expr(ws)
+                let _p9 = emit_pop_opt(ws, 9)
+                let npf: u64 = emit(ws, enc_cbz(9, 0))
+                if pk_kind(ws) == 10 { let _lb = pk_adv(ws) }
+                let _bp = blk_push(ws, 2, st_get(ws, 4), npf, a1, 0, 0)
+            } else {
+                if pk_kind(ws) == 10 { let _lb = pk_adv(ws) }
+                let _bp = blk_push(ws, 3, st_get(ws, 4), a1, 0, 0, 0)
+            }
+        } else {
+            let end_pc: u64 = st_get(ws, 7)
+            let _pf = patch_branch_to(ws, a0, end_pc)
+            let _pe = else_patch_id(ws, a1, end_pc)
+            let _lm = label_mark(ws)
+        }
+    } else {
+        // ELSE closing (kind == 3): patch all end jumps for chain a0
+        let _pe = else_patch_id(ws, a0, st_get(ws, 7))
+        let _lm = label_mark(ws)
+        let _u = bid
+    }
+    0
+}
+
+pub fn parse_let_stmt(mut ws: Slice<u8>) -> u64 {
+    let _adv = pk_adv(ws) // skip "let"
+    if tok_eq8(ws, st_get(ws, 2), pack_u64("mut"), 3) == 1 {
+        let _m = pk_adv(ws)
+    }
+    let np: u64 = st_get(ws, 2)
+    let no: u64 = tok_off(ws, np)
+    let nl: u64 = tok_len(ws, np)
+    let _an = pk_adv(ws)
+    let is_sl_ty: u64 = skip_type_ann(ws)
+    if pk_kind(ws) == 22 { let _eq = pk_adv(ws) }
+    let _ce = compile_expr(ws)
+    let is_sl: u64 = is_sl_ty | st_get(ws, 17)
+    let slot: u64 = loc_add(ws, no, nl, is_sl)
+    if is_sl == 1 {
+        let _p1 = emit_pop_opt(ws, 9)
+        let _s1 = emit(ws, enc_str_x_off(9, 29, (slot << 4) wrap+ 8))
+    }
+    let _p0 = emit_pop_opt(ws, 9)
+    emit(ws, enc_str_x_off(9, 29, slot << 4))
+}
+
+pub fn parse_if_stmt(mut ws: Slice<u8>) -> u64 {
+    let _adv = pk_adv(ws) // skip "if"
+    let _ce = compile_expr(ws)
+    let _p9 = emit_pop_opt(ws, 9)
+    let p_false: u64 = emit(ws, enc_cbz(9, 0))
+    if pk_kind(ws) == 10 { let _lb = pk_adv(ws) }
+    let chain_id: u64 = st_get(ws, 18) wrap+ 1
+    blk_push(ws, 2, st_get(ws, 4), p_false, chain_id, 0, 0)
+}
+
+pub fn parse_step_stmt(mut ws: Slice<u8>) -> u64 {
+    let saved_locs: u64 = st_get(ws, 4)
+    let _adv = pk_adv(ws) // skip "step"
+    if pk_kind(ws) == 12 { let _lp = pk_adv(ws) }
+    let mp: u64 = st_get(ws, 2)
+    let max_n: u64 = parse_u64_src(ws, tok_off(ws, mp), tok_len(ws, mp))
+    let _am = pk_adv(ws)
+    // Reserve hidden limit slot
+    let lim_slot: u64 = loc_add(ws, 0, 0, 0)
+    let _lm = emit_load_u64(ws, 9, max_n)
+    let _sl = emit(ws, enc_str_x_off(9, 29, lim_slot << 4))
+    if pk_kind(ws) == 20 {
+        let _cm = pk_adv(ws)
+        let _ce = compile_expr(ws)
+        let _p9 = emit_pop_opt(ws, 9)
+        let _l10 = emit(ws, enc_ldr_x_off(10, 29, lim_slot << 4))
+        let _cmp = emit(ws, enc_cmp(9, 10))
+        let _cs = emit(ws, enc_csel(9, 9, 10, 3))
+        let _su = emit(ws, enc_str_x_off(9, 29, lim_slot << 4))
+    }
+    if pk_kind(ws) == 13 { let _rp = pk_adv(ws) }
+    let ip: u64 = st_get(ws, 2)
+    let iv_slot: u64 = loc_add(ws, tok_off(ws, ip), tok_len(ws, ip), 0)
+    let _ai = pk_adv(ws)
+    let _z0 = emit(ws, enc_movz(9, 0, 0))
+    let _zi = emit(ws, enc_str_x_off(9, 29, iv_slot << 4))
+    let hdr: u64 = st_get(ws, 7)
+    let _lhm = label_mark(ws)
+    let _h0 = emit(ws, enc_ldr_x_off(9, 29, iv_slot << 4))
+    let _h1 = emit(ws, enc_ldr_x_off(10, 29, lim_slot << 4))
+    let _h2 = emit(ws, enc_cmp(9, 10))
+    let p_exit: u64 = emit(ws, enc_bcond(2, 0))
+    let mut p_wexit: u64 = 0xFFFFFFFF
+    if tok_eq8(ws, st_get(ws, 2), pack_u64("where"), 5) == 1 {
+        let _aw = pk_adv(ws)
+        let _we = compile_expr(ws)
+        let _w9 = emit_pop_opt(ws, 9)
+        p_wexit = emit(ws, enc_cbz(9, 0))
+    }
+    if pk_kind(ws) == 10 { let _lb = pk_adv(ws) }
+    blk_push(ws, 4, saved_locs, hdr, p_exit, p_wexit, iv_slot)
+}
+
+pub fn parse_assign_or_expr(mut ws: Slice<u8>) -> u64 {
+    let p: u64 = st_get(ws, 2)
+    let k: u64 = tok_kind(ws, p)
+    let nxt: u64 = tok_kind(ws, p wrap+ 1)
+    if (k == 1) && (nxt == 22) {
+        let li: u64 = loc_find(ws, tok_off(ws, p), tok_len(ws, p))
+        let slot: u64 = loc_slot(ws, li)
+        let is_sl: u64 = loc_is_slice(ws, li)
+        let _a = st_set(ws, 2, p wrap+ 2)
+        let _ce = compile_expr(ws)
+        if is_sl == 1 {
+            let _p1 = emit_pop_opt(ws, 9)
+            let _s1 = emit(ws, enc_str_x_off(9, 29, (slot << 4) wrap+ 8))
+        }
+        let _p0 = emit_pop_opt(ws, 9)
+        emit(ws, enc_str_x_off(9, 29, slot << 4))
+    } else if (k == 1) && (nxt == 14) {
+        // Check if this is s[idx] = val or a bare expression s[idx] + ...
+        let mut d: u64 = 1
+        let mut q: u64 = p wrap+ 2
+        step(256) _j where (d > 0) && (tok_kind(ws, q) != 0) {
+            let qk: u64 = tok_kind(ws, q)
+            if qk == 14 { d = d wrap+ 1 }
+            else if qk == 15 { d = d wrap- 1 }
+            q = q wrap+ 1
+        }
+        if tok_kind(ws, q) == 22 {
+            let li: u64 = loc_find(ws, tok_off(ws, p), tok_len(ws, p))
+            let slot: u64 = loc_slot(ws, li)
+            let _a = st_set(ws, 2, p wrap+ 2)
+            let _ie = compile_expr(ws) // pushes idx
+            let _r = pk_adv(ws)        // skip ']'
+            let _e = pk_adv(ws)        // skip '='
+            let _ve = compile_expr(ws) // pushes val
+            let _p12 = emit_pop_opt(ws, 12)
+            let _p11 = emit_pop_opt(ws, 11)
+            let _lp = emit(ws, enc_ldr_x_off(9, 29, slot << 4))
+            let _ll = emit(ws, enc_ldr_x_off(10, 29, (slot << 4) wrap+ 8))
+            let _cm = emit(ws, enc_cmp(11, 10))
+            let pb: u64 = emit(ws, enc_bcond(2, 0))
+            let _ad = emit(ws, enc_add_reg(9, 9, 11))
+            let _st = emit(ws, 0x3900012C) // strb w12, [x9]
+            let _pf = patch_branch_to(ws, pb, st_get(ws, 7))
+            let _lm = label_mark(ws)
+            emit(ws, enc_movz(9, 0, 0))
+        } else {
+            let _ce = compile_expr(ws)
+            emit_pop_opt(ws, 9)
+        }
+    } else {
+        let _ce = compile_expr(ws)
+        if st_get(ws, 17) == 1 {
+            let _p10 = emit_pop_opt(ws, 10)
+        }
+        emit_pop_opt(ws, 9)
+    }
+}
+
+pub fn compile_program(mut ws: Slice<u8>) -> u64 {
+    // Emit 3-word _seed_start stub at code[0..2]
+    let main_fi: u64 = fn_find_or_add(ws, 0, 0)
+    let _rst = st_set(ws, 3, 0) // overwrite placeholder properly below
+    let _p0 = emit(ws, enc_bl(0))
+    let _p1 = emit(ws, enc_movz(16, 1, 0))
+    let _p2 = emit(ws, 0xD4001001)
+    let _u = main_fi
+    step(49152) _i where pk_kind(ws) != 0 {
+        let p: u64 = st_get(ws, 2)
+        let k: u64 = tok_kind(ws, p)
+        if st_get(ws, 10) == 0 {
+            if (k == 1) && (src_eq_pack16(ws, tok_off(ws, p), tok_len(ws, p), pack_u64("namespac"), pack_u64("e"), 9) == 1) {
+                let _a = pk_adv(ws)
+                let _b = pk_adv(ws)
+            } else if tok_eq8(ws, p, pack_u64("pub"), 3) == 1 {
+                let _a = pk_adv(ws)
+            } else if tok_eq8(ws, p, pack_u64("fn"), 2) == 1 {
+                let _f = parse_fn_header(ws)
+            } else {
+                let _a = pk_adv(ws)
+            }
+        } else {
+            if k == 19 {
+                let _a = pk_adv(ws)
+            } else if k == 11 {
+                let _c = handle_close_brace(ws)
+            } else if tok_eq8(ws, p, pack_u64("let"), 3) == 1 {
+                let _l = parse_let_stmt(ws)
+            } else if tok_eq8(ws, p, pack_u64("if"), 2) == 1 {
+                let _f = parse_if_stmt(ws)
+            } else if tok_eq8(ws, p, pack_u64("step"), 4) == 1 {
+                let _s = parse_step_stmt(ws)
+            } else {
+                let _e = parse_assign_or_expr(ws)
+            }
+        }
+    }
+    // Patch code[0] BL main + all bl_patches
+    let mfi: u64 = fn_find_pack8(ws, pack_u64("main"), 4)
+    if mfi == 0xFFFFFFFF {
+        let _e = st_set(ws, 12, 4)
+    } else {
+        let moff: u64 = slice_load_u32_le(ws, (0x100000 wrap+ (mfi << 5)) wrap+ 8)
+        let _pm = code_set(ws, 0, enc_bl(moff))
+    }
+    let nbl: u64 = st_get(ws, 5)
+    step(15360, nbl) bi {
+        let b: u64 = 0x120000 wrap+ (bi << 3)
+        let widx: u64 = slice_load_u32_le(ws, b)
+        let fi: u64 = slice_load_u32_le(ws, b wrap+ 4)
+        let foff: u64 = slice_load_u32_le(ws, (0x100000 wrap+ (fi << 5)) wrap+ 8)
+        let _pb = code_set(ws, widx, enc_bl(foff wrap- widx))
+    }
+    0
+}
+
+// --- FIPS 180-4 SHA-256 (0x3C0000) ---
+// K[64]: 0x3C0000, H[8]: 0x3C0100, W[64]: 0x3C0200, blk[64]: 0x3C0400, dig[32]: 0x3C0500
+pub fn sha_rotr32(x: u64, n: u64) -> u64 {
+    let v: u64 = x & 0xFFFFFFFF
+    ((v >> n) | (v << (32 wrap- n))) & 0xFFFFFFFF
+}
+
+pub fn sha_init_k_lo(mut ws: Slice<u8>) -> u64 {
+    let b: u64 = 0x3C0000
+    let _k0 = put_u32_le(ws, b wrap+ 0, 0x428A2F98)
+    let _k1 = put_u32_le(ws, b wrap+ 4, 0x71374491)
+    let _k2 = put_u32_le(ws, b wrap+ 8, 0xB5C0FBCF)
+    let _k3 = put_u32_le(ws, b wrap+ 12, 0xE9B5DBA5)
+    let _k4 = put_u32_le(ws, b wrap+ 16, 0x3956C25B)
+    let _k5 = put_u32_le(ws, b wrap+ 20, 0x59F111F1)
+    let _k6 = put_u32_le(ws, b wrap+ 24, 0x923F82A4)
+    let _k7 = put_u32_le(ws, b wrap+ 28, 0xAB1C5ED5)
+    let _k8 = put_u32_le(ws, b wrap+ 32, 0xD807AA98)
+    let _k9 = put_u32_le(ws, b wrap+ 36, 0x12835B01)
+    let _k10 = put_u32_le(ws, b wrap+ 40, 0x243185BE)
+    let _k11 = put_u32_le(ws, b wrap+ 44, 0x550C7DC3)
+    let _k12 = put_u32_le(ws, b wrap+ 48, 0x72BE5D74)
+    let _k13 = put_u32_le(ws, b wrap+ 52, 0x80DEB1FE)
+    let _k14 = put_u32_le(ws, b wrap+ 56, 0x9BDC06A7)
+    let _k15 = put_u32_le(ws, b wrap+ 60, 0xC19BF174)
+    let _k16 = put_u32_le(ws, b wrap+ 64, 0xE49B69C1)
+    let _k17 = put_u32_le(ws, b wrap+ 68, 0xEFBE4786)
+    let _k18 = put_u32_le(ws, b wrap+ 72, 0x0FC19DC6)
+    let _k19 = put_u32_le(ws, b wrap+ 76, 0x240CA1CC)
+    let _k20 = put_u32_le(ws, b wrap+ 80, 0x2DE92C6F)
+    let _k21 = put_u32_le(ws, b wrap+ 84, 0x4A7484AA)
+    let _k22 = put_u32_le(ws, b wrap+ 88, 0x5CB0A9DC)
+    let _k23 = put_u32_le(ws, b wrap+ 92, 0x76F988DA)
+    let _k24 = put_u32_le(ws, b wrap+ 96, 0x983E5152)
+    let _k25 = put_u32_le(ws, b wrap+ 100, 0xA831C66D)
+    let _k26 = put_u32_le(ws, b wrap+ 104, 0xB00327C8)
+    let _k27 = put_u32_le(ws, b wrap+ 108, 0xBF597FC7)
+    let _k28 = put_u32_le(ws, b wrap+ 112, 0xC6E00BF3)
+    let _k29 = put_u32_le(ws, b wrap+ 116, 0xD5A79147)
+    let _k30 = put_u32_le(ws, b wrap+ 120, 0x06CA6351)
+    let _k31 = put_u32_le(ws, b wrap+ 124, 0x14292967)
+    0
+}
+
+pub fn sha_init_k_hi(mut ws: Slice<u8>) -> u64 {
+    let b: u64 = 0x3C0000
+    let _k32 = put_u32_le(ws, b wrap+ 128, 0x27B70A85)
+    let _k33 = put_u32_le(ws, b wrap+ 132, 0x2E1B2138)
+    let _k34 = put_u32_le(ws, b wrap+ 136, 0x4D2C6DFC)
+    let _k35 = put_u32_le(ws, b wrap+ 140, 0x53380D13)
+    let _k36 = put_u32_le(ws, b wrap+ 144, 0x650A7354)
+    let _k37 = put_u32_le(ws, b wrap+ 148, 0x766A0ABB)
+    let _k38 = put_u32_le(ws, b wrap+ 152, 0x81C2C92E)
+    let _k39 = put_u32_le(ws, b wrap+ 156, 0x92722C85)
+    let _k40 = put_u32_le(ws, b wrap+ 160, 0xA2BFE8A1)
+    let _k41 = put_u32_le(ws, b wrap+ 164, 0xA81A664B)
+    let _k42 = put_u32_le(ws, b wrap+ 168, 0xC24B8B70)
+    let _k43 = put_u32_le(ws, b wrap+ 172, 0xC76C51A3)
+    let _k44 = put_u32_le(ws, b wrap+ 176, 0xD192E819)
+    let _k45 = put_u32_le(ws, b wrap+ 180, 0xD6990624)
+    let _k46 = put_u32_le(ws, b wrap+ 184, 0xF40E3585)
+    let _k47 = put_u32_le(ws, b wrap+ 188, 0x106AA070)
+    let _k48 = put_u32_le(ws, b wrap+ 192, 0x19A4C116)
+    let _k49 = put_u32_le(ws, b wrap+ 196, 0x1E376C08)
+    let _k50 = put_u32_le(ws, b wrap+ 200, 0x2748774C)
+    let _k51 = put_u32_le(ws, b wrap+ 204, 0x34B0BCB5)
+    let _k52 = put_u32_le(ws, b wrap+ 208, 0x391C0CB3)
+    let _k53 = put_u32_le(ws, b wrap+ 212, 0x4ED8AA4A)
+    let _k54 = put_u32_le(ws, b wrap+ 216, 0x5B9CCA4F)
+    let _k55 = put_u32_le(ws, b wrap+ 220, 0x682E6FF3)
+    let _k56 = put_u32_le(ws, b wrap+ 224, 0x748F82EE)
+    let _k57 = put_u32_le(ws, b wrap+ 228, 0x78A5636F)
+    let _k58 = put_u32_le(ws, b wrap+ 232, 0x84C87814)
+    let _k59 = put_u32_le(ws, b wrap+ 236, 0x8CC70208)
+    let _k60 = put_u32_le(ws, b wrap+ 240, 0x90BEFFFA)
+    let _k61 = put_u32_le(ws, b wrap+ 244, 0xA4506CEB)
+    let _k62 = put_u32_le(ws, b wrap+ 248, 0xBEF9A3F7)
+    put_u32_le(ws, b wrap+ 252, 0xC67178F2)
+}
+
+pub fn sha_init_k(mut ws: Slice<u8>) -> u64 {
+    let _a = sha_init_k_lo(ws)
+    sha_init_k_hi(ws)
+}
+
+pub fn sha_compress(mut ws: Slice<u8>) -> u64 {
+    step(16) i {
+        let p: u64 = 0x3C0400 wrap+ (i << 2)
+        let wv: u64 = (ws[p] << 24) | (ws[p wrap+ 1] << 16) | (ws[p wrap+ 2] << 8) | ws[p wrap+ 3]
+        let _w = put_u32_le(ws, 0x3C0200 wrap+ (i << 2), wv)
+    }
+    step(48) j {
+        let i: u64 = j wrap+ 16
+        let w15: u64 = slice_load_u32_le(ws, 0x3C0200 wrap+ ((i wrap- 15) << 2))
+        let w2: u64 = slice_load_u32_le(ws, 0x3C0200 wrap+ ((i wrap- 2) << 2))
+        let s0: u64 = sha_rotr32(w15, 7) ^ sha_rotr32(w15, 18) ^ (w15 >> 3)
+        let s1: u64 = sha_rotr32(w2, 17) ^ sha_rotr32(w2, 19) ^ (w2 >> 10)
+        let w16: u64 = slice_load_u32_le(ws, 0x3C0200 wrap+ ((i wrap- 16) << 2))
+        let w7: u64 = slice_load_u32_le(ws, 0x3C0200 wrap+ ((i wrap- 7) << 2))
+        let nv: u64 = (((w16 wrap+ s0) wrap+ w7) wrap+ s1) & 0xFFFFFFFF
+        let _w = put_u32_le(ws, 0x3C0200 wrap+ (i << 2), nv)
+    }
+    let mut a: u64 = slice_load_u32_le(ws, 0x3C0100)
+    let mut b: u64 = slice_load_u32_le(ws, 0x3C0104)
+    let mut c: u64 = slice_load_u32_le(ws, 0x3C0108)
+    let mut d: u64 = slice_load_u32_le(ws, 0x3C010C)
+    let mut e: u64 = slice_load_u32_le(ws, 0x3C0110)
+    let mut f: u64 = slice_load_u32_le(ws, 0x3C0114)
+    let mut g: u64 = slice_load_u32_le(ws, 0x3C0118)
+    let mut h: u64 = slice_load_u32_le(ws, 0x3C011C)
+    step(64) i {
+        let s1: u64 = sha_rotr32(e, 6) ^ sha_rotr32(e, 11) ^ sha_rotr32(e, 25)
+        let ch: u64 = (e & f) ^ ((e ^ 0xFFFFFFFF) & g)
+        let ki: u64 = slice_load_u32_le(ws, 0x3C0000 wrap+ (i << 2))
+        let wi: u64 = slice_load_u32_le(ws, 0x3C0200 wrap+ (i << 2))
+        let t1: u64 = ((((h wrap+ s1) wrap+ ch) wrap+ ki) wrap+ wi) & 0xFFFFFFFF
+        let s0: u64 = sha_rotr32(a, 2) ^ sha_rotr32(a, 13) ^ sha_rotr32(a, 22)
+        let maj: u64 = (a & b) ^ (a & c) ^ (b & c)
+        let t2: u64 = (s0 wrap+ maj) & 0xFFFFFFFF
+        h = g
+        g = f
+        f = e
+        e = (d wrap+ t1) & 0xFFFFFFFF
+        d = c
+        c = b
+        b = a
+        a = (t1 wrap+ t2) & 0xFFFFFFFF
+    }
+    let _h0 = put_u32_le(ws, 0x3C0100, (slice_load_u32_le(ws, 0x3C0100) wrap+ a) & 0xFFFFFFFF)
+    let _h1 = put_u32_le(ws, 0x3C0104, (slice_load_u32_le(ws, 0x3C0104) wrap+ b) & 0xFFFFFFFF)
+    let _h2 = put_u32_le(ws, 0x3C0108, (slice_load_u32_le(ws, 0x3C0108) wrap+ c) & 0xFFFFFFFF)
+    let _h3 = put_u32_le(ws, 0x3C010C, (slice_load_u32_le(ws, 0x3C010C) wrap+ d) & 0xFFFFFFFF)
+    let _h4 = put_u32_le(ws, 0x3C0110, (slice_load_u32_le(ws, 0x3C0110) wrap+ e) & 0xFFFFFFFF)
+    let _h5 = put_u32_le(ws, 0x3C0114, (slice_load_u32_le(ws, 0x3C0114) wrap+ f) & 0xFFFFFFFF)
+    let _h6 = put_u32_le(ws, 0x3C0118, (slice_load_u32_le(ws, 0x3C0118) wrap+ g) & 0xFFFFFFFF)
+    put_u32_le(ws, 0x3C011C, (slice_load_u32_le(ws, 0x3C011C) wrap+ h) & 0xFFFFFFFF)
+}
+
+pub fn sha256_ws(mut ws: Slice<u8>, src_base: u64, msg_len: u64, out_off: u64) -> u64 {
+    let _h0 = put_u32_le(ws, 0x3C0100, 0x6A09E667)
+    let _h1 = put_u32_le(ws, 0x3C0104, 0xBB67AE85)
+    let _h2 = put_u32_le(ws, 0x3C0108, 0x3C6EF372)
+    let _h3 = put_u32_le(ws, 0x3C010C, 0xA54FF53A)
+    let _h4 = put_u32_le(ws, 0x3C0110, 0x510E527F)
+    let _h5 = put_u32_le(ws, 0x3C0114, 0x9B05688C)
+    let _h6 = put_u32_le(ws, 0x3C0118, 0x1F83D9AB)
+    let _h7 = put_u32_le(ws, 0x3C011C, 0x5BE0CD19)
+    let nblks: u64 = ((msg_len wrap+ 9) wrap+ 63) >> 6
+    let last_blk: u64 = nblks wrap- 1
+    let bit_len: u64 = msg_len << 3
+    step(16385, nblks) bi {
+        let blk_start: u64 = bi << 6
+        step(64) j {
+            let mp: u64 = blk_start wrap+ j
+            let mut bv: u64 = 0
+            if mp < msg_len {
+                bv = ws[src_base wrap+ mp]
+            } else if mp == msg_len {
+                bv = 0x80
+            }
+            ws[0x3C0400 wrap+ j] = bv
+        }
+        if bi == last_blk {
+            let _lb = put_u64_be(ws, 0x3C0438, bit_len)
+        }
+        let _c = sha_compress(ws)
+    }
+    step(8) i {
+        let hv: u64 = slice_load_u32_le(ws, 0x3C0100 wrap+ (i << 2))
+        let _w = put_u32_be(ws, out_off wrap+ (i << 2), hv)
+    }
+    0
+}
+
+// --- Mach-O 64-bit signed ARM64 MH_EXECUTE emitter (13 load commands) ---
+pub fn emit_macho_seg_01(mut ws: Slice<u8>, entry_off: u64, code_bytes: u64, text_seg_sz: u64) -> u64 {
+    // 0. __PAGEZERO (72 B)
+    let _a = out_u32_le(ws, 0x19)
+    let _b = out_u32_le(ws, 72)
+    let o0: u64 = st_get(ws, 8)
+    let _z0 = out_zeros(ws, 16)
+    let _n0 = out_pack8(ws, o0, pack_u64("__PAGEZE"), 8)
+    let _n1 = out_pack8(ws, o0 wrap+ 8, pack_u64("RO"), 2)
+    let _c = out_u64_le(ws, 0)
+    let _d = out_u64_le(ws, 0x100000000)
+    let _e = out_u64_le(ws, 0)
+    let _f = out_u64_le(ws, 0)
+    let _g = out_zeros(ws, 16)
+    // 1. __TEXT + __text (152 B)
+    let _h = out_u32_le(ws, 0x19)
+    let _i = out_u32_le(ws, 152)
+    let o1: u64 = st_get(ws, 8)
+    let _z1 = out_zeros(ws, 16)
+    let _nt = out_pack8(ws, o1, pack_u64("__TEXT"), 6)
+    let _j = out_u64_le(ws, 0x100000000)
+    let _k = out_u64_le(ws, text_seg_sz)
+    let _l = out_u64_le(ws, 0)
+    let _m = out_u64_le(ws, text_seg_sz)
+    let _n = out_u32_le(ws, 5)
+    let _o = out_u32_le(ws, 5)
+    let _p = out_u32_le(ws, 1)
+    let _q = out_u32_le(ws, 0)
+    let os1: u64 = st_get(ws, 8)
+    let _zs1 = out_zeros(ws, 32)
+    let _sn1 = out_pack8(ws, os1, pack_u64("__text"), 6)
+    let _sn2 = out_pack8(ws, os1 wrap+ 16, pack_u64("__TEXT"), 6)
+    let _r = out_u64_le(ws, 0x100000000 wrap+ entry_off)
+    let _s = out_u64_le(ws, code_bytes)
+    let _t = out_u32_le(ws, entry_off)
+    let _u = out_u32_le(ws, 2)
+    let _v = out_u32_le(ws, 0)
+    let _w = out_u32_le(ws, 0)
+    let _x = out_u32_le(ws, 0x80000400)
+    out_zeros(ws, 12)
+}
+
+pub fn emit_macho_seg_23(mut ws: Slice<u8>, text_seg_sz: u64, le_filesz: u64, le_vmsz: u64) -> u64 {
+    let ws_sz: u64 = 4194304
+    // 2. __DATA + __bss (152 B, 4 MiB S_ZEROFILL)
+    let _aa = out_u32_le(ws, 0x19)
+    let _ab = out_u32_le(ws, 152)
+    let o2: u64 = st_get(ws, 8)
+    let _z3 = out_zeros(ws, 16)
+    let _nd = out_pack8(ws, o2, pack_u64("__DATA"), 6)
+    let _ac = out_u64_le(ws, 0x100000000 wrap+ text_seg_sz)
+    let _ad = out_u64_le(ws, ws_sz)
+    let _ae = out_u64_le(ws, text_seg_sz)
+    let _af = out_u64_le(ws, 0)
+    let _ag = out_u32_le(ws, 3)
+    let _ah = out_u32_le(ws, 3)
+    let _ai = out_u32_le(ws, 1)
+    let _aj = out_u32_le(ws, 0)
+    let os2: u64 = st_get(ws, 8)
+    let _zs2 = out_zeros(ws, 32)
+    let _sb1 = out_pack8(ws, os2, pack_u64("__bss"), 5)
+    let _sb2 = out_pack8(ws, os2 wrap+ 16, pack_u64("__DATA"), 6)
+    let _ak = out_u64_le(ws, 0x100000000 wrap+ text_seg_sz)
+    let _al = out_u64_le(ws, ws_sz)
+    let _am = out_u32_le(ws, 0)
+    let _an = out_u32_le(ws, 4)
+    let _ao = out_u32_le(ws, 0)
+    let _ap = out_u32_le(ws, 0)
+    let _aq = out_u32_le(ws, 1)
+    let _z4 = out_zeros(ws, 12)
+    // 3. __LINKEDIT (72 B)
+    let _ba = out_u32_le(ws, 0x19)
+    let _bb = out_u32_le(ws, 72)
+    let o3: u64 = st_get(ws, 8)
+    let _z5 = out_zeros(ws, 16)
+    let _nl0 = out_pack8(ws, o3, pack_u64("__LINKED"), 8)
+    let _nl1 = out_pack8(ws, o3 wrap+ 8, pack_u64("IT"), 2)
+    let _bc = out_u64_le(ws, (0x100000000 wrap+ text_seg_sz) wrap+ ws_sz)
+    let _bd = out_u64_le(ws, le_vmsz)
+    let _be = out_u64_le(ws, text_seg_sz)
+    let _bf = out_u64_le(ws, le_filesz)
+    let _bg = out_u32_le(ws, 1)
+    let _bh = out_u32_le(ws, 1)
+    let _bi = out_u32_le(ws, 0)
+    out_u32_le(ws, 0)
+}
+
+pub fn emit_macho_segments(
+    mut ws: Slice<u8>,
+    entry_off: u64,
+    code_bytes: u64,
+    text_seg_sz: u64,
+    le_filesz: u64,
+    le_vmsz: u64,
+) -> u64 {
+    let _s0 = emit_macho_seg_01(ws, entry_off, code_bytes, text_seg_sz)
+    emit_macho_seg_23(ws, text_seg_sz, le_filesz, le_vmsz)
+}
+
+pub fn emit_macho_cmds_a(mut ws: Slice<u8>, symoff: u64, stroff: u64) -> u64 {
+    // 4. LC_DYLD_INFO_ONLY (48 B)
+    let _a = out_u32_le(ws, 0x80000022)
+    let _b = out_u32_le(ws, 48)
+    let _z0 = out_zeros(ws, 40)
+    // 5. LC_SYMTAB (24 B)
+    let _c = out_u32_le(ws, 0x02)
+    let _d = out_u32_le(ws, 24)
+    let _e = out_u32_le(ws, symoff)
+    let _f = out_u32_le(ws, 1)
+    let _g = out_u32_le(ws, stroff)
+    let _h = out_u32_le(ws, 8)
+    // 6. LC_DYSYMTAB (80 B)
+    let _i = out_u32_le(ws, 0x0B)
+    let _j = out_u32_le(ws, 80)
+    let _z1 = out_zeros(ws, 12)
+    let _k = out_u32_le(ws, 1)
+    let _l = out_u32_le(ws, 1)
+    let _z2 = out_zeros(ws, 52)
+    // 7. LC_LOAD_DYLINKER (32 B)
+    let _m = out_u32_le(ws, 0x0E)
+    let _n = out_u32_le(ws, 32)
+    let _o = out_u32_le(ws, 12)
+    let od: u64 = st_get(ws, 8)
+    let _z3 = out_zeros(ws, 20)
+    let _d0 = out_pack8(ws, od, pack_u64("/usr/lib"), 8)
+    out_pack8(ws, od wrap+ 8, pack_u64("/dyld"), 5)
+}
+
+pub fn emit_macho_cmds_b(mut ws: Slice<u8>, entry_off: u64, sig_off: u64, sig_sz: u64) -> u64 {
+    // 8. LC_UUID (24 B)
+    let _p = out_u32_le(ws, 0x1B)
+    let _q = out_u32_le(ws, 24)
+    let ou: u64 = st_get(ws, 8)
+    let _z4 = out_zeros(ws, 16)
+    let _su = sha256_ws(ws, 0x140000, st_get(ws, 7) << 2, 0x3C0500)
+    step(16) ui {
+        ws[(0x240000 wrap+ ou) wrap+ ui] = ws[0x3C0500 wrap+ ui]
+    }
+    ws[(0x240000 wrap+ ou) wrap+ 6] = (ws[(0x240000 wrap+ ou) wrap+ 6] & 0x0F) | 0x40
+    ws[(0x240000 wrap+ ou) wrap+ 8] = (ws[(0x240000 wrap+ ou) wrap+ 8] & 0x3F) | 0x80
+    // 9. LC_BUILD_VERSION (24 B)
+    let _r = out_u32_le(ws, 0x32)
+    let _s = out_u32_le(ws, 24)
+    let _t = out_u32_le(ws, 1)
+    let _u = out_u32_le(ws, 0x000E0000)
+    let _v = out_u32_le(ws, 0x000E0000)
+    let _w = out_u32_le(ws, 0)
+    // 10. LC_MAIN (24 B)
+    let _x = out_u32_le(ws, 0x80000028)
+    let _y = out_u32_le(ws, 24)
+    let _aa = out_u64_le(ws, entry_off)
+    let _ab = out_u64_le(ws, 0)
+    // 11. LC_LOAD_DYLIB (56 B)
+    let _ac = out_u32_le(ws, 0x0C)
+    let _ad = out_u32_le(ws, 56)
+    let _ae = out_u32_le(ws, 24)
+    let _af = out_u32_le(ws, 2)
+    let _ag = out_u32_le(ws, 0x054F2803)
+    let _ah = out_u32_le(ws, 0x00010000)
+    let ol: u64 = st_get(ws, 8)
+    let _z5 = out_zeros(ws, 32)
+    let _l0 = out_pack8(ws, ol, pack_u64("/usr/lib"), 8)
+    let _l1 = out_pack8(ws, ol wrap+ 8, pack_u64("/libSyst"), 8)
+    let _l2 = out_pack8(ws, ol wrap+ 16, pack_u64("em.B.dyl"), 8)
+    let _l3 = out_pack8(ws, ol wrap+ 24, pack_u64("ib"), 2)
+    // 12. LC_CODE_SIGNATURE (16 B)
+    let _ai = out_u32_le(ws, 0x1D)
+    let _aj = out_u32_le(ws, 16)
+    let _ak = out_u32_le(ws, sig_off)
+    out_u32_le(ws, sig_sz)
+}
+
+pub fn emit_macho_cmds(
+    mut ws: Slice<u8>,
+    entry_off: u64,
+    symoff: u64,
+    stroff: u64,
+    sig_off: u64,
+    sig_sz: u64,
+) -> u64 {
+    let _a = emit_macho_cmds_a(ws, symoff, stroff)
+    emit_macho_cmds_b(ws, entry_off, sig_off, sig_sz)
+}
+
+pub fn emit_macho_cs(
+    mut ws: Slice<u8>,
+    sig_off: u64,
+    sig_sz: u64,
+    cd_len: u64,
+    nslots: u64,
+    text_seg_sz: u64,
+) -> u64 {
+    let _ps = st_set(ws, 8, sig_off)
+    let _b0 = out_u32_be(ws, 0xFADE0CC0)
+    let _b1 = out_u32_be(ws, sig_sz)
+    let _b2 = out_u32_be(ws, 1)
+    let _b3 = out_u32_be(ws, 0)
+    let _b4 = out_u32_be(ws, 20)
+    let _c0 = out_u32_be(ws, 0xFADE0C02)
+    let _c1 = out_u32_be(ws, cd_len)
+    let _c2 = out_u32_be(ws, 0x00020400)
+    let _c3 = out_u32_be(ws, 0x00020002)
+    let _c4 = out_u32_be(ws, 98)
+    let _c5 = out_u32_be(ws, 88)
+    let _c6 = out_u32_be(ws, 0)
+    let _c7 = out_u32_be(ws, nslots)
+    let _c8 = out_u32_be(ws, sig_off)
+    let _c9 = out_u32_be(ws, 0x2002000C)
+    let _ca = out_u32_be(ws, 0)
+    let _cb = out_u32_be(ws, 0)
+    let _cc = out_u32_be(ws, 0)
+    let _cd = out_u32_be(ws, 0)
+    let _ce = out_u64_be(ws, 0)
+    let _cf = out_u64_be(ws, 0)
+    let _cg = out_u64_be(ws, text_seg_sz)
+    let _ch = out_u64_be(ws, 1)
+    let oid: u64 = st_get(ws, 8)
+    let _id0 = out_pack8(ws, oid, pack_u64("seed_exe"), 8)
+    let _id1 = out_pack8(ws, oid wrap+ 8, pack_u64("c"), 1)
+    let _id2 = put_u32_le(ws, 0x240000 wrap+ (oid wrap+ 9), 0)
+    let hash_base: u64 = oid wrap+ 10
+    step(512, nslots) pg {
+        let start: u64 = pg << 12
+        let rem: u64 = sig_off wrap- start
+        let plen: u64 = select(rem < 4096, rem, 4096)
+        let _hs = sha256_ws(ws, 0x240000 wrap+ start, plen, 0x3C0500)
+        let dst: u64 = (0x240000 wrap+ hash_base) wrap+ (pg << 5)
+        step(32) j {
+            ws[dst wrap+ j] = ws[0x3C0500 wrap+ j]
+        }
+    }
+    0
+}
+
+pub fn emit_macho(mut ws: Slice<u8>) -> u64 {
+    let cl: u64 = st_get(ws, 7)
+    let code_bytes: u64 = cl << 2
+    let sizeofcmds: u64 = 776
+    let entry_off: u64 = 816
+    let text_end: u64 = entry_off wrap+ code_bytes
+    let text_seg_sz: u64 = (text_end wrap+ 16383) & (0xFFFFFFFFFFFFC000)
+    let symoff: u64 = text_seg_sz
+    let stroff: u64 = symoff wrap+ 16
+    let sig_off: u64 = (stroff wrap+ 8 wrap+ 15) & (0xFFFFFFFFFFFFFFF0)
+    let nslots: u64 = (sig_off wrap+ 4095) >> 12
+    let cd_len: u64 = 98 wrap+ (nslots << 5)
+    let sig_sz: u64 = 20 wrap+ cd_len
+    let le_filesz: u64 = (sig_off wrap- text_seg_sz) wrap+ sig_sz
+    let le_vmsz: u64 = (le_filesz wrap+ 16383) & (0xFFFFFFFFFFFFC000)
+    let total: u64 = sig_off wrap+ sig_sz
+    if total > 1572864 {
+        let _e = st_set(ws, 12, 10)
+        0
+    } else {
+        // Patch ws ADRP placeholders to __DATA/__bss VA
+        let data_va: u64 = 0x100000000 wrap+ text_seg_sz
+        let nws: u64 = st_get(ws, 6)
+        step(2048, nws) wi {
+            let widx: u64 = slice_load_u32_le(ws, 0x13E000 wrap+ (wi << 2))
+            let inst_va: u64 = (0x100000000 wrap+ entry_off) wrap+ (widx << 2)
+            let pd: u64 = (data_va >> 12) wrap- (inst_va >> 12)
+            let _pw = code_set(ws, widx, enc_adrp(9, pd))
+        }
+        let _rst = st_set(ws, 8, 0)
+        // mach_header_64
+        let _h0 = out_u32_le(ws, 0xFEEDFACF)
+        let _h1 = out_u32_le(ws, 0x0100000C)
+        let _h2 = out_u32_le(ws, 0)
+        let _h3 = out_u32_le(ws, 2)
+        let _h4 = out_u32_le(ws, 13)
+        let _h5 = out_u32_le(ws, sizeofcmds)
+        let _h6 = out_u32_le(ws, 0x00200085)
+        let _h7 = out_u32_le(ws, 0)
+        let _seg = emit_macho_segments(ws, entry_off, code_bytes, text_seg_sz, le_filesz, le_vmsz)
+        let _cmd = emit_macho_cmds(ws, entry_off, symoff, stroff, sig_off, sig_sz)
+        // Zero pad to entry_off and write machine code
+        let pad0: u64 = entry_off wrap- st_get(ws, 8)
+        let _z0 = out_zeros(ws, pad0)
+        step(262144, cl) ci {
+            let _w = out_u32_le(ws, code_get(ws, ci))
+        }
+        // Zero pad to symoff (in chunks <= 16384)
+        let _p = st_set(ws, 8, symoff)
+        // Symbol "_main" + strtab
+        let _s0 = out_u32_le(ws, 1)
+        let _s1 = out_u32_le(ws, 0x010F)
+        let _s2 = out_u64_le(ws, 0x100000000 wrap+ entry_off)
+        let _st0 = out_pack8(ws, stroff wrap+ 1, pack_u64("_main"), 5)
+        let _cs = emit_macho_cs(ws, sig_off, sig_sz, cd_len, nslots, text_seg_sz)
+        let _st = st_set(ws, 8, total)
+        total
+    }
+}
+
+pub fn main() needs [HostIO] -> u64 {
+    let mut ws: Slice<u8> = host_workspace()
+    let _sk = sha_init_k(ws)
+    // Read stdin loop into 0x000000..0x040000
+    let mut src_len: u64 = 0
+    let mut eof: u64 = 0
+    step(1024) _i where (eof == 0) && (src_len < 262144) {
+        let avail: u64 = 262144 wrap- src_len
+        let want: u64 = select(avail < 16384, avail, 16384)
+        let nr: u64 = host_stdin_read(subslice(ws, src_len, want))
+        if nr == 0 {
+            eof = 1
+        } else {
+            src_len = src_len wrap+ nr
+        }
+    }
+    let _sl = st_set(ws, 0, src_len)
+    let _lx = lex_all(ws)
+    let _cp = compile_program(ws)
+    if st_get(ws, 12) != 0 {
+        st_get(ws, 12)
+    } else {
+        let total: u64 = emit_macho(ws)
+        if st_get(ws, 12) != 0 {
+            st_get(ws, 12)
+        } else {
+            let mut sent: u64 = 0
+            let mut werr: u64 = 0
+            step(1024) _j where (sent < total) && (werr == 0) {
+                let rem: u64 = total wrap- sent
+                let want: u64 = select(rem < 16384, rem, 16384)
+                let nw: u64 = host_stdout_write(subslice(ws, 0x240000 wrap+ sent, want))
+                if nw == 0 {
+                    werr = 1
+                } else {
+                    sent = sent wrap+ nw
+                }
+            }
+            werr
+        }
+    }
+}
