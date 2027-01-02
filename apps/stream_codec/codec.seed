@@ -1,6 +1,6 @@
 namespace stream_codec
 
-provide "../../selfhost/sdag_codec.seed"
+provide "../sdag_decoder_seed/sdag_codec.seed"
 
 // Lossless dual-mode byte-stream codec ("SDZ1" = 0x315A4453 LE).
 // Header (16 bytes): [0..4) magic, [4..8) mode (0=raw, 1=RLE), [8..12) orig_len, [12..16) crc32.

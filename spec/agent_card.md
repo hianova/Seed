@@ -1,4 +1,4 @@
-# Seed v6.0.0 Agent Card (Core Profile — Skill+CLI)
+# Seed v7.0.0 Agent Card (Core Profile — Skill+CLI)
 
 > Fixed Core prefix (22 kw, canonical form). Truth: 3-fiber `SDAG`; `.seed` is a reversible lens.
 > Specialized algebraic/physics extensions: see `spec/agent_card_math.md`.
@@ -30,9 +30,9 @@
 - Value structs `S{f:e}`, exhaustive `match`, `test`/`property` blocks, scoped `provide cap=e{...}`.
 
 ## 5. Essential CLI (`seed <cmd>`, Skill+CLI)
-1. `catalog --compact` | `fmt [-o|--check]` | `fix --safe -o` | `check --agent [--strict-bounds --bounds-report]` | `test|run [--arm64]` | `prove [--strict]` | `thermo [--prove]` | `holo [--stratify-out]`
-2. `build [-o out.h --with-pod --ring0-strict --native-arm64 --egraph --lib out.a]` | `emit-arm64 [--exec --ring-vec] -o` | `emit-r1cs [--fn <n>] [--verify-smt] [-o out.r1cs]` | `audit-bin --arm64|--wasm|--gpu [--pure-gpr|--ring-vec|--branchless|--fn|--strict]`
-3. `verify-tv [--arm64 --strict]` | `opt --egraph [--verify-smt]` | `emit-lean|wasm|pod` | `cegar|evidence|causal|rev|project|basis` | `mdl [--scan --strict]` | `audit-lean --strict` | `lens to-sdag|to-seed` | `selfhost/seedc.seed`
+1. `catalog --compact` | `fmt [-o|--check]` | `fix --safe -o` | `check --agent [--strict-bounds --bounds-report]` | `discover (--trace|--seed --fn --bits) [--lean-out|--seed-out]` | `test|run [--arm64]` | `prove [--strict]` | `thermo|holo`
+2. `build [-o out.h --with-pod --ring0-strict --native-arm64 --egraph --lib out.a]` | `emit-arm64 [--exec --ring-vec] -o` | `emit-r1cs [--fn <n>] [--field z64|bn254] [--format text|iden3] [--verify-smt] [-o] [--witness --wtns-out]` | `audit-bin --arm64|--wasm|--gpu [--strict]`
+3. `verify-tv [--arm64 --strict]` | `opt --egraph [--verify-smt]` | `emit-lean|wasm|pod` | `cegar|evidence|causal|rev|project|basis` | `mdl [--scan --strict]` | `audit-lean --strict` | `lens to-sdag|to-seed`
 
 ## 6. Diagnostic Codes (`CODE subj:line msg | fix: ...`)
 - `E0101` `/` div | `E0102` NULL/heap | `E0103` float | `E0104` banned kw | `E0105` syntax

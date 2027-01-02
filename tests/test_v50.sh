@@ -7,7 +7,7 @@ SEED="${SEED_BIN:-./build/seed}"
 mkdir -p build
 
 echo "=== [1/7] Zero External Nature Coupling & Consolidation ==="
-if grep -rn '\.\./nature' Makefile compiler/ tests/ selfhost/ spec/; then
+if grep -rn '\.\./nature' Makefile compiler/ tests/ spec/; then
   echo "FAIL: found lingering external nature references"
   exit 1
 fi

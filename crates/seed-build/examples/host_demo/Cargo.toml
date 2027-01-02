@@ -1,0 +1,8 @@
+[package]
+name = "host_demo"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[build-dependencies]
+seed-build = { path = "../.." }

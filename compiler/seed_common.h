@@ -394,6 +394,19 @@ typedef struct {
 static inline uint32_t seed_u32_add(uint32_t a, uint32_t b) { return a + b; }
 static inline uint64_t seed_u64_add(uint64_t a, uint64_t b) { return a + b; }
 
+/* Shared 4x64-bit LE unsigned subtraction (used by R1CS BN254 & synth Q96) */
+static inline void seed_u256_sub_le(const uint64_t a[4], const uint64_t b[4], uint64_t out[4]) {
+    uint64_t borrow = UINT64_C(0);
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        uint64_t d0 = a[i] - b[i];
+        uint64_t br0 = (a[i] < b[i]) ? UINT64_C(1) : UINT64_C(0);
+        uint64_t d1 = d0 - borrow;
+        uint64_t br1 = (d0 < borrow) ? UINT64_C(1) : UINT64_C(0);
+        out[i] = d1;
+        borrow = br0 | br1;
+    }
+}
+
 static inline size_t seed_strlen(const char *s) {
     size_t n = 0U;
     if (!s) {
@@ -891,6 +904,15 @@ size_t seed_emit_wasm_ex(const seed_unit_t *u, uint8_t *out, size_t cap, uint32_
 bool seed_emit_r1cs(const seed_unit_t *u, const char *fn_name, seed_buf_t *out,
                     uint32_t *out_vars, uint32_t *out_cons);
 int seed_r1cs_verify_equiv(const seed_unit_t *u, const char *fn_name, seed_buf_t *report);
+
+/* v7.0 Frontier 1 (Discovery Engine) & Frontier 3 (BN254 iden3 R1CS/WTNS) */
+int seed_discover_cli_main(uint32_t argc, char **argv);
+bool seed_emit_r1cs_bn254_iden3(const seed_unit_t *u, const char *fn_name, seed_buf_t *out,
+                                uint32_t *out_vars, uint32_t *out_cons);
+bool seed_emit_wtns_bn254_iden3(const seed_unit_t *u, const char *fn_name,
+                                const uint64_t *args, uint32_t argc, seed_buf_t *out,
+                                uint64_t *out_ret);
+int seed_r1cs_verify_bn254_equiv(const seed_unit_t *u, const char *fn_name, seed_buf_t *report);
 
 int seed_mdl_cli_main(uint32_t argc, char **argv);
 int seed_audit_lean_cli_main(uint32_t argc, char **argv);

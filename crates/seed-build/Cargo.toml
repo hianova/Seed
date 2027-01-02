@@ -1,0 +1,7 @@
+[package]
+name = "seed-build"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency Rust build-time bridge for Seed proof-carrying kernels (NativeArm64 and C17Ring0 backends)"
+readme = "README.md"

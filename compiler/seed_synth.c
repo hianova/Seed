@@ -117,15 +117,7 @@ static syn_u256_t su_add(syn_u256_t a, syn_u256_t b) {
 
 static syn_u256_t su_sub(syn_u256_t a, syn_u256_t b) {
     syn_u256_t r;
-    uint64_t borrow = UINT64_C(0);
-    for (uint32_t i = 0U; i < 4U; ++i) {
-        uint64_t d0 = a.w[i] - b.w[i];
-        uint64_t br0 = (a.w[i] < b.w[i]) ? UINT64_C(1) : UINT64_C(0);
-        uint64_t d1 = d0 - borrow;
-        uint64_t br1 = (d0 < borrow) ? UINT64_C(1) : UINT64_C(0);
-        r.w[i] = d1;
-        borrow = br0 | br1;
-    }
+    seed_u256_sub_le(a.w, b.w, r.w);
     return r;
 }
 

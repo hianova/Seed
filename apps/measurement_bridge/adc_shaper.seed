@@ -1,0 +1,265 @@
+namespace measurement_bridge
+
+// Frontier 2: Optimal Continuous-to-Discrete Measurement & Decoherence Interface
+// Zero float, zero '/', zero heap, zero unbounded loops, strict static bounds proof.
+
+pub cell64 ShaperState64 {
+    err_acc: i64
+    cum_in: i64
+    cum_out: i64
+    last_q: i64
+    last_ctrl: i64
+    debounced: u64
+    shift_k: u64
+    pad: Vector<u8, 8>
+}
+
+// 1st-order Sigma-Delta error-feedback quantizer step using exact arithmetic shift.
+// k is masked to [0, 15], grid step is q = 2^k.
+// Preserves exact two's-complement conservation: x wrap+ err_in == q_out wrap+ err_out.
+pub fn sd1_quant_step(x: i64, err_in: i64, shift_k: u64) -> i64 {
+    let k: u64 = shift_k & 15
+    let u: i64 = x wrap+ err_in
+    let shifted: u64 = ashr(u, k)
+    let q_u: u64 = shifted << k
+    let q: i64 = q_u
+    q
+}
+
+// Residual error carried into the next Sigma-Delta step.
+// Guaranteed strictly within [0, 2^k) over ALL i64 inputs.
+pub fn sd1_next_err(x: i64, err_in: i64, shift_k: u64) -> i64 {
+    let u: i64 = x wrap+ err_in
+    let q: i64 = sd1_quant_step(x, err_in, shift_k)
+    u wrap- q
+}
+
+// Schmitt-Trigger hysteresis debouncer.
+// Inside the closed deadband [low_th, high_th], state is strictly preserved (0 chatter).
+pub fn schmitt_debounce(sample: i64, prev_state: u64, low_th: i64, high_th: i64) -> u64 {
+    let is_high: u64 = select(prev_state != 0, 1, 0)
+    let next_from_high: u64 = select(sample < low_th, 0, 1)
+    let next_from_low: u64 = select(sample > high_th, 1, 0)
+    select(is_high == 1, next_from_high, next_from_low)
+}
+
+// Discrete quantized proportional Lyapunov controller with Sigma-Delta shaping.
+// Ideal gain alpha = 1/2 via ashr(x, 1); guarantees strict contraction outside
+// deadband |x| > 2 * (q + 2 * delta).
+pub fn lyapunov_quant_ctrl(x: i64, err_in: i64, shift_k: u64) -> i64 {
+    let target: i64 = ashr(x, 1)
+    sd1_quant_step(target, err_in, shift_k)
+}
+
+// Walsh-4 conjugate-basis DC-mode pre-rotation before quantization.
+// Coherent sub-LSB inputs (c, c, c, c) with q/4 <= c < q concentrate into 4*c >= q,
+// avoiding the 100% erasure of naive per-channel truncation.
+pub fn walsh4_pre_quant(x0: i64, x1: i64, x2: i64, x3: i64, shift_k: u64) -> i64 {
+    let s01: i64 = x0 wrap+ x1
+    let s23: i64 = x2 wrap+ x3
+    let dc: i64 = s01 wrap+ s23
+    sd1_quant_step(dc, 0, shift_k)
+}
+
+// Process up to 64 little-endian i64 samples through 1st-order Sigma-Delta shaping.
+// Explicit slice bounds guards prove zero OOB access; returns final residual error.
+pub fn shaper_process_stream(samples: Slice<u8>, mut out_q: Slice<u8>, count: u64, shift_k: u64) -> i64 {
+    let mut err: i64 = 0
+    step(64) i {
+        if i < count {
+            let off_in: u64 = i << 3
+            let off_out: u64 = i << 3
+            if off_in + 8 <= slice_len(samples) {
+                if off_out + 8 <= slice_len(out_q) {
+                    let raw_u: u64 = slice_load_u64_le(samples, off_in)
+                    let x: i64 = raw_u
+                    let q: i64 = sd1_quant_step(x, err, shift_k)
+                    let q_u: u64 = q
+                    err = sd1_next_err(x, err, shift_k)
+                    let _w: u64 = slice_store_u64_le(out_q, off_out, q_u)
+                }
+            }
+        }
+    }
+    err
+}
+
+// ============================================================================
+// Universal formal properties (proved over ALL inputs via seed prove --strict)
+// ============================================================================
+
+property "prop_sd1_exact_conservation" (x: i64, err_in: i64, shift_k: u64) {
+    let lhs: i64 = x wrap+ err_in
+    let q: i64 = sd1_quant_step(x, err_in, shift_k)
+    let err_out: i64 = sd1_next_err(x, err_in, shift_k)
+    assert_eq(lhs, q wrap+ err_out)
+}
+
+property "prop_sd1_residual_bound" (x: i64, err_in: i64, shift_k: u64) {
+    let k: u64 = shift_k & 15
+    let q_step_u: u64 = 1 << k
+    let q_step: i64 = q_step_u
+    let err_out: i64 = sd1_next_err(x, err_in, shift_k)
+    let ok: u64 = select((err_out >= 0) && (err_out < q_step), 1, 0)
+    assert_eq(ok, 1)
+}
+
+property "prop_sd1_grid_aligned" (x: i64, err_in: i64, shift_k: u64) {
+    let k: u64 = shift_k & 15
+    let low_mask: u64 = (1 << k) wrap- 1
+    let q: i64 = sd1_quant_step(x, err_in, shift_k)
+    let q_u: u64 = q
+    assert_eq(q_u & low_mask, 0)
+}
+
+property "prop_schmitt_deadband_low" (sample: i64, low_th: i64, high_th: i64) {
+    let ok: u64 = if (low_th <= sample) && (sample <= high_th) {
+        select(schmitt_debounce(sample, 0, low_th, high_th) == 0, 1, 0)
+    } else {
+        1
+    }
+    assert_eq(ok, 1)
+}
+
+property "prop_schmitt_deadband_high" (sample: i64, low_th: i64, high_th: i64) {
+    let ok: u64 = if (low_th <= sample) && (sample <= high_th) {
+        select(schmitt_debounce(sample, 1, low_th, high_th) == 1, 1, 0)
+    } else {
+        1
+    }
+    assert_eq(ok, 1)
+}
+
+property "prop_walsh4_no_erasure" (c: i64, shift_k: u64) {
+    let k: u64 = shift_k & 15
+    let q_step_u: u64 = 1 << k
+    let q_step: i64 = q_step_u
+    let c4: i64 = c wrap* 4
+    let ok: u64 = if (c >= 0) && (c < q_step) && (c4 >= q_step) {
+        select(walsh4_pre_quant(c, c, c, c, shift_k) >= q_step, 1, 0)
+    } else {
+        1
+    }
+    assert_eq(ok, 1)
+}
+
+property "prop_lyapunov_contraction" (x: i64, err_in: i64, shift_k: u64) {
+    let k: u64 = shift_k & 15
+    let q_step_u: u64 = 1 << k
+    let q_step: i64 = q_step_u
+    let deadband: i64 = q_step wrap* 2
+    let ok: u64 = if (x > deadband) && (x <= 1000000000) && (err_in >= 0) && (err_in < q_step) {
+        let u: i64 = lyapunov_quant_ctrl(x, err_in, shift_k)
+        let x_next: i64 = x wrap- u
+        select((x_next >= 0) && (x_next < x), 1, 0)
+    } else {
+        1
+    }
+    assert_eq(ok, 1)
+}
+
+// ============================================================================
+// Unit tests (interpreter + native ARM64)
+// ============================================================================
+
+test "sd1_quant_and_conservation" {
+    // Sub-LSB c=127, grid q=256 (k=8): first two steps emit 0 then 0, third emits 256.
+    assert_eq(sd1_quant_step(127, 0, 8), 0)
+    assert_eq(sd1_next_err(127, 0, 8), 127)
+    assert_eq(sd1_quant_step(127, 127, 8), 0)
+    assert_eq(sd1_next_err(127, 127, 8), 254)
+    assert_eq(sd1_quant_step(127, 254, 8), 256)
+    assert_eq(sd1_next_err(127, 254, 8), 125)
+
+    // Negative input floor quantization (ashr) retains [0, q) residual.
+    assert_eq(sd1_quant_step(-1, 0, 8), -256)
+    assert_eq(sd1_next_err(-1, 0, 8), 255)
+
+    // k=0 identity & shift masking (shift_k=24 -> k=8).
+    assert_eq(sd1_quant_step(42, 7, 0), 49)
+    assert_eq(sd1_next_err(42, 7, 0), 0)
+    assert_eq(sd1_quant_step(127, 127, 24), 0)
+    assert_eq(sd1_next_err(127, 127, 24), 254)
+}
+
+test "schmitt_lyapunov_walsh4_units" {
+    // Schmitt deadband [-50, 50]
+    assert_eq(schmitt_debounce(0, 0, -50, 50), 0)
+    assert_eq(schmitt_debounce(50, 0, -50, 50), 0)
+    assert_eq(schmitt_debounce(51, 0, -50, 50), 1)
+    assert_eq(schmitt_debounce(-50, 1, -50, 50), 1)
+    assert_eq(schmitt_debounce(-51, 1, -50, 50), 0)
+
+    // Lyapunov quantized controller (k=6 -> q=64)
+    let u0: i64 = lyapunov_quant_ctrl(1000, 0, 6)
+    assert_eq(u0, 448)
+    let u_neg: i64 = lyapunov_quant_ctrl(-1000, 0, 6)
+    assert_eq(u_neg, -512)
+
+    // Walsh-4 pre-quantization recovers quarter-LSB coherent signal (c=64, q=256)
+    assert_eq(walsh4_pre_quant(64, 64, 64, 64, 8), 256)
+    assert_eq(walsh4_pre_quant(63, 63, 63, 63, 8), 0)
+    assert_eq(walsh4_pre_quant(100, 100, 100, 100, 8), 256)
+}
+
+test "shaper_stream_telescoping" {
+    let mut in_buf: Arena<64>
+    let mut out_buf: Arena<64>
+    let mut s_in: Slice<u8> = slice_of(in_buf, 64)
+    let mut s_out: Slice<u8> = slice_of(out_buf, 64)
+
+    // 8 samples of constant sub-LSB value 127 with k=8 (q=256).
+    // Total input = 8 * 127 = 1016 = 3 * 256 + 248.
+    step(8) i {
+        let off: u64 = i << 3
+        let _w: u64 = slice_store_u64_le(s_in, off, 127)
+    }
+    let final_err: i64 = shaper_process_stream(s_in, s_out, 8, 8)
+    assert_eq(final_err, 248)
+
+    let mut sum_q: u64 = 0
+    step(8) i {
+        let off: u64 = i << 3
+        sum_q = sum_q wrap+ slice_load_u64_le(s_out, off)
+    }
+    assert_eq(sum_q, 768)
+}
+
+test "shaper_stream_truncated_clamp" {
+    let mut in_buf: Arena<64>
+    let mut out_buf: Arena<64>
+    let mut s_in: Slice<u8> = slice_of(in_buf, 64)
+    let mut s_out: Slice<u8> = slice_of(out_buf, 64)
+    step(8) i {
+        let off: u64 = i << 3
+        let _w: u64 = slice_store_u64_le(s_in, off, 127)
+    }
+    // Truncated output slice safely clamps processing to 3 samples (3*127 = 256 + 125).
+    let small_out: Slice<u8> = subslice(s_out, 0, 24)
+    let small_err: i64 = shaper_process_stream(s_in, small_out, 8, 8)
+    assert_eq(small_err, 125)
+}
+
+test "shaper_stream_reuse_subslice" {
+    let mut in_buf: Arena<64>
+    let mut out_buf: Arena<64>
+    let mut s_in: Slice<u8> = slice_of(in_buf, 64)
+    let mut s_out: Slice<u8> = slice_of(out_buf, 64)
+    step(8) i {
+        let off: u64 = i << 3
+        let _w: u64 = slice_store_u64_le(s_in, off, 127)
+    }
+    let final_err: i64 = shaper_process_stream(s_in, s_out, 8, 8)
+    assert_eq(final_err, 248)
+
+    let mut sum_q: u64 = 0
+    step(8) i {
+        let off: u64 = i << 3
+        sum_q = sum_q wrap+ slice_load_u64_le(s_out, off)
+    }
+    assert_eq(sum_q, 768)
+
+    let small_out: Slice<u8> = subslice(s_out, 0, 24)
+    let small_err: i64 = shaper_process_stream(s_in, small_out, 8, 8)
+    assert_eq(small_err, 125)
+}

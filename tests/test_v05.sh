@@ -58,7 +58,7 @@ OUT_E803=$("$SEED" audit-lean "$WORK/bad_bloat.lean" --strict || true)
 echo "$OUT_E803"
 echo "$OUT_E803" | grep -q "E0803"
 
-echo "=== v0.5 Test 3: 12/12 Bidirectional SDGC <-> .seed Roundtrip ==="
+echo "=== v0.5 Test 3: 11/11 Bidirectional SDGC <-> .seed Roundtrip ==="
 COUNT=0
 for f in \
   "$ROOT/tests/valid/core_kernel.seed" \
@@ -71,8 +71,7 @@ for f in \
   "$ROOT/tests/legacy/sound_epistemic.seed" \
   "$ROOT/tests/legacy/bloom_spatial.seed" \
   "$ROOT/tests/legacy/luna1849_ledger.seed" \
-  "$ROOT/bench/riemann/riemann_siegel.seed" \
-  "$ROOT/selfhost/seed_mini.seed"
+  "$ROOT/bench/riemann/riemann_siegel.seed"
 do
   base="$(basename "$f" .seed)"
   "$SEED" lens to-sdag "$f" -o "$WORK/$base.sdgc" --col --with-decls >/dev/null
@@ -85,7 +84,7 @@ do
   fi
   COUNT=$((COUNT + 1))
 done
-echo "ROUNDTRIP_OK count=$COUNT/12"
+echo "ROUNDTRIP_OK count=$COUNT/11"
 
 echo "=== v0.5 Test 4: seed mdl Single & Pair ==="
 "$SEED" mdl "$ROOT/tests/legacy/info_unitary.seed" | grep -q "MDL file="

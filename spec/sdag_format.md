@@ -111,7 +111,7 @@ All multi-agent VCS objects are content-addressed using pure-C17 zero-heap SHA-2
   - Bounded runtime-limited loops `step(MAX, limit_expr) i { ... }` (`flags=1`, `slot_idx=lim_expr`), rejecting `Secret<T>` bounds (`E0203`) and immutable slice writes (`E0304`).
 - **Compiler-Native Phase Transition Gate (`seed phase` & `seed_phase` MCP tool)**:
   - Each `seed_fn_decl_t` computes `(lin_ops, nl_ops, betti1, mu_q16, phase_class)` with zero division (`0=LINEAR_POD`, `1=TRANSITIONAL`, `2=NONLINEAR_NP`), enforcing `E0413` when `needs [Magic(0)]` crosses out of `LINEAR_POD`.
-- **Self-Hosted SDAG Codec (`selfhost/sdag_codec.seed`)**:
+- **Dogfooded SDAG Codec (`apps/sdag_decoder_seed/sdag_codec.seed`)**:
   - Pure `.seed` ZigZag, LEB128, IEEE CRC-32, FNV-1a-64, LE int r/w, 64B `SdagHdr` `cell64` r/w/verify, and delta-`u32` encode/decode; linked into `build/seed_dogfood` via `-DSEED_USE_SEED_SDAG` with bit-exact `.sdgc` SHA-256 parity.
 
 ## v0.8 Bounded Early-Exit, Iterative Blocks & WASM `Slice`/`Arena`
@@ -160,4 +160,4 @@ All multi-agent VCS objects are content-addressed using pure-C17 zero-heap SHA-2
 - **New Intrinsics/Ops**: `SEED_OP_SLICE_STORE_U64` (`slice_store_u64_le`), compile-time `pack_u64("<=8B")` folding, and Layer-2 `host_workspace()` returning a 4 MiB RW `__DATA/__bss` `S_ZEROFILL` `mut Slice<u8>` (`SEED_EFF_HOST_IO`).
 - **ARM64 ABI Upgrades**: `mut struct` caller-pointer aliasing (write-back parity), AAPCS64 `>8` register slot stack-arg passing, and 13-load-command `MH_EXECUTE` layout (`__PAGEZERO`, `__TEXT/__text`, 4 MiB `__DATA/__bss`, `__LINKEDIT`, FIPS 180-4 SHA-256 `LC_CODE_SIGNATURE`).
 - **Mutual `Scale(L)` Stratification**: `seed_air_stratify_scale()` supports strictly-decreasing mutual peer recursion across same-`L` `Scale(L)` functions (`g(...) -> g__s{tk}(...)`).
-- **Zero-C Bootstrap (`selfhost/seedc.seed`)**: pure Seed compiler (`76,369 B`, `118` fns, `0` clang/`ld`/`codesign`/`libc`/heap/float/div) achieving bit-exact `SHA-256(seedc_stage2) === SHA-256(seedc_stage3) = 134b345eeab76c5222455211d0b7cd18ec6b12cf7c235a4bec594d4762208345` (`99,254 B`, `23,662` audited insns) and compiling independent non-quine programs (`arith=305`, `upper=302`, `fnv=320` insns).
+- **Historical Zero-C Bootstrap (retired in v7.0.0 Plan A)**: pure Seed compiler (`76,369 B`, `118` fns, `0` clang/`ld`/`codesign`/`libc`/heap/float/div) archived after achieving bit-exact `SHA-256(seedc_stage2) === SHA-256(seedc_stage3) = 134b345eeab76c5222455211d0b7cd18ec6b12cf7c235a4bec594d4762208345` (`99,254 B`, `23,662` audited insns).

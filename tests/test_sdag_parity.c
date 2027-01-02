@@ -4,7 +4,7 @@
 #include "../build/sdag_codec_gen.h"
 
 /* Zero-heap bit-exact parity test between pure-C17 seed_sdag.c and
- * Seed-generated selfhost/sdag_codec.seed across real .seed modules. */
+ * Seed-generated apps/sdag_decoder_seed/sdag_codec.seed across real .seed modules. */
 
 static seed_unit_t g_unit;
 static uint8_t g_sdgr[262144];
@@ -28,7 +28,7 @@ static const char *kFiles[] = {
     "std/core/spatial.seed",
     "apps/ledger_engine/main.seed",
     "apps/sdag_decoder_seed/sdag_verify.seed",
-    "selfhost/sdag_codec.seed"
+    "apps/sdag_decoder_seed/sdag_codec.seed"
 };
 
 int main(void) {

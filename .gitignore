@@ -1,4 +1,9 @@
 build/
+apps/zk_groth16_bridge/target/
+crates/seed-build/target/
+crates/seed-build/examples/host_demo/target/
+crates/seed-build/Cargo.lock
+crates/seed-build/examples/host_demo/Cargo.lock
 .DS_Store
 *.olean
 *.o

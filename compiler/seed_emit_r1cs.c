@@ -32,12 +32,25 @@
 #define R1CS_MAX_LOCALS     (96U)
 #define R1CS_MAX_CALL_DEP   (16U)
 #define R1CS_MAX_AST_DEP    (160U)
-#define R1CS_SMT_BUF_CAP    (1048576U)
+#define R1CS_SMT_BUF_CAP    (4194304U)
 #define R1CS_POOL_CAP       (64U)
 #define R1CS_NO_WIRE        UINT32_C(0xFFFFFFFF)
+#define R1CS_MAX_LC_COMBINE (256U)
+
+#define R1CS_CK_POS         UINT8_C(0)
+#define R1CS_CK_NEG         UINT8_C(1)
+#define R1CS_CK_POW2_64     UINT8_C(2)
+#define R1CS_CK_NEG_POW2_64 UINT8_C(3)
+
+typedef struct {
+    uint64_t l[4]; /* little-endian canonical element in [0, r-1] */
+} r1cs_fr_t;
 
 typedef struct {
     uint32_t wire;
+    uint8_t kind;
+    uint8_t pad0;
+    uint16_t pad1;
     uint64_t coeff;
 } r1cs_term_t;
 
@@ -56,12 +69,16 @@ typedef enum {
     RW_PARAM,
     RW_BIT,
     RW_ADD,
+    RW_ADD_CARRY,
     RW_SUB,
+    RW_SUB_BORROW,
     RW_MUL,
+    RW_MUL_HI,
     RW_AND,
     RW_OR,
     RW_XOR,
     RW_NOT_BIT,
+    RW_BNOT,
     RW_SHL_C,
     RW_SHR_C,
     RW_ROTL_C,
@@ -73,7 +90,8 @@ typedef enum {
     RW_SLT,
     RW_IS_NZ,
     RW_LIN_PACK_SHR,
-    RW_SUM_BITS
+    RW_SUM_BITS,
+    RW_COPY
 } r1cs_wit_op_t;
 
 typedef struct {
@@ -89,13 +107,17 @@ typedef struct {
 
 typedef struct {
     bool overflow;
+    bool bn254_mode;
     uint32_t var_count;
     uint32_t con_count;
     uint32_t term_count;
     uint32_t param_count;
+    uint32_t pub_in_count;
+    uint32_t prv_in_count;
     uint32_t out_wire;
     uint32_t decomp_base[R1CS_MAX_VARS]; /* 0 means not decomposed; else base + i */
     uint8_t has_bits[R1CS_MAX_VARS];
+    uint32_t iden3_map[R1CS_MAX_VARS]; /* internal wire -> iden3 wire */
     r1cs_var_t vars[R1CS_MAX_VARS];
     r1cs_con_t cons[R1CS_MAX_CONS];
     r1cs_term_t terms[R1CS_MAX_TERMS];
@@ -120,19 +142,172 @@ typedef struct {
 
 static r1cs_smt_t g_rsmt;
 
+/* --- Pure-C17 BN254 Scalar Field F_r Arithmetic (zero heap, zero GMP) --- */
+
+/* r = 0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001 */
+static const r1cs_fr_t k_bn254_r = {{
+    UINT64_C(0x43e1f593f0000001),
+    UINT64_C(0x2833e84879b97091),
+    UINT64_C(0xb85045b68181585d),
+    UINT64_C(0x30644e72e131a029)
+}};
+
+static void r1cs_mul64_wide(uint64_t a, uint64_t b, uint64_t *out_hi, uint64_t *out_lo) {
+    uint64_t a0 = a & UINT64_C(0xFFFFFFFF);
+    uint64_t a1 = a >> 32U;
+    uint64_t b0 = b & UINT64_C(0xFFFFFFFF);
+    uint64_t b1 = b >> 32U;
+    uint64_t p00 = a0 * b0;
+    uint64_t p01 = a0 * b1;
+    uint64_t p10 = a1 * b0;
+    uint64_t p11 = a1 * b1;
+    uint64_t mid = (p00 >> 32U) + (p01 & UINT64_C(0xFFFFFFFF)) + (p10 & UINT64_C(0xFFFFFFFF));
+    *out_lo = (p00 & UINT64_C(0xFFFFFFFF)) | (mid << 32U);
+    *out_hi = p11 + (p01 >> 32U) + (p10 >> 32U) + (mid >> 32U);
+}
+
+static r1cs_fr_t r1cs_fr_zero(void) {
+    r1cs_fr_t z = {{ UINT64_C(0), UINT64_C(0), UINT64_C(0), UINT64_C(0) }};
+    return z;
+}
+
+static r1cs_fr_t r1cs_fr_from_u64(uint64_t v) {
+    r1cs_fr_t z = {{ v, UINT64_C(0), UINT64_C(0), UINT64_C(0) }};
+    return z;
+}
+
+static r1cs_fr_t r1cs_fr_pow2_64(void) {
+    r1cs_fr_t p = {{ UINT64_C(0), UINT64_C(1), UINT64_C(0), UINT64_C(0) }};
+    return p;
+}
+
+static bool r1cs_fr_is_zero(r1cs_fr_t a) {
+    return (a.l[0] | a.l[1] | a.l[2] | a.l[3]) == UINT64_C(0);
+}
+
+static bool r1cs_fr_eq(r1cs_fr_t a, r1cs_fr_t b) {
+    return a.l[0] == b.l[0] && a.l[1] == b.l[1] && a.l[2] == b.l[2] && a.l[3] == b.l[3];
+}
+
+static int r1cs_fr_cmp(r1cs_fr_t a, r1cs_fr_t b) {
+    for (int i = 3; i >= 0; --i) {
+        if (a.l[i] < b.l[i]) return -1;
+        if (a.l[i] > b.l[i]) return 1;
+    }
+    return 0;
+}
+
+static r1cs_fr_t r1cs_fr_add_raw(r1cs_fr_t a, r1cs_fr_t b, uint64_t *out_carry) {
+    r1cs_fr_t s;
+    uint64_t c = UINT64_C(0);
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        uint64_t t1 = a.l[i] + b.l[i];
+        uint64_t c1 = (t1 < a.l[i]) ? UINT64_C(1) : UINT64_C(0);
+        uint64_t t2 = t1 + c;
+        uint64_t c2 = (t2 < t1) ? UINT64_C(1) : UINT64_C(0);
+        s.l[i] = t2;
+        c = c1 + c2;
+    }
+    *out_carry = c;
+    return s;
+}
+
+static r1cs_fr_t r1cs_fr_sub_raw(r1cs_fr_t a, r1cs_fr_t b) {
+    r1cs_fr_t d;
+    seed_u256_sub_le(a.l, b.l, d.l);
+    return d;
+}
+
+static r1cs_fr_t r1cs_fr_add(r1cs_fr_t a, r1cs_fr_t b) {
+    uint64_t carry = UINT64_C(0);
+    r1cs_fr_t s = r1cs_fr_add_raw(a, b, &carry);
+    if (carry != UINT64_C(0) || r1cs_fr_cmp(s, k_bn254_r) >= 0) {
+        s = r1cs_fr_sub_raw(s, k_bn254_r);
+    }
+    return s;
+}
+
+static r1cs_fr_t r1cs_fr_neg(r1cs_fr_t a) {
+    return r1cs_fr_is_zero(a) ? a : r1cs_fr_sub_raw(k_bn254_r, a);
+}
+
+static r1cs_fr_t r1cs_fr_mul(r1cs_fr_t a, r1cs_fr_t b) {
+    r1cs_fr_t res = r1cs_fr_zero();
+    for (int i = 255; i >= 0; --i) {
+        res = r1cs_fr_add(res, res);
+        uint32_t wi = (uint32_t)i >> 6U;
+        uint32_t bi = (uint32_t)i & 63U;
+        if (((b.l[wi] >> bi) & UINT64_C(1)) != UINT64_C(0)) {
+            res = r1cs_fr_add(res, a);
+        }
+    }
+    return res;
+}
+
+static r1cs_fr_t r1cs_term_fr(const r1cs_term_t *t) {
+    switch (t->kind) {
+    case R1CS_CK_NEG:
+        return r1cs_fr_neg(r1cs_fr_from_u64(t->coeff));
+    case R1CS_CK_POW2_64:
+        return r1cs_fr_pow2_64();
+    case R1CS_CK_NEG_POW2_64:
+        return r1cs_fr_neg(r1cs_fr_pow2_64());
+    default:
+        return r1cs_fr_from_u64(t->coeff);
+    }
+}
+
+static void r1cs_fr_to_le32(r1cs_fr_t a, uint8_t out[32]) {
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        seed_put_u64_le(&out[i * 8U], a.l[i]);
+    }
+}
+
+static void r1cs_buf_write(seed_buf_t *b, const void *data, size_t n) {
+    if (!b || !b->buf || b->overflow || n == 0U) return;
+    if (n > b->cap || b->len > b->cap - n) {
+        b->overflow = true;
+        return;
+    }
+    seed_memcpy_s(&b->buf[b->len], data, n);
+    b->len += n;
+}
+
+static void r1cs_buf_put_u32_le(seed_buf_t *b, uint32_t v) {
+    uint8_t tmp[4];
+    seed_put_u32_le(tmp, v);
+    r1cs_buf_write(b, tmp, 4U);
+}
+
+static void r1cs_buf_put_u64_le(seed_buf_t *b, uint64_t v) {
+    uint8_t tmp[8];
+    seed_put_u64_le(tmp, v);
+    r1cs_buf_write(b, tmp, 8U);
+}
+
+static void r1cs_buf_put_fr_le(seed_buf_t *b, r1cs_fr_t v) {
+    uint8_t tmp[32];
+    r1cs_fr_to_le32(v, tmp);
+    r1cs_buf_write(b, tmp, 32U);
+}
+
 /* --- System Helpers --- */
 
-static void r1cs_reset(r1cs_sys_t *sys) {
+static void r1cs_reset(r1cs_sys_t *sys, bool bn254_mode) {
     sys->overflow = false;
+    sys->bn254_mode = bn254_mode;
     sys->var_count = 0U;
     sys->con_count = 0U;
     sys->term_count = 0U;
     sys->param_count = 0U;
+    sys->pub_in_count = 0U;
+    sys->prv_in_count = 0U;
     sys->out_wire = 0U;
     sys->pool_top = 0U;
     for (uint32_t i = 0U; i < R1CS_MAX_VARS; ++i) {
         sys->decomp_base[i] = 0U;
         sys->has_bits[i] = 0U;
+        sys->iden3_map[i] = i;
     }
     /* Wire 0 is constant 1 */
     sys->vars[0].op = (uint8_t)RW_ONE;
@@ -165,8 +340,11 @@ static uint32_t r1cs_new_var(r1cs_sys_t *sys, uint8_t op, uint8_t is_bool, uint8
     return id;
 }
 
-static void r1cs_push_term(r1cs_sys_t *sys, uint32_t wire, uint64_t coeff) {
-    if (coeff == UINT64_C(0) || sys->overflow) {
+static void r1cs_push_term_k(r1cs_sys_t *sys, uint32_t wire, uint64_t coeff, uint8_t kind) {
+    if ((kind == R1CS_CK_POS || kind == R1CS_CK_NEG) && coeff == UINT64_C(0)) {
+        return;
+    }
+    if (sys->overflow) {
         return;
     }
     if (sys->term_count >= R1CS_MAX_TERMS) {
@@ -175,7 +353,26 @@ static void r1cs_push_term(r1cs_sys_t *sys, uint32_t wire, uint64_t coeff) {
     }
     r1cs_term_t *t = &sys->terms[sys->term_count++];
     t->wire = wire;
+    t->kind = kind;
+    t->pad0 = 0U;
+    t->pad1 = 0U;
     t->coeff = coeff;
+}
+
+static void r1cs_push_term(r1cs_sys_t *sys, uint32_t wire, uint64_t coeff) {
+    r1cs_push_term_k(sys, wire, coeff, R1CS_CK_POS);
+}
+
+static void r1cs_push_neg1(r1cs_sys_t *sys, uint32_t wire) {
+    if (sys->bn254_mode) {
+        r1cs_push_term_k(sys, wire, UINT64_C(1), R1CS_CK_NEG);
+    } else {
+        r1cs_push_term_k(sys, wire, UINT64_C(0) - UINT64_C(1), R1CS_CK_POS);
+    }
+}
+
+static void r1cs_push_pow2_64(r1cs_sys_t *sys, uint32_t wire) {
+    r1cs_push_term_k(sys, wire, UINT64_C(1), R1CS_CK_POW2_64);
 }
 
 static uint32_t r1cs_begin_con(r1cs_sys_t *sys, r1cs_con_t *out) {
@@ -220,7 +417,7 @@ static void r1cs_con_bool(r1cs_sys_t *sys, uint32_t b) {
     r1cs_push_term(sys, b, UINT64_C(1));
     r1cs_mark_b(sys, &c);
     r1cs_push_term(sys, b, UINT64_C(1));
-    r1cs_push_term(sys, 0U, UINT64_C(0) - UINT64_C(1));
+    r1cs_push_neg1(sys, 0U);
     r1cs_mark_c(sys, &c);
     r1cs_finish_con(sys, idx, &c);
 }
@@ -254,17 +451,17 @@ static void r1cs_con_lin_eq(r1cs_sys_t *sys, uint32_t out,
 }
 
 static void r1cs_con_select(r1cs_sys_t *sys, uint32_t s, uint32_t t, uint32_t f, uint32_t out) {
-    /* s * (t - f) = out - f  (mod 2^64) */
+    /* s * (t - f) = out - f */
     r1cs_con_t c;
     uint32_t idx = r1cs_begin_con(sys, &c);
     if (idx == R1CS_NO_WIRE) return;
     r1cs_push_term(sys, s, UINT64_C(1));
     r1cs_mark_b(sys, &c);
     r1cs_push_term(sys, t, UINT64_C(1));
-    r1cs_push_term(sys, f, UINT64_C(0) - UINT64_C(1));
+    r1cs_push_neg1(sys, f);
     r1cs_mark_c(sys, &c);
     r1cs_push_term(sys, out, UINT64_C(1));
-    r1cs_push_term(sys, f, UINT64_C(0) - UINT64_C(1));
+    r1cs_push_neg1(sys, f);
     r1cs_finish_con(sys, idx, &c);
 }
 
@@ -279,7 +476,7 @@ static void r1cs_con_or(r1cs_sys_t *sys, uint32_t a, uint32_t b, uint32_t out) {
     r1cs_mark_c(sys, &c);
     r1cs_push_term(sys, a, UINT64_C(1));
     r1cs_push_term(sys, b, UINT64_C(1));
-    r1cs_push_term(sys, out, UINT64_C(0) - UINT64_C(1));
+    r1cs_push_neg1(sys, out);
     r1cs_finish_con(sys, idx, &c);
 }
 
@@ -294,7 +491,7 @@ static void r1cs_con_xor(r1cs_sys_t *sys, uint32_t a, uint32_t b, uint32_t out) 
     r1cs_mark_c(sys, &c);
     r1cs_push_term(sys, a, UINT64_C(1));
     r1cs_push_term(sys, b, UINT64_C(1));
-    r1cs_push_term(sys, out, UINT64_C(0) - UINT64_C(1));
+    r1cs_push_neg1(sys, out);
     r1cs_finish_con(sys, idx, &c);
 }
 
@@ -316,14 +513,53 @@ static uint32_t r1cs_const(r1cs_sys_t *sys, uint64_t val) {
     return w;
 }
 
+static uint32_t r1cs_decompose(r1cs_sys_t *sys, uint32_t x, uint32_t bits_out[64]);
+
+static void r1cs_ensure_u64(r1cs_sys_t *sys, uint32_t x) {
+    if (!sys->bn254_mode || x >= R1CS_MAX_VARS) return;
+    if (sys->vars[x].is_const || sys->vars[x].is_bool ||
+        sys->has_bits[x] != 0U || sys->decomp_base[x] != 0U) {
+        return;
+    }
+    uint32_t tmp[64];
+    (void)r1cs_decompose(sys, x, tmp);
+}
+
 static uint32_t r1cs_add(r1cs_sys_t *sys, uint32_t a, uint32_t b) {
     if (sys->vars[a].is_const && sys->vars[b].is_const) {
         return r1cs_const(sys, sys->vars[a].val + sys->vars[b].val);
     }
     if (sys->vars[a].is_const && sys->vars[a].val == UINT64_C(0)) return b;
     if (sys->vars[b].is_const && sys->vars[b].val == UINT64_C(0)) return a;
+    if (!sys->bn254_mode) {
+        uint32_t w = r1cs_new_var(sys, (uint8_t)RW_ADD, 0U, 0U, a, b, 0U, UINT64_C(0));
+        r1cs_con_lin_eq(sys, w, a, UINT64_C(1), b, UINT64_C(1));
+        return w;
+    }
+    /* BN254 exact mod 2^64: carry*(carry-1)=0, decomp64(out), a+b = out + carry*2^64 */
+    r1cs_ensure_u64(sys, a);
+    r1cs_ensure_u64(sys, b);
+    uint32_t carry = r1cs_new_var(sys, (uint8_t)RW_ADD_CARRY, 1U, 0U, a, b, 0U, UINT64_C(0));
+    r1cs_con_bool(sys, carry);
     uint32_t w = r1cs_new_var(sys, (uint8_t)RW_ADD, 0U, 0U, a, b, 0U, UINT64_C(0));
-    r1cs_con_lin_eq(sys, w, a, UINT64_C(1), b, UINT64_C(1));
+    uint32_t tmp[64];
+    (void)r1cs_decompose(sys, w, tmp);
+    r1cs_con_t c;
+    uint32_t idx = r1cs_begin_con(sys, &c);
+    if (idx != R1CS_NO_WIRE) {
+        if (a == b) {
+            r1cs_push_term(sys, a, UINT64_C(2));
+        } else {
+            r1cs_push_term(sys, a, UINT64_C(1));
+            r1cs_push_term(sys, b, UINT64_C(1));
+        }
+        r1cs_mark_b(sys, &c);
+        r1cs_push_term(sys, 0U, UINT64_C(1));
+        r1cs_mark_c(sys, &c);
+        r1cs_push_term(sys, w, UINT64_C(1));
+        r1cs_push_pow2_64(sys, carry);
+        r1cs_finish_con(sys, idx, &c);
+    }
     return w;
 }
 
@@ -333,8 +569,31 @@ static uint32_t r1cs_sub(r1cs_sys_t *sys, uint32_t a, uint32_t b) {
     }
     if (sys->vars[b].is_const && sys->vars[b].val == UINT64_C(0)) return a;
     if (a == b) return r1cs_const(sys, UINT64_C(0));
+    if (!sys->bn254_mode) {
+        uint32_t w = r1cs_new_var(sys, (uint8_t)RW_SUB, 0U, 0U, a, b, 0U, UINT64_C(0));
+        r1cs_con_lin_eq(sys, w, a, UINT64_C(1), b, UINT64_C(0) - UINT64_C(1));
+        return w;
+    }
+    /* BN254 exact mod 2^64: borrow*(borrow-1)=0, decomp64(out), a + borrow*2^64 = b + out */
+    r1cs_ensure_u64(sys, a);
+    r1cs_ensure_u64(sys, b);
+    uint32_t borrow = r1cs_new_var(sys, (uint8_t)RW_SUB_BORROW, 1U, 0U, a, b, 0U, UINT64_C(0));
+    r1cs_con_bool(sys, borrow);
     uint32_t w = r1cs_new_var(sys, (uint8_t)RW_SUB, 0U, 0U, a, b, 0U, UINT64_C(0));
-    r1cs_con_lin_eq(sys, w, a, UINT64_C(1), b, UINT64_C(0) - UINT64_C(1));
+    uint32_t tmp[64];
+    (void)r1cs_decompose(sys, w, tmp);
+    r1cs_con_t c;
+    uint32_t idx = r1cs_begin_con(sys, &c);
+    if (idx != R1CS_NO_WIRE) {
+        r1cs_push_term(sys, a, UINT64_C(1));
+        r1cs_push_pow2_64(sys, borrow);
+        r1cs_mark_b(sys, &c);
+        r1cs_push_term(sys, 0U, UINT64_C(1));
+        r1cs_mark_c(sys, &c);
+        r1cs_push_term(sys, b, UINT64_C(1));
+        r1cs_push_term(sys, w, UINT64_C(1));
+        r1cs_finish_con(sys, idx, &c);
+    }
     return w;
 }
 
@@ -351,8 +610,30 @@ static uint32_t r1cs_mul(r1cs_sys_t *sys, uint32_t a, uint32_t b) {
     if (sys->vars[a].is_const && sys->vars[a].val == UINT64_C(1)) return b;
     if (sys->vars[b].is_const && sys->vars[b].val == UINT64_C(1)) return a;
     uint8_t both_b = (sys->vars[a].is_bool && sys->vars[b].is_bool) ? 1U : 0U;
-    uint32_t w = r1cs_new_var(sys, (uint8_t)RW_MUL, both_b, 0U, a, b, 0U, UINT64_C(0));
-    r1cs_con_mul(sys, a, b, w);
+    if (!sys->bn254_mode || both_b != 0U) {
+        uint32_t w = r1cs_new_var(sys, (uint8_t)RW_MUL, both_b, 0U, a, b, 0U, UINT64_C(0));
+        r1cs_con_mul(sys, a, b, w);
+        return w;
+    }
+    /* BN254 exact mod 2^64: decomp64(out), decomp64(hi), a*b = out + hi*2^64 (a*b < 2^128 << r) */
+    r1cs_ensure_u64(sys, a);
+    r1cs_ensure_u64(sys, b);
+    uint32_t hi = r1cs_new_var(sys, (uint8_t)RW_MUL_HI, 0U, 0U, a, b, 0U, UINT64_C(0));
+    uint32_t w = r1cs_new_var(sys, (uint8_t)RW_MUL, 0U, 0U, a, b, 0U, UINT64_C(0));
+    uint32_t tmp[64];
+    (void)r1cs_decompose(sys, w, tmp);
+    (void)r1cs_decompose(sys, hi, tmp);
+    r1cs_con_t c;
+    uint32_t idx = r1cs_begin_con(sys, &c);
+    if (idx != R1CS_NO_WIRE) {
+        r1cs_push_term(sys, a, UINT64_C(1));
+        r1cs_mark_b(sys, &c);
+        r1cs_push_term(sys, b, UINT64_C(1));
+        r1cs_mark_c(sys, &c);
+        r1cs_push_term(sys, w, UINT64_C(1));
+        r1cs_push_pow2_64(sys, hi);
+        r1cs_finish_con(sys, idx, &c);
+    }
     return w;
 }
 
@@ -361,7 +642,17 @@ static uint32_t r1cs_not_bit(r1cs_sys_t *sys, uint32_t b) {
         return r1cs_const(sys, (sys->vars[b].val == UINT64_C(0)) ? UINT64_C(1) : UINT64_C(0));
     }
     uint32_t w = r1cs_new_var(sys, (uint8_t)RW_NOT_BIT, 1U, 0U, b, 0U, 0U, UINT64_C(0));
-    r1cs_con_lin_eq(sys, w, 0U, UINT64_C(1), b, UINT64_C(0) - UINT64_C(1));
+    r1cs_con_t c;
+    uint32_t idx = r1cs_begin_con(sys, &c);
+    if (idx != R1CS_NO_WIRE) {
+        r1cs_push_term(sys, 0U, UINT64_C(1));
+        r1cs_push_neg1(sys, b);
+        r1cs_mark_b(sys, &c);
+        r1cs_push_term(sys, 0U, UINT64_C(1));
+        r1cs_mark_c(sys, &c);
+        r1cs_push_term(sys, w, UINT64_C(1));
+        r1cs_finish_con(sys, idx, &c);
+    }
     return w;
 }
 
@@ -591,17 +882,35 @@ static uint32_t r1cs_bnot(r1cs_sys_t *sys, uint32_t a) {
     if (sys->vars[a].is_const) {
         return r1cs_const(sys, ~sys->vars[a].val);
     }
-    /* In Z_{2^64}, ~a = (2^64 - 1) - a = -1 - a (single linear constraint!) */
-    return r1cs_sub(sys, r1cs_const(sys, UINT64_C(0xFFFFFFFFFFFFFFFF)), a);
+    if (!sys->bn254_mode) {
+        /* In Z_{2^64}, ~a = (2^64 - 1) - a = -1 - a (single linear constraint!) */
+        return r1cs_sub(sys, r1cs_const(sys, UINT64_C(0xFFFFFFFFFFFFFFFF)), a);
+    }
+    uint32_t ba[64], bc[64];
+    (void)r1cs_decompose(sys, a, ba);
+    for (uint32_t i = 0U; i < 64U; ++i) {
+        bc[i] = r1cs_not_bit(sys, ba[i]);
+    }
+    return r1cs_pack_bits(sys, bc, (uint8_t)RW_BNOT, a, 0U);
 }
 
 static uint32_t r1cs_shl_const(r1cs_sys_t *sys, uint32_t a, uint64_t k_raw) {
     uint32_t k = (uint32_t)(k_raw & UINT64_C(63));
     if (k == 0U) return a;
     if (sys->vars[a].is_const) return r1cs_const(sys, sys->vars[a].val << k);
-    uint32_t w = r1cs_new_var(sys, (uint8_t)RW_SHL_C, 0U, 0U, a, k, 0U, UINT64_C(0));
-    r1cs_con_lin_eq(sys, w, a, UINT64_C(1) << k, 0U, UINT64_C(0));
-    return w;
+    if (!sys->bn254_mode) {
+        uint32_t w = r1cs_new_var(sys, (uint8_t)RW_SHL_C, 0U, 0U, a, k, 0U, UINT64_C(0));
+        r1cs_con_lin_eq(sys, w, a, UINT64_C(1) << k, 0U, UINT64_C(0));
+        return w;
+    }
+    /* BN254: linear combination of a's cached bits (0..63-k), 0 extra mult gates */
+    uint32_t ba[64], bc[64];
+    (void)r1cs_decompose(sys, a, ba);
+    uint32_t z = r1cs_const(sys, UINT64_C(0));
+    for (uint32_t i = 0U; i < 64U; ++i) {
+        bc[i] = (i < k) ? z : ba[i - k];
+    }
+    return r1cs_pack_bits(sys, bc, (uint8_t)RW_SHL_C, a, k);
 }
 
 static uint32_t r1cs_shr_const(r1cs_sys_t *sys, uint32_t a, uint64_t k_raw) {
@@ -877,6 +1186,18 @@ static int32_t r1cs_find_fn_sym(const seed_unit_t *u, uint32_t sym) {
     return r1cs_find_fn(u, target);
 }
 
+static bool r1cs_slot_is_secret(const seed_unit_t *u, uint32_t slot_idx) {
+    if (!u || slot_idx >= u->slot_count) return false;
+    const seed_slot_rec_t *sr = &u->slots[slot_idx];
+    return sr->type_kind == (uint8_t)SEED_TY_SECRET ||
+           (sr->effect_mask & SEED_EFF_SECRET) != 0U;
+}
+
+static bool r1cs_param_is_secret(const seed_unit_t *u, const seed_fn_decl_t *fn, uint32_t pi) {
+    if (!fn || pi >= fn->param_count) return false;
+    return fn->params[pi].is_secret != 0U || r1cs_slot_is_secret(u, fn->params[pi].slot_idx);
+}
+
 static bool r1cs_slot_is_scalar(const seed_unit_t *u, uint32_t slot_idx) {
     if (!u || slot_idx >= u->slot_count) return true;
     uint8_t tk = u->slots[slot_idx].type_kind;
@@ -1134,8 +1455,8 @@ static bool r1cs_lower_node(r1cs_sys_t *sys, const seed_unit_t *u, const seed_fn
     }
 }
 
-static bool r1cs_build_fn(r1cs_sys_t *sys, const seed_unit_t *u, const char *fn_name,
-                          int32_t *out_fi) {
+static bool r1cs_build_fn_mode(r1cs_sys_t *sys, const seed_unit_t *u, const char *fn_name,
+                               bool bn254_mode, int32_t *out_fi) {
     int32_t fi = r1cs_find_fn(u, fn_name);
     if (fi < 0) return false;
     const seed_fn_decl_t *fn = &u->fns[(uint32_t)fi];
@@ -1143,7 +1464,7 @@ static bool r1cs_build_fn(r1cs_sys_t *sys, const seed_unit_t *u, const char *fn_
         return false;
     }
     if (!r1cs_slot_is_scalar(u, fn->ret_slot)) return false;
-    r1cs_reset(sys);
+    r1cs_reset(sys, bn254_mode);
     uint32_t args[SEED_MAX_PARAMS];
     uint32_t pc = fn->param_count;
     if (pc > SEED_MAX_PARAMS) return false;
@@ -1165,9 +1486,62 @@ static bool r1cs_build_fn(r1cs_sys_t *sys, const seed_unit_t *u, const char *fn_
     if (!r1cs_lower_fn_inline(sys, u, fn, args, pc, 0U, &out_w)) {
         return false;
     }
+    if (bn254_mode && out_w <= pc) {
+        uint8_t is_b = sys->vars[out_w].is_bool;
+        uint32_t ow = r1cs_new_var(sys, (uint8_t)RW_COPY, is_b, 0U, out_w, 0U, 0U, UINT64_C(0));
+        r1cs_con_lin_eq(sys, ow, out_w, UINT64_C(1), 0U, UINT64_C(0));
+        out_w = ow;
+    }
     sys->out_wire = out_w;
+    uint32_t n_pub_in = 0U;
+    uint32_t n_prv_in = 0U;
+    for (uint32_t i = 0U; i < pc; ++i) {
+        if (r1cs_param_is_secret(u, fn, i)) {
+            n_prv_in++;
+        } else {
+            n_pub_in++;
+        }
+    }
+    sys->pub_in_count = n_pub_in;
+    sys->prv_in_count = n_prv_in;
+    if (bn254_mode) {
+        /* Official iden3 R1CS v1 layout:
+         *   w0 = const 1
+         *   w1 = public output (nPubOut = 1)
+         *   w2 .. w(1 + n_pub_in) = public inputs (nPubIn)
+         *   w(2 + n_pub_in) .. w(1 + n_pub_in + n_prv_in) = Secret<T> inputs (nPrvIn)
+         *   remaining = private intermediate witnesses */
+        if (sys->var_count < (2U + pc) || sys->out_wire <= pc || sys->out_wire >= sys->var_count) {
+            return false;
+        }
+        sys->iden3_map[0] = 0U;
+        sys->iden3_map[sys->out_wire] = 1U;
+        uint32_t next_w = 2U;
+        for (uint32_t i = 0U; i < pc; ++i) {
+            if (!r1cs_param_is_secret(u, fn, i)) {
+                sys->iden3_map[i + 1U] = next_w++;
+            }
+        }
+        for (uint32_t i = 0U; i < pc; ++i) {
+            if (r1cs_param_is_secret(u, fn, i)) {
+                sys->iden3_map[i + 1U] = next_w++;
+            }
+        }
+        for (uint32_t w = pc + 1U; w < sys->var_count; ++w) {
+            if (w == sys->out_wire) continue;
+            sys->iden3_map[w] = next_w++;
+        }
+        if (next_w != sys->var_count) {
+            return false;
+        }
+    }
     if (out_fi) *out_fi = fi;
     return !sys->overflow;
+}
+
+static bool r1cs_build_fn(r1cs_sys_t *sys, const seed_unit_t *u, const char *fn_name,
+                          int32_t *out_fi) {
+    return r1cs_build_fn_mode(sys, u, fn_name, false, out_fi);
 }
 
 /* --- Text R1CS Serializer --- */
@@ -1372,15 +1746,26 @@ static void rsmt_emit_lin(const r1cs_sys_t *sys, uint32_t off, uint32_t len, see
     rsmt_emit_lin_range(sys, off, len, b);
 }
 
+static bool rsmt_term_is_pos(const r1cs_term_t *t, uint64_t val) {
+    return t->kind == R1CS_CK_POS && t->coeff == val;
+}
+
+static bool rsmt_term_is_neg1(const r1cs_sys_t *sys, const r1cs_term_t *t) {
+    if (sys->bn254_mode) {
+        return t->kind == R1CS_CK_NEG && t->coeff == UINT64_C(1);
+    }
+    return t->kind == R1CS_CK_POS && t->coeff == (UINT64_C(0) - UINT64_C(1));
+}
+
 static bool rsmt_is_bool_con(const r1cs_sys_t *sys, const r1cs_con_t *c, uint32_t *out_w) {
     /* Detects exact constraint w * (w - 1) = 0 */
     if (c->a_len == 1U && c->b_len == 2U && c->c_len == 0U) {
         const r1cs_term_t *a0 = &sys->terms[c->a_off];
         const r1cs_term_t *b0 = &sys->terms[c->b_off];
         const r1cs_term_t *b1 = &sys->terms[c->b_off + 1U];
-        if (a0->coeff == UINT64_C(1) && b0->wire == a0->wire &&
-            b0->coeff == UINT64_C(1) && b1->wire == 0U &&
-            b1->coeff == (UINT64_C(0) - UINT64_C(1))) {
+        if (rsmt_term_is_pos(a0, UINT64_C(1)) && b0->wire == a0->wire &&
+            rsmt_term_is_pos(b0, UINT64_C(1)) && b1->wire == 0U &&
+            rsmt_term_is_neg1(sys, b1)) {
             if (out_w) *out_w = a0->wire;
             return true;
         }
@@ -1396,13 +1781,15 @@ static bool rsmt_is_bit_decomp_con(const r1cs_sys_t *sys, const r1cs_con_t *c,
      * ((_ extract k k) w_target) = ((_ extract 0 0) b_k) (and 0 for missing k). */
     if (c->b_len != 1U || c->c_len != 1U || c->a_len == 0U || c->a_len > 64U) return false;
     const r1cs_term_t *b0 = &sys->terms[c->b_off];
-    if (b0->wire != 0U || b0->coeff != UINT64_C(1)) return false;
-    if (sys->terms[c->c_off].coeff != UINT64_C(1)) return false;
+    if (b0->wire != 0U || !rsmt_term_is_pos(b0, UINT64_C(1))) return false;
+    if (!rsmt_term_is_pos(&sys->terms[c->c_off], UINT64_C(1))) return false;
     uint64_t seen = UINT64_C(0);
     for (uint32_t i = 0U; i < c->a_len; ++i) {
         const r1cs_term_t *t = &sys->terms[c->a_off + i];
         uint32_t sh = 0U;
-        if (t->wire >= R1CS_MAX_VARS || bool_proved[t->wire] == 0U) return false;
+        if (t->kind != R1CS_CK_POS || t->wire >= R1CS_MAX_VARS || bool_proved[t->wire] == 0U) {
+            return false;
+        }
         if (!rsmt_pow2_shift(t->coeff, &sh) || sh >= 64U) return false;
         uint64_t bit = UINT64_C(1) << sh;
         if ((seen & bit) != UINT64_C(0)) return false;
@@ -1757,24 +2144,55 @@ static bool rsmt_eval_node(r1cs_smt_t *c, const seed_unit_t *u, const seed_fn_de
     }
 }
 
+static void rsmt_put_w_u64(const r1cs_sys_t *sys, seed_buf_t *b, uint32_t id) {
+    if (sys->bn254_mode) {
+        seed_buf_puts(b, "((_ extract 63 0) ");
+        rsmt_put_w(b, id);
+        seed_buf_putc(b, ')');
+    } else {
+        rsmt_put_w(b, id);
+    }
+}
+
 static void rsmt_emit_witness_def(const r1cs_sys_t *sys, uint32_t i, seed_buf_t *b) {
     const r1cs_var_t *v = &sys->vars[i];
     if (v->op == (uint8_t)RW_PARAM) {
         seed_buf_puts(b, "(declare-const ");
-        rsmt_put_w(b, i);
-        seed_buf_puts(b, " (_ BitVec 64))\n");
-        if (v->is_bool != 0U) {
-            seed_buf_puts(b, "(assert (or (= ");
+        if (sys->bn254_mode) {
+            seed_buf_puts(b, "pin");
+            seed_buf_put_u64(b, (uint64_t)i);
+            seed_buf_puts(b, " (_ BitVec 64))\n(define-const ");
             rsmt_put_w(b, i);
-            seed_buf_puts(b, " #x0000000000000000) (= ");
+            seed_buf_puts(b, " (_ BitVec 256) ((_ zero_extend 192) pin");
+            seed_buf_put_u64(b, (uint64_t)i);
+            seed_buf_puts(b, "))\n");
+            if (v->is_bool != 0U) {
+                seed_buf_puts(b, "(assert (or (= pin");
+                seed_buf_put_u64(b, (uint64_t)i);
+                seed_buf_puts(b, " #x0000000000000000) (= pin");
+                seed_buf_put_u64(b, (uint64_t)i);
+                seed_buf_puts(b, " #x0000000000000001)))\n");
+            }
+        } else {
             rsmt_put_w(b, i);
-            seed_buf_puts(b, " #x0000000000000001)))\n");
+            seed_buf_puts(b, " (_ BitVec 64))\n");
+            if (v->is_bool != 0U) {
+                seed_buf_puts(b, "(assert (or (= ");
+                rsmt_put_w(b, i);
+                seed_buf_puts(b, " #x0000000000000000) (= ");
+                rsmt_put_w(b, i);
+                seed_buf_puts(b, " #x0000000000000001)))\n");
+            }
         }
         return;
     }
     seed_buf_puts(b, "(define-const ");
     rsmt_put_w(b, i);
-    seed_buf_puts(b, " (_ BitVec 64) ");
+    if (sys->bn254_mode) {
+        seed_buf_puts(b, " (_ BitVec 256) ((_ zero_extend 192) ");
+    } else {
+        seed_buf_puts(b, " (_ BitVec 64) ");
+    }
     switch ((r1cs_wit_op_t)v->op) {
     case RW_ONE:
         seed_buf_puts(b, "#x0000000000000001");
@@ -1784,89 +2202,117 @@ static void rsmt_emit_witness_def(const r1cs_sys_t *sys, uint32_t i, seed_buf_t 
         break;
     case RW_BIT:
         seed_buf_puts(b, "(bvand (bvlshr ");
-        rsmt_put_w(b, v->a);
+        rsmt_put_w_u64(sys, b, v->a);
         seed_buf_putc(b, ' ');
         rsmt_put_hex64(b, (uint64_t)v->b);
         seed_buf_puts(b, ") #x0000000000000001)");
         break;
     case RW_ADD:
         seed_buf_puts(b, "(bvadd ");
-        rsmt_put_w(b, v->a);
+        rsmt_put_w_u64(sys, b, v->a);
         seed_buf_putc(b, ' ');
-        rsmt_put_w(b, v->b);
+        rsmt_put_w_u64(sys, b, v->b);
         seed_buf_putc(b, ')');
+        break;
+    case RW_ADD_CARRY:
+        seed_buf_puts(b, "(ite (bvult (bvadd ");
+        rsmt_put_w_u64(sys, b, v->a);
+        seed_buf_putc(b, ' ');
+        rsmt_put_w_u64(sys, b, v->b);
+        seed_buf_puts(b, ") ");
+        rsmt_put_w_u64(sys, b, v->a);
+        seed_buf_puts(b, ") #x0000000000000001 #x0000000000000000)");
         break;
     case RW_SUB:
         seed_buf_puts(b, "(bvsub ");
-        rsmt_put_w(b, v->a);
+        rsmt_put_w_u64(sys, b, v->a);
         seed_buf_putc(b, ' ');
-        rsmt_put_w(b, v->b);
+        rsmt_put_w_u64(sys, b, v->b);
         seed_buf_putc(b, ')');
+        break;
+    case RW_SUB_BORROW:
+        seed_buf_puts(b, "(ite (bvult ");
+        rsmt_put_w_u64(sys, b, v->a);
+        seed_buf_putc(b, ' ');
+        rsmt_put_w_u64(sys, b, v->b);
+        seed_buf_puts(b, ") #x0000000000000001 #x0000000000000000)");
         break;
     case RW_MUL:
         seed_buf_puts(b, "(bvmul ");
-        rsmt_put_w(b, v->a);
+        rsmt_put_w_u64(sys, b, v->a);
         seed_buf_putc(b, ' ');
-        rsmt_put_w(b, v->b);
+        rsmt_put_w_u64(sys, b, v->b);
         seed_buf_putc(b, ')');
+        break;
+    case RW_MUL_HI:
+        seed_buf_puts(b, "((_ extract 127 64) (bvmul ((_ zero_extend 64) ");
+        rsmt_put_w_u64(sys, b, v->a);
+        seed_buf_puts(b, ") ((_ zero_extend 64) ");
+        rsmt_put_w_u64(sys, b, v->b);
+        seed_buf_puts(b, ")))");
         break;
     case RW_AND:
         seed_buf_puts(b, "(bvand ");
-        rsmt_put_w(b, v->a);
+        rsmt_put_w_u64(sys, b, v->a);
         seed_buf_putc(b, ' ');
-        rsmt_put_w(b, v->b);
+        rsmt_put_w_u64(sys, b, v->b);
         seed_buf_putc(b, ')');
         break;
     case RW_OR:
         seed_buf_puts(b, "(bvor ");
-        rsmt_put_w(b, v->a);
+        rsmt_put_w_u64(sys, b, v->a);
         seed_buf_putc(b, ' ');
-        rsmt_put_w(b, v->b);
+        rsmt_put_w_u64(sys, b, v->b);
         seed_buf_putc(b, ')');
         break;
     case RW_XOR:
         seed_buf_puts(b, "(bvxor ");
-        rsmt_put_w(b, v->a);
+        rsmt_put_w_u64(sys, b, v->a);
         seed_buf_putc(b, ' ');
-        rsmt_put_w(b, v->b);
+        rsmt_put_w_u64(sys, b, v->b);
         seed_buf_putc(b, ')');
         break;
     case RW_NOT_BIT:
         seed_buf_puts(b, "(bvsub #x0000000000000001 ");
-        rsmt_put_w(b, v->a);
+        rsmt_put_w_u64(sys, b, v->a);
+        seed_buf_putc(b, ')');
+        break;
+    case RW_BNOT:
+        seed_buf_puts(b, "(bvnot ");
+        rsmt_put_w_u64(sys, b, v->a);
         seed_buf_putc(b, ')');
         break;
     case RW_SHL_C:
         seed_buf_puts(b, "(bvshl ");
-        rsmt_put_w(b, v->a);
+        rsmt_put_w_u64(sys, b, v->a);
         seed_buf_putc(b, ' ');
         rsmt_put_hex64(b, (uint64_t)v->b);
         seed_buf_putc(b, ')');
         break;
     case RW_SHR_C:
         seed_buf_puts(b, "(bvlshr ");
-        rsmt_put_w(b, v->a);
+        rsmt_put_w_u64(sys, b, v->a);
         seed_buf_putc(b, ' ');
         rsmt_put_hex64(b, (uint64_t)v->b);
         seed_buf_putc(b, ')');
         break;
     case RW_LIN_PACK_SHR:
         seed_buf_puts(b, "(bvlshr ");
-        rsmt_put_w(b, v->a);
+        rsmt_put_w_u64(sys, b, v->a);
         seed_buf_puts(b, " (r_mask_sh ");
-        rsmt_put_w(b, v->b);
+        rsmt_put_w_u64(sys, b, v->b);
         seed_buf_puts(b, "))");
         break;
     case RW_ROTL_C:
         seed_buf_puts(b, "(r_rotl ");
-        rsmt_put_w(b, v->a);
+        rsmt_put_w_u64(sys, b, v->a);
         seed_buf_putc(b, ' ');
         rsmt_put_hex64(b, (uint64_t)v->b);
         seed_buf_putc(b, ')');
         break;
     case RW_ROTR_C:
         seed_buf_puts(b, "(r_rotr ");
-        rsmt_put_w(b, v->a);
+        rsmt_put_w_u64(sys, b, v->a);
         seed_buf_putc(b, ' ');
         rsmt_put_hex64(b, (uint64_t)v->b);
         seed_buf_putc(b, ')');
@@ -1874,23 +2320,30 @@ static void rsmt_emit_witness_def(const r1cs_sys_t *sys, uint32_t i, seed_buf_t 
     case RW_POPCNT:
     case RW_SUM_BITS:
         seed_buf_puts(b, "(r_popcnt ");
-        rsmt_put_w(b, v->a);
+        rsmt_put_w_u64(sys, b, v->a);
         seed_buf_putc(b, ')');
         break;
     case RW_SELECT:
         seed_buf_puts(b, "(ite (= ");
-        rsmt_put_w(b, v->a);
+        rsmt_put_w_u64(sys, b, v->a);
         seed_buf_puts(b, " #x0000000000000001) ");
-        rsmt_put_w(b, v->b);
+        rsmt_put_w_u64(sys, b, v->b);
         seed_buf_putc(b, ' ');
-        rsmt_put_w(b, v->c);
+        rsmt_put_w_u64(sys, b, v->c);
         seed_buf_putc(b, ')');
+        break;
+    case RW_COPY:
+        rsmt_put_w_u64(sys, b, v->a);
         break;
     default:
         seed_buf_puts(b, "#x0000000000000000");
         break;
     }
-    seed_buf_puts(b, ")\n");
+    if (sys->bn254_mode) {
+        seed_buf_puts(b, "))\n");
+    } else {
+        seed_buf_puts(b, ")\n");
+    }
 }
 
 static int32_t r1cs_run_z3(const char *script, size_t len) {
@@ -1908,7 +2361,7 @@ static int32_t r1cs_run_z3(const char *script, size_t len) {
     const char *z3 = getenv("SEED_Z3");
     if (!z3 || z3[0] == '\0') z3 = "z3";
     char cmd[256];
-    snprintf(cmd, sizeof(cmd), "%s -T:15 %s 2>/dev/null", z3, path);
+    snprintf(cmd, sizeof(cmd), "%s -T:60 %s 2>/dev/null", z3, path);
     FILE *pp = popen(cmd, "r");
     if (!pp) {
         (void)remove(path);
@@ -1932,15 +2385,22 @@ static uint8_t g_r1cs_bool_proved[R1CS_MAX_VARS];
 
 static bool rsmt_is_const_con(const r1cs_sys_t *sys, const r1cs_con_t *c,
                               uint32_t *out_w, uint64_t *out_val) {
-    if (c->a_len == 1U && c->b_len == 1U && c->c_len == 1U) {
-        const r1cs_term_t *a0 = &sys->terms[c->a_off];
+    if (c->b_len == 1U && c->c_len == 1U) {
         const r1cs_term_t *b0 = &sys->terms[c->b_off];
         const r1cs_term_t *c0 = &sys->terms[c->c_off];
-        if (a0->wire == 0U && b0->wire == 0U && b0->coeff == UINT64_C(1) &&
-            c0->coeff == UINT64_C(1)) {
-            if (out_w) *out_w = c0->wire;
-            if (out_val) *out_val = a0->coeff;
-            return true;
+        if (b0->wire == 0U && rsmt_term_is_pos(b0, UINT64_C(1)) &&
+            rsmt_term_is_pos(c0, UINT64_C(1))) {
+            if (c->a_len == 0U) {
+                if (out_w) *out_w = c0->wire;
+                if (out_val) *out_val = UINT64_C(0);
+                return true;
+            }
+            if (c->a_len == 1U && sys->terms[c->a_off].wire == 0U &&
+                sys->terms[c->a_off].kind == R1CS_CK_POS) {
+                if (out_w) *out_w = c0->wire;
+                if (out_val) *out_val = sys->terms[c->a_off].coeff;
+                return true;
+            }
         }
     }
     return false;
@@ -1954,8 +2414,8 @@ static bool rsmt_is_bool_gate_out(const r1cs_sys_t *sys, const r1cs_con_t *c,
         const r1cs_term_t *a0 = &sys->terms[c->a_off];
         const r1cs_term_t *b0 = &sys->terms[c->b_off];
         const r1cs_term_t *c0 = &sys->terms[c->c_off];
-        if (a0->coeff == UINT64_C(1) && b0->coeff == UINT64_C(1) && c0->coeff == UINT64_C(1) &&
-            bp[a0->wire] != 0U && bp[b0->wire] != 0U) {
+        if (rsmt_term_is_pos(a0, UINT64_C(1)) && rsmt_term_is_pos(b0, UINT64_C(1)) &&
+            rsmt_term_is_pos(c0, UINT64_C(1)) && bp[a0->wire] != 0U && bp[b0->wire] != 0U) {
             *out_w = c0->wire;
             return true;
         }
@@ -1964,9 +2424,9 @@ static bool rsmt_is_bool_gate_out(const r1cs_sys_t *sys, const r1cs_con_t *c,
         const r1cs_term_t *a0 = &sys->terms[c->a_off];
         const r1cs_term_t *b0 = &sys->terms[c->b_off];
         const r1cs_term_t *c2 = &sys->terms[c->c_off + 2U];
-        if ((a0->coeff == UINT64_C(1) || a0->coeff == UINT64_C(2)) &&
-            b0->coeff == UINT64_C(1) && bp[a0->wire] != 0U && bp[b0->wire] != 0U &&
-            c2->coeff == (UINT64_C(0) - UINT64_C(1))) {
+        if ((rsmt_term_is_pos(a0, UINT64_C(1)) || rsmt_term_is_pos(a0, UINT64_C(2))) &&
+            rsmt_term_is_pos(b0, UINT64_C(1)) && bp[a0->wire] != 0U && bp[b0->wire] != 0U &&
+            rsmt_term_is_neg1(sys, c2)) {
             *out_w = c2->wire;
             return true;
         }
@@ -1976,9 +2436,10 @@ static bool rsmt_is_bool_gate_out(const r1cs_sys_t *sys, const r1cs_con_t *c,
         const r1cs_term_t *a1 = &sys->terms[c->a_off + 1U];
         const r1cs_term_t *b0 = &sys->terms[c->b_off];
         const r1cs_term_t *c0 = &sys->terms[c->c_off];
-        if (a0->wire == 0U && a0->coeff == UINT64_C(1) &&
-            a1->coeff == (UINT64_C(0) - UINT64_C(1)) && bp[a1->wire] != 0U &&
-            b0->wire == 0U && b0->coeff == UINT64_C(1) && c0->coeff == UINT64_C(1)) {
+        if (a0->wire == 0U && rsmt_term_is_pos(a0, UINT64_C(1)) &&
+            rsmt_term_is_neg1(sys, a1) && bp[a1->wire] != 0U &&
+            b0->wire == 0U && rsmt_term_is_pos(b0, UINT64_C(1)) &&
+            rsmt_term_is_pos(c0, UINT64_C(1))) {
             *out_w = c0->wire;
             return true;
         }
@@ -1996,9 +2457,9 @@ static bool rsmt_is_select_con(const r1cs_sys_t *sys, const r1cs_con_t *c,
         const r1cs_term_t *b1 = &sys->terms[c->b_off + 1U];
         const r1cs_term_t *c0 = &sys->terms[c->c_off];
         const r1cs_term_t *c1 = &sys->terms[c->c_off + 1U];
-        if (a0->coeff == UINT64_C(1) && bp[a0->wire] != 0U &&
-            b0->coeff == UINT64_C(1) && b1->coeff == (UINT64_C(0) - UINT64_C(1)) &&
-            c0->coeff == UINT64_C(1) && c1->coeff == (UINT64_C(0) - UINT64_C(1)) &&
+        if (rsmt_term_is_pos(a0, UINT64_C(1)) && bp[a0->wire] != 0U &&
+            rsmt_term_is_pos(b0, UINT64_C(1)) && rsmt_term_is_neg1(sys, b1) &&
+            rsmt_term_is_pos(c0, UINT64_C(1)) && rsmt_term_is_neg1(sys, c1) &&
             b1->wire == c1->wire) {
             if (out_s) *out_s = a0->wire;
             if (out_t) *out_t = b0->wire;
@@ -2331,6 +2792,838 @@ int seed_r1cs_verify_equiv(const seed_unit_t *u, const char *fn_name, seed_buf_t
         return 0;
     }
     seed_buf_puts(report, "R1CS_VERIFY_FAIL fn=");
+    seed_buf_puts(report, fn_name);
+    seed_buf_puts(report, " vars=");
+    seed_buf_put_u64(report, (uint64_t)sys->var_count);
+    seed_buf_puts(report, " cons=");
+    seed_buf_put_u64(report, (uint64_t)sys->con_count);
+    seed_buf_puts(report, " soundness=");
+    seed_buf_puts(report, (snd == 0) ? "PROVED" : (snd == 1 ? "REFUTED" : "UNKNOWN"));
+    seed_buf_puts(report, " completeness=");
+    seed_buf_puts(report, (cmp == 0) ? "PROVED" : (cmp == 1 ? "REFUTED" : "UNKNOWN"));
+    seed_buf_putc(report, '\n');
+    return (snd == 1 || cmp == 1) ? 1 : 2;
+}
+
+/* ============================================================================
+ * BN254 Prime-Field (F_r) iden3 `.r1cs` v1 / `.wtns` v2 & Z3 Equivalence
+ * ============================================================================ */
+
+static uint32_t r1cs_iden3_wire(const r1cs_sys_t *sys, uint32_t w) {
+    /* Official iden3 layout built in r1cs_build_fn_mode:
+     *   w0 = 1, w1 = pub_out, w2..w(1+nPubIn) = pub_in,
+     *   w(2+nPubIn)..w(1+nPubIn+nPrvIn) = Secret<T> prv_in, rest = private */
+    if (w >= sys->var_count) return w;
+    return sys->iden3_map[w];
+}
+
+typedef struct {
+    uint32_t wire;
+    r1cs_fr_t coeff;
+} r1cs_fr_term_t;
+
+static uint32_t r1cs_bn254_combine_lc(const r1cs_sys_t *sys, uint32_t off, uint32_t len,
+                                      r1cs_fr_term_t *dst, uint32_t cap) {
+    uint32_t out_n = 0U;
+    for (uint32_t i = 0U; i < len; ++i) {
+        const r1cs_term_t *t = &sys->terms[off + i];
+        uint32_t iw = r1cs_iden3_wire(sys, t->wire);
+        r1cs_fr_t c = r1cs_term_fr(t);
+        if (r1cs_fr_is_zero(c)) continue;
+        bool found = false;
+        for (uint32_t j = 0U; j < out_n; ++j) {
+            if (dst[j].wire == iw) {
+                dst[j].coeff = r1cs_fr_add(dst[j].coeff, c);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            if (out_n >= cap) return UINT32_C(0xFFFFFFFF);
+            dst[out_n].wire = iw;
+            dst[out_n].coeff = c;
+            out_n++;
+        }
+    }
+    uint32_t kept = 0U;
+    for (uint32_t i = 0U; i < out_n; ++i) {
+        if (!r1cs_fr_is_zero(dst[i].coeff)) {
+            dst[kept++] = dst[i];
+        }
+    }
+    return kept;
+}
+
+static uint64_t g_r1cs_wit_u64[R1CS_MAX_VARS];
+static r1cs_fr_t g_r1cs_wit_fr[R1CS_MAX_VARS];
+static uint8_t g_r1cs_u64_proved[R1CS_MAX_VARS];
+
+static void r1cs_bn254_write_lc(const r1cs_sys_t *sys, uint32_t off, uint32_t len,
+                                seed_buf_t *out, bool *ok) {
+    r1cs_fr_term_t lc[R1CS_MAX_LC_COMBINE];
+    uint32_t n = r1cs_bn254_combine_lc(sys, off, len, lc, R1CS_MAX_LC_COMBINE);
+    if (n == UINT32_C(0xFFFFFFFF)) {
+        *ok = false;
+        return;
+    }
+    r1cs_buf_put_u32_le(out, n);
+    for (uint32_t i = 0U; i < n; ++i) {
+        r1cs_buf_put_u32_le(out, lc[i].wire);
+        r1cs_buf_put_fr_le(out, lc[i].coeff);
+    }
+}
+
+static size_t r1cs_bn254_lc_bytes(const r1cs_sys_t *sys, uint32_t off, uint32_t len, bool *ok) {
+    r1cs_fr_term_t lc[R1CS_MAX_LC_COMBINE];
+    uint32_t n = r1cs_bn254_combine_lc(sys, off, len, lc, R1CS_MAX_LC_COMBINE);
+    if (n == UINT32_C(0xFFFFFFFF)) {
+        *ok = false;
+        return 0U;
+    }
+    return 4U + ((size_t)n * 36U);
+}
+
+bool seed_emit_r1cs_bn254_iden3(const seed_unit_t *u, const char *fn_name, seed_buf_t *out,
+                                uint32_t *out_vars, uint32_t *out_cons) {
+    if (!u || !fn_name || !out || !out->buf) return false;
+    int32_t fi = -1;
+    if (!r1cs_build_fn_mode(&g_r1cs, u, fn_name, true, &fi)) return false;
+    const r1cs_sys_t *sys = &g_r1cs;
+    if (sys->var_count < (2U + sys->param_count)) return false;
+
+    if (out_vars) *out_vars = sys->var_count;
+    if (out_cons) *out_cons = sys->con_count;
+
+    bool ok = true;
+    size_t sec2_bytes = 0U;
+    for (uint32_t i = 0U; i < sys->con_count && ok; ++i) {
+        const r1cs_con_t *c = &sys->cons[i];
+        sec2_bytes += r1cs_bn254_lc_bytes(sys, c->a_off, c->a_len, &ok);
+        sec2_bytes += r1cs_bn254_lc_bytes(sys, c->b_off, c->b_len, &ok);
+        sec2_bytes += r1cs_bn254_lc_bytes(sys, c->c_off, c->c_len, &ok);
+    }
+    if (!ok) return false;
+
+    /* File header: "r1cs", version=1, nSections=3 */
+    r1cs_buf_write(out, "r1cs", 4U);
+    r1cs_buf_put_u32_le(out, UINT32_C(1));
+    r1cs_buf_put_u32_le(out, UINT32_C(3));
+
+    /* Section 1: Header (64 bytes) */
+    r1cs_buf_put_u32_le(out, UINT32_C(1));
+    r1cs_buf_put_u64_le(out, UINT64_C(64));
+    r1cs_buf_put_u32_le(out, UINT32_C(32));
+    r1cs_buf_put_fr_le(out, k_bn254_r);
+    r1cs_buf_put_u32_le(out, sys->var_count);
+    r1cs_buf_put_u32_le(out, UINT32_C(1)); /* nPubOut = 1 (w1) */
+    r1cs_buf_put_u32_le(out, sys->pub_in_count); /* nPubIn */
+    r1cs_buf_put_u32_le(out, sys->prv_in_count); /* nPrvIn */
+    r1cs_buf_put_u64_le(out, (uint64_t)sys->var_count); /* nLabels */
+    r1cs_buf_put_u32_le(out, sys->con_count);
+
+    /* Section 2: Constraints */
+    r1cs_buf_put_u32_le(out, UINT32_C(2));
+    r1cs_buf_put_u64_le(out, (uint64_t)sec2_bytes);
+    for (uint32_t i = 0U; i < sys->con_count && ok && !out->overflow; ++i) {
+        const r1cs_con_t *c = &sys->cons[i];
+        r1cs_bn254_write_lc(sys, c->a_off, c->a_len, out, &ok);
+        r1cs_bn254_write_lc(sys, c->b_off, c->b_len, out, &ok);
+        r1cs_bn254_write_lc(sys, c->c_off, c->c_len, out, &ok);
+    }
+    if (!ok || out->overflow) return false;
+
+    /* Section 3: Wire2LabelId map */
+    r1cs_buf_put_u32_le(out, UINT32_C(3));
+    r1cs_buf_put_u64_le(out, (uint64_t)sys->var_count * UINT64_C(8));
+    for (uint32_t i = 0U; i < sys->var_count && !out->overflow; ++i) {
+        r1cs_buf_put_u64_le(out, (uint64_t)i);
+    }
+    return !out->overflow;
+}
+
+static bool r1cs_bn254_eval_wit(const r1cs_sys_t *sys, const uint64_t *args, uint32_t argc) {
+    for (uint32_t i = 0U; i < sys->var_count; ++i) {
+        const r1cs_var_t *v = &sys->vars[i];
+        uint64_t val = UINT64_C(0);
+        switch ((r1cs_wit_op_t)v->op) {
+        case RW_ONE:
+            val = UINT64_C(1);
+            break;
+        case RW_CONST:
+            val = v->val;
+            break;
+        case RW_PARAM:
+            val = (v->a < argc && args) ? args[v->a] : UINT64_C(0);
+            break;
+        case RW_BIT:
+            val = (g_r1cs_wit_u64[v->a] >> (v->b & 63U)) & UINT64_C(1);
+            break;
+        case RW_ADD:
+            val = g_r1cs_wit_u64[v->a] + g_r1cs_wit_u64[v->b];
+            break;
+        case RW_ADD_CARRY: {
+            uint64_t va = g_r1cs_wit_u64[v->a];
+            uint64_t vb = g_r1cs_wit_u64[v->b];
+            val = ((va + vb) < va) ? UINT64_C(1) : UINT64_C(0);
+            break;
+        }
+        case RW_SUB:
+            val = g_r1cs_wit_u64[v->a] - g_r1cs_wit_u64[v->b];
+            break;
+        case RW_SUB_BORROW:
+            val = (g_r1cs_wit_u64[v->a] < g_r1cs_wit_u64[v->b]) ? UINT64_C(1) : UINT64_C(0);
+            break;
+        case RW_MUL:
+            val = g_r1cs_wit_u64[v->a] * g_r1cs_wit_u64[v->b];
+            break;
+        case RW_MUL_HI: {
+            uint64_t hi = UINT64_C(0), lo = UINT64_C(0);
+            r1cs_mul64_wide(g_r1cs_wit_u64[v->a], g_r1cs_wit_u64[v->b], &hi, &lo);
+            val = hi;
+            break;
+        }
+        case RW_AND:
+            val = g_r1cs_wit_u64[v->a] & g_r1cs_wit_u64[v->b];
+            break;
+        case RW_OR:
+            val = g_r1cs_wit_u64[v->a] | g_r1cs_wit_u64[v->b];
+            break;
+        case RW_XOR:
+            val = g_r1cs_wit_u64[v->a] ^ g_r1cs_wit_u64[v->b];
+            break;
+        case RW_NOT_BIT:
+            val = UINT64_C(1) - (g_r1cs_wit_u64[v->a] & UINT64_C(1));
+            break;
+        case RW_BNOT:
+            val = ~g_r1cs_wit_u64[v->a];
+            break;
+        case RW_SHL_C:
+            val = g_r1cs_wit_u64[v->a] << (v->b & 63U);
+            break;
+        case RW_SHR_C:
+            val = g_r1cs_wit_u64[v->a] >> (v->b & 63U);
+            break;
+        case RW_ROTL_C: {
+            uint32_t k = v->b & 63U;
+            uint64_t x = g_r1cs_wit_u64[v->a];
+            val = (k == 0U) ? x : ((x << k) | (x >> (64U - k)));
+            break;
+        }
+        case RW_ROTR_C: {
+            uint32_t k = v->b & 63U;
+            uint64_t x = g_r1cs_wit_u64[v->a];
+            val = (k == 0U) ? x : ((x >> k) | (x << (64U - k)));
+            break;
+        }
+        case RW_LIN_PACK_SHR:
+            val = g_r1cs_wit_u64[v->a] >> (g_r1cs_wit_u64[v->b] & 63U);
+            break;
+        case RW_POPCNT:
+        case RW_SUM_BITS: {
+            uint64_t x = g_r1cs_wit_u64[v->a];
+            uint64_t cnt = UINT64_C(0);
+            for (uint32_t b = 0U; b < 64U; ++b) {
+                cnt += (x >> b) & UINT64_C(1);
+            }
+            val = cnt;
+            break;
+        }
+        case RW_SELECT:
+            val = (g_r1cs_wit_u64[v->a] != UINT64_C(0)) ? g_r1cs_wit_u64[v->b]
+                                                        : g_r1cs_wit_u64[v->c];
+            break;
+        case RW_COPY:
+            val = g_r1cs_wit_u64[v->a];
+            break;
+        default:
+            return false;
+        }
+        g_r1cs_wit_u64[i] = val;
+        g_r1cs_wit_fr[r1cs_iden3_wire(sys, i)] = r1cs_fr_from_u64(val);
+    }
+    return true;
+}
+
+static r1cs_fr_t r1cs_bn254_eval_lc_fr(const r1cs_sys_t *sys, uint32_t off, uint32_t len) {
+    r1cs_fr_t acc = r1cs_fr_zero();
+    for (uint32_t i = 0U; i < len; ++i) {
+        const r1cs_term_t *t = &sys->terms[off + i];
+        uint32_t iw = r1cs_iden3_wire(sys, t->wire);
+        r1cs_fr_t c = r1cs_term_fr(t);
+        r1cs_fr_t w = g_r1cs_wit_fr[iw];
+        r1cs_fr_t prod;
+        if (t->kind == R1CS_CK_POS && t->coeff == UINT64_C(1)) {
+            prod = w;
+        } else if (t->kind == R1CS_CK_NEG && t->coeff == UINT64_C(1)) {
+            prod = r1cs_fr_neg(w);
+        } else {
+            prod = r1cs_fr_mul(c, w);
+        }
+        acc = r1cs_fr_add(acc, prod);
+    }
+    return acc;
+}
+
+static bool r1cs_bn254_check_all_cons(const r1cs_sys_t *sys) {
+    for (uint32_t i = 0U; i < sys->con_count; ++i) {
+        const r1cs_con_t *c = &sys->cons[i];
+        r1cs_fr_t av = r1cs_bn254_eval_lc_fr(sys, c->a_off, c->a_len);
+        r1cs_fr_t bv = r1cs_bn254_eval_lc_fr(sys, c->b_off, c->b_len);
+        r1cs_fr_t cv = r1cs_bn254_eval_lc_fr(sys, c->c_off, c->c_len);
+        r1cs_fr_t lhs = r1cs_fr_mul(av, bv);
+        if (!r1cs_fr_eq(lhs, cv)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool seed_emit_wtns_bn254_iden3(const seed_unit_t *u, const char *fn_name,
+                                const uint64_t *args, uint32_t argc, seed_buf_t *out,
+                                uint64_t *out_ret) {
+    if (!u || !fn_name || !out || !out->buf) return false;
+    int32_t fi = -1;
+    if (!r1cs_build_fn_mode(&g_r1cs, u, fn_name, true, &fi)) return false;
+    const r1cs_sys_t *sys = &g_r1cs;
+    if (argc < sys->param_count) return false;
+    if (!r1cs_bn254_eval_wit(sys, args, argc)) return false;
+    if (!r1cs_bn254_check_all_cons(sys)) return false;
+
+    if (out_ret) *out_ret = g_r1cs_wit_u64[sys->out_wire];
+
+    /* File header: "wtns", version=2, nSections=2 */
+    r1cs_buf_write(out, "wtns", 4U);
+    r1cs_buf_put_u32_le(out, UINT32_C(2));
+    r1cs_buf_put_u32_le(out, UINT32_C(2));
+
+    /* Section 1: Header (40 bytes) */
+    r1cs_buf_put_u32_le(out, UINT32_C(1));
+    r1cs_buf_put_u64_le(out, UINT64_C(40));
+    r1cs_buf_put_u32_le(out, UINT32_C(32));
+    r1cs_buf_put_fr_le(out, k_bn254_r);
+    r1cs_buf_put_u32_le(out, sys->var_count);
+
+    /* Section 2: Witness elements in iden3 order */
+    r1cs_buf_put_u32_le(out, UINT32_C(2));
+    r1cs_buf_put_u64_le(out, (uint64_t)sys->var_count * UINT64_C(32));
+    for (uint32_t i = 0U; i < sys->var_count && !out->overflow; ++i) {
+        r1cs_buf_put_fr_le(out, g_r1cs_wit_fr[i]);
+    }
+    return !out->overflow;
+}
+
+/* --- BN254 Z3 QF_BV Equivalence Verifier --- */
+
+static void rsmt_put_fr256(seed_buf_t *b, r1cs_fr_t v) {
+    static const char kHex[17] = "0123456789abcdef";
+    seed_buf_puts(b, "#x");
+    for (int li = 3; li >= 0; --li) {
+        uint64_t w = v.l[li];
+        for (int hi = 15; hi >= 0; --hi) {
+            seed_buf_putc(b, kHex[(w >> (uint32_t)(hi * 4)) & 0xFU]);
+        }
+    }
+}
+
+static void rsmt_bn254_put_u64(seed_buf_t *b, uint64_t v) {
+    rsmt_put_fr256(b, r1cs_fr_from_u64(v));
+}
+
+static void rsmt_bn254_emit_lin512(const r1cs_sys_t *sys, uint32_t off, uint32_t len,
+                                   seed_buf_t *b) {
+    if (len == 0U) {
+        seed_buf_puts(b, "((_ zero_extend 256) ");
+        rsmt_bn254_put_u64(b, UINT64_C(0));
+        seed_buf_putc(b, ')');
+        return;
+    }
+    if (len == 1U) {
+        const r1cs_term_t *t = &sys->terms[off];
+        seed_buf_puts(b, "(bvmul ((_ zero_extend 256) ");
+        rsmt_put_fr256(b, r1cs_term_fr(t));
+        seed_buf_puts(b, ") ((_ zero_extend 256) ");
+        rsmt_put_w(b, t->wire);
+        seed_buf_puts(b, "))");
+        return;
+    }
+    uint32_t mid = len >> 1U;
+    seed_buf_puts(b, "(bvurem (bvadd ");
+    rsmt_bn254_emit_lin512(sys, off, mid, b);
+    seed_buf_putc(b, ' ');
+    rsmt_bn254_emit_lin512(sys, off + mid, len - mid, b);
+    seed_buf_puts(b, ") ((_ zero_extend 256) ");
+    rsmt_put_fr256(b, k_bn254_r);
+    seed_buf_puts(b, "))");
+}
+
+static void rsmt_bn254_emit_con_assert(const r1cs_sys_t *sys, const r1cs_con_t *c,
+                                       uint8_t *bp, uint8_t *u64p, bool emit_assert,
+                                       seed_buf_t *b) {
+    /* Exact algebraic forms over F_r (zero bvurem for all emitted Seed circuits). */
+    uint32_t bw = 0U, ws = 0U, wt = 0U, wf = 0U, ww = 0U;
+    uint64_t cv = UINT64_C(0);
+    if (emit_assert) seed_buf_puts(b, "(assert ");
+
+    if (rsmt_is_bool_con(sys, c, &bw)) {
+        bp[bw] = 1U;
+        u64p[bw] = 1U;
+        seed_buf_puts(b, "(or (= ");
+        rsmt_put_w(b, bw);
+        seed_buf_putc(b, ' ');
+        rsmt_bn254_put_u64(b, UINT64_C(0));
+        seed_buf_puts(b, ") (= ");
+        rsmt_put_w(b, bw);
+        seed_buf_putc(b, ' ');
+        rsmt_bn254_put_u64(b, UINT64_C(1));
+        seed_buf_puts(b, "))");
+    } else if (rsmt_is_const_con(sys, c, &bw, &cv)) {
+        u64p[bw] = 1U;
+        if (cv == UINT64_C(0) || cv == UINT64_C(1)) bp[bw] = 1U;
+        seed_buf_puts(b, "(= ");
+        rsmt_put_w(b, bw);
+        seed_buf_putc(b, ' ');
+        rsmt_bn254_put_u64(b, cv);
+        seed_buf_putc(b, ')');
+    } else if (rsmt_is_select_con(sys, c, bp, &ws, &wt, &wf, &ww)) {
+        if (bp[wt] != 0U && bp[wf] != 0U) bp[ww] = 1U;
+        if (u64p[wt] != 0U && u64p[wf] != 0U) u64p[ww] = 1U;
+        seed_buf_puts(b, "(= ");
+        rsmt_put_w(b, ww);
+        seed_buf_puts(b, " (ite (= ");
+        rsmt_put_w(b, ws);
+        seed_buf_putc(b, ' ');
+        rsmt_bn254_put_u64(b, UINT64_C(1));
+        seed_buf_puts(b, ") ");
+        rsmt_put_w(b, wt);
+        seed_buf_putc(b, ' ');
+        rsmt_put_w(b, wf);
+        seed_buf_puts(b, "))");
+    } else {
+        bool handled = false;
+        /* NOT_BIT: (1 - a) * 1 = c */
+        if (c->a_len == 2U && c->b_len == 1U && c->c_len == 1U) {
+            const r1cs_term_t *a0 = &sys->terms[c->a_off];
+            const r1cs_term_t *a1 = &sys->terms[c->a_off + 1U];
+            const r1cs_term_t *b0 = &sys->terms[c->b_off];
+            const r1cs_term_t *c0 = &sys->terms[c->c_off];
+            if (a0->wire == 0U && rsmt_term_is_pos(a0, UINT64_C(1)) &&
+                rsmt_term_is_neg1(sys, a1) && bp[a1->wire] != 0U &&
+                b0->wire == 0U && rsmt_term_is_pos(b0, UINT64_C(1)) &&
+                rsmt_term_is_pos(c0, UINT64_C(1))) {
+                bp[c0->wire] = 1U;
+                u64p[c0->wire] = 1U;
+                seed_buf_puts(b, "(= ");
+                rsmt_put_w(b, c0->wire);
+                seed_buf_puts(b, " (ite (= ");
+                rsmt_put_w(b, a1->wire);
+                seed_buf_putc(b, ' ');
+                rsmt_bn254_put_u64(b, UINT64_C(1));
+                seed_buf_puts(b, ") ");
+                rsmt_bn254_put_u64(b, UINT64_C(0));
+                seed_buf_putc(b, ' ');
+                rsmt_bn254_put_u64(b, UINT64_C(1));
+                seed_buf_puts(b, "))");
+                handled = true;
+            }
+        }
+        /* AND / OR / XOR on proved boolean wires */
+        if (!handled && c->a_len == 1U && c->b_len == 1U &&
+            bp[sys->terms[c->a_off].wire] != 0U && bp[sys->terms[c->b_off].wire] != 0U) {
+            const r1cs_term_t *a0 = &sys->terms[c->a_off];
+            const r1cs_term_t *b0 = &sys->terms[c->b_off];
+            if (c->c_len == 1U && rsmt_term_is_pos(a0, UINT64_C(1)) &&
+                rsmt_term_is_pos(b0, UINT64_C(1)) &&
+                rsmt_term_is_pos(&sys->terms[c->c_off], UINT64_C(1))) {
+                uint32_t cw = sys->terms[c->c_off].wire;
+                bp[cw] = 1U;
+                u64p[cw] = 1U;
+                seed_buf_puts(b, "(= ");
+                rsmt_put_w(b, cw);
+                seed_buf_puts(b, " (ite (= ");
+                rsmt_put_w(b, a0->wire);
+                seed_buf_putc(b, ' ');
+                rsmt_bn254_put_u64(b, UINT64_C(1));
+                seed_buf_puts(b, ") ");
+                rsmt_put_w(b, b0->wire);
+                seed_buf_putc(b, ' ');
+                rsmt_bn254_put_u64(b, UINT64_C(0));
+                seed_buf_puts(b, "))");
+                handled = true;
+            } else if (c->c_len == 3U &&
+                       (rsmt_term_is_pos(a0, UINT64_C(1)) || rsmt_term_is_pos(a0, UINT64_C(2))) &&
+                       rsmt_term_is_pos(b0, UINT64_C(1)) &&
+                       rsmt_term_is_neg1(sys, &sys->terms[c->c_off + 2U])) {
+                const r1cs_term_t *c0 = &sys->terms[c->c_off];
+                const r1cs_term_t *c1 = &sys->terms[c->c_off + 1U];
+                const r1cs_term_t *c2 = &sys->terms[c->c_off + 2U];
+                if (rsmt_term_is_pos(c0, UINT64_C(1)) && rsmt_term_is_pos(c1, UINT64_C(1)) &&
+                    c0->wire == a0->wire && c1->wire == b0->wire) {
+                    bp[c2->wire] = 1U;
+                    u64p[c2->wire] = 1U;
+                    bool is_xor = (a0->coeff == UINT64_C(2));
+                    seed_buf_puts(b, "(= ");
+                    rsmt_put_w(b, c2->wire);
+                    seed_buf_puts(b, " (ite (= ");
+                    rsmt_put_w(b, a0->wire);
+                    seed_buf_putc(b, ' ');
+                    rsmt_bn254_put_u64(b, UINT64_C(1));
+                    seed_buf_puts(b, ") ");
+                    if (is_xor) {
+                        seed_buf_puts(b, "(bvsub ");
+                        rsmt_bn254_put_u64(b, UINT64_C(1));
+                        seed_buf_putc(b, ' ');
+                        rsmt_put_w(b, b0->wire);
+                        seed_buf_putc(b, ')');
+                    } else {
+                        rsmt_bn254_put_u64(b, UINT64_C(1));
+                    }
+                    seed_buf_putc(b, ' ');
+                    rsmt_put_w(b, b0->wire);
+                    seed_buf_puts(b, "))");
+                    handled = true;
+                }
+            }
+        }
+        /* POPCNT / sum of bits (max 64 < 128 << r) */
+        if (!handled && rsmt_is_bit_sum_con(sys, c, bp)) {
+            uint32_t cw = sys->terms[c->c_off].wire;
+            u64p[cw] = 1U;
+            seed_buf_puts(b, "(= ");
+            rsmt_put_w(b, cw);
+            seed_buf_puts(b, " ((_ zero_extend 249) ");
+            rsmt_emit_bit_sum_range(sys, c->a_off, c->a_len, b);
+            seed_buf_puts(b, "))");
+            handled = true;
+        }
+        /* Unique 64-bit decomposition / pack (max 2^64-1 << r) */
+        if (!handled && rsmt_is_bit_decomp_con(sys, c, bp)) {
+            uint32_t bit_wire[64];
+            uint8_t has_bit[64];
+            for (uint32_t k = 0U; k < 64U; ++k) {
+                bit_wire[k] = 0U;
+                has_bit[k] = 0U;
+            }
+            for (uint32_t i = 0U; i < c->a_len; ++i) {
+                const r1cs_term_t *t = &sys->terms[c->a_off + i];
+                uint32_t sh = 0U;
+                if (rsmt_pow2_shift(t->coeff, &sh) && sh < 64U) {
+                    bit_wire[sh] = t->wire;
+                    has_bit[sh] = 1U;
+                }
+            }
+            uint32_t cw = sys->terms[c->c_off].wire;
+            u64p[cw] = 1U;
+            seed_buf_puts(b, "(= ");
+            rsmt_put_w(b, cw);
+            seed_buf_puts(b, " ((_ zero_extend 192) ");
+            for (uint32_t i = 63U; i > 0U; --i) seed_buf_puts(b, "(concat ");
+            for (int k = 63; k >= 0; --k) {
+                if (has_bit[k] != 0U) {
+                    seed_buf_puts(b, "((_ extract 0 0) ");
+                    rsmt_put_w(b, bit_wire[k]);
+                    seed_buf_putc(b, ')');
+                } else {
+                    seed_buf_puts(b, "#b0");
+                }
+                if (k > 0) seed_buf_putc(b, ' ');
+            }
+            for (uint32_t i = 63U; i > 0U; --i) seed_buf_putc(b, ')');
+            seed_buf_puts(b, "))");
+            handled = true;
+        }
+        /* COPY: a * 1 = c */
+        if (!handled && c->a_len == 1U && c->b_len == 1U && c->c_len == 1U &&
+            rsmt_term_is_pos(&sys->terms[c->a_off], UINT64_C(1)) &&
+            sys->terms[c->b_off].wire == 0U &&
+            rsmt_term_is_pos(&sys->terms[c->b_off], UINT64_C(1)) &&
+            rsmt_term_is_pos(&sys->terms[c->c_off], UINT64_C(1))) {
+            uint32_t aw = sys->terms[c->a_off].wire;
+            uint32_t cw = sys->terms[c->c_off].wire;
+            if (bp[aw] != 0U) bp[cw] = 1U;
+            if (u64p[aw] != 0U) u64p[cw] = 1U;
+            seed_buf_puts(b, "(= ");
+            rsmt_put_w(b, aw);
+            seed_buf_putc(b, ' ');
+            rsmt_put_w(b, cw);
+            seed_buf_putc(b, ')');
+            handled = true;
+        }
+        /* ADD_BN254: (a + b) * 1 = out + carry * 2^64 (values < 2^65 << r) */
+        if (!handled && c->b_len == 1U && sys->terms[c->b_off].wire == 0U &&
+            rsmt_term_is_pos(&sys->terms[c->b_off], UINT64_C(1)) && c->c_len == 2U &&
+            rsmt_term_is_pos(&sys->terms[c->c_off], UINT64_C(1)) &&
+            sys->terms[c->c_off + 1U].kind == R1CS_CK_POW2_64 &&
+            u64p[sys->terms[c->c_off].wire] != 0U &&
+            bp[sys->terms[c->c_off + 1U].wire] != 0U) {
+            const r1cs_term_t *c0 = &sys->terms[c->c_off];
+            const r1cs_term_t *c1 = &sys->terms[c->c_off + 1U];
+            if (c->a_len == 2U && rsmt_term_is_pos(&sys->terms[c->a_off], UINT64_C(1)) &&
+                rsmt_term_is_pos(&sys->terms[c->a_off + 1U], UINT64_C(1)) &&
+                u64p[sys->terms[c->a_off].wire] != 0U &&
+                u64p[sys->terms[c->a_off + 1U].wire] != 0U) {
+                seed_buf_puts(b, "(= (bvadd ");
+                rsmt_put_w(b, sys->terms[c->a_off].wire);
+                seed_buf_putc(b, ' ');
+                rsmt_put_w(b, sys->terms[c->a_off + 1U].wire);
+                seed_buf_puts(b, ") (bvadd ");
+                rsmt_put_w(b, c0->wire);
+                seed_buf_puts(b, " (ite (= ");
+                rsmt_put_w(b, c1->wire);
+                seed_buf_putc(b, ' ');
+                rsmt_bn254_put_u64(b, UINT64_C(1));
+                seed_buf_puts(b, ") ");
+                rsmt_put_fr256(b, r1cs_fr_pow2_64());
+                seed_buf_putc(b, ' ');
+                rsmt_bn254_put_u64(b, UINT64_C(0));
+                seed_buf_puts(b, ")))");
+                handled = true;
+            } else if (c->a_len == 1U && rsmt_term_is_pos(&sys->terms[c->a_off], UINT64_C(2)) &&
+                       u64p[sys->terms[c->a_off].wire] != 0U) {
+                seed_buf_puts(b, "(= (bvshl ");
+                rsmt_put_w(b, sys->terms[c->a_off].wire);
+                seed_buf_putc(b, ' ');
+                rsmt_bn254_put_u64(b, UINT64_C(1));
+                seed_buf_puts(b, ") (bvadd ");
+                rsmt_put_w(b, c0->wire);
+                seed_buf_puts(b, " (ite (= ");
+                rsmt_put_w(b, c1->wire);
+                seed_buf_putc(b, ' ');
+                rsmt_bn254_put_u64(b, UINT64_C(1));
+                seed_buf_puts(b, ") ");
+                rsmt_put_fr256(b, r1cs_fr_pow2_64());
+                seed_buf_putc(b, ' ');
+                rsmt_bn254_put_u64(b, UINT64_C(0));
+                seed_buf_puts(b, ")))");
+                handled = true;
+            }
+        }
+        /* SUB_BN254: (a + borrow * 2^64) * 1 = b + out (values < 2^65 << r) */
+        if (!handled && c->b_len == 1U && sys->terms[c->b_off].wire == 0U &&
+            rsmt_term_is_pos(&sys->terms[c->b_off], UINT64_C(1)) && c->a_len == 2U &&
+            c->c_len == 2U && rsmt_term_is_pos(&sys->terms[c->a_off], UINT64_C(1)) &&
+            sys->terms[c->a_off + 1U].kind == R1CS_CK_POW2_64 &&
+            rsmt_term_is_pos(&sys->terms[c->c_off], UINT64_C(1)) &&
+            rsmt_term_is_pos(&sys->terms[c->c_off + 1U], UINT64_C(1)) &&
+            u64p[sys->terms[c->a_off].wire] != 0U &&
+            bp[sys->terms[c->a_off + 1U].wire] != 0U &&
+            u64p[sys->terms[c->c_off].wire] != 0U &&
+            u64p[sys->terms[c->c_off + 1U].wire] != 0U) {
+            seed_buf_puts(b, "(= (bvadd ");
+            rsmt_put_w(b, sys->terms[c->a_off].wire);
+            seed_buf_puts(b, " (ite (= ");
+            rsmt_put_w(b, sys->terms[c->a_off + 1U].wire);
+            seed_buf_putc(b, ' ');
+            rsmt_bn254_put_u64(b, UINT64_C(1));
+            seed_buf_puts(b, ") ");
+            rsmt_put_fr256(b, r1cs_fr_pow2_64());
+            seed_buf_putc(b, ' ');
+            rsmt_bn254_put_u64(b, UINT64_C(0));
+            seed_buf_puts(b, ")) (bvadd ");
+            rsmt_put_w(b, sys->terms[c->c_off].wire);
+            seed_buf_putc(b, ' ');
+            rsmt_put_w(b, sys->terms[c->c_off + 1U].wire);
+            seed_buf_puts(b, "))");
+            handled = true;
+        }
+        /* MUL_BN254: a * b = out + hi * 2^64 (values < 2^128 << r) */
+        if (!handled && c->a_len == 1U && c->b_len == 1U && c->c_len == 2U &&
+            rsmt_term_is_pos(&sys->terms[c->a_off], UINT64_C(1)) &&
+            rsmt_term_is_pos(&sys->terms[c->b_off], UINT64_C(1)) &&
+            rsmt_term_is_pos(&sys->terms[c->c_off], UINT64_C(1)) &&
+            sys->terms[c->c_off + 1U].kind == R1CS_CK_POW2_64 &&
+            u64p[sys->terms[c->a_off].wire] != 0U &&
+            u64p[sys->terms[c->b_off].wire] != 0U &&
+            u64p[sys->terms[c->c_off].wire] != 0U &&
+            u64p[sys->terms[c->c_off + 1U].wire] != 0U) {
+            seed_buf_puts(b, "(= ((_ zero_extend 128) (bvmul ((_ zero_extend 64) ((_ extract 63 0) ");
+            rsmt_put_w(b, sys->terms[c->a_off].wire);
+            seed_buf_puts(b, ")) ((_ zero_extend 64) ((_ extract 63 0) ");
+            rsmt_put_w(b, sys->terms[c->b_off].wire);
+            seed_buf_puts(b, ")))) (bvadd ");
+            rsmt_put_w(b, sys->terms[c->c_off].wire);
+            seed_buf_puts(b, " (bvshl ");
+            rsmt_put_w(b, sys->terms[c->c_off + 1U].wire);
+            seed_buf_putc(b, ' ');
+            rsmt_bn254_put_u64(b, UINT64_C(64));
+            seed_buf_puts(b, ")))");
+            handled = true;
+        }
+        /* General exact F_r fallback: (bvurem (bvmul (A*w) (B*w)) r) = (bvurem (C*w) r) */
+        if (!handled) {
+            seed_buf_puts(b, "(= (bvurem (bvmul ");
+            rsmt_bn254_emit_lin512(sys, c->a_off, c->a_len, b);
+            seed_buf_putc(b, ' ');
+            rsmt_bn254_emit_lin512(sys, c->b_off, c->b_len, b);
+            seed_buf_puts(b, ") ((_ zero_extend 256) ");
+            rsmt_put_fr256(b, k_bn254_r);
+            seed_buf_puts(b, ")) (bvurem ");
+            rsmt_bn254_emit_lin512(sys, c->c_off, c->c_len, b);
+            seed_buf_puts(b, " ((_ zero_extend 256) ");
+            rsmt_put_fr256(b, k_bn254_r);
+            seed_buf_puts(b, ")))");
+        }
+    }
+    if (emit_assert) seed_buf_puts(b, ")\n");
+}
+
+static int32_t r1cs_prove_bn254_soundness(const r1cs_sys_t *sys, const seed_unit_t *u,
+                                          const seed_fn_decl_t *fn) {
+    seed_buf_init(&g_rsmt.sb, g_r1cs_smt_buf, sizeof(g_r1cs_smt_buf));
+    g_rsmt.next_id = 0U;
+    g_rsmt.next_bid = 0U;
+    g_rsmt.pool_top = 0U;
+    rsmt_prelude(&g_rsmt.sb);
+
+    for (uint32_t i = 0U; i < sys->var_count; ++i) {
+        g_r1cs_bool_proved[i] = 0U;
+        g_r1cs_u64_proved[i] = 0U;
+    }
+    g_r1cs_bool_proved[0] = 1U;
+    g_r1cs_u64_proved[0] = 1U;
+
+    seed_buf_puts(&g_rsmt.sb, "(define-const w0 (_ BitVec 256) ");
+    rsmt_bn254_put_u64(&g_rsmt.sb, UINT64_C(1));
+    seed_buf_puts(&g_rsmt.sb, ")\n");
+
+    for (uint32_t i = 0U; i < sys->con_count; ++i) {
+        uint32_t bw = 0U;
+        if (rsmt_is_bool_con(sys, &sys->cons[i], &bw) && bw > 0U && bw < sys->var_count) {
+            g_r1cs_bool_proved[bw] = 2U;
+        }
+    }
+    for (uint32_t i = 1U; i < sys->var_count; ++i) {
+        if (i <= sys->param_count) {
+            /* Public inputs are typed u64 in Seed */
+            seed_buf_puts(&g_rsmt.sb, "(declare-const pin");
+            seed_buf_put_u64(&g_rsmt.sb, (uint64_t)i);
+            seed_buf_puts(&g_rsmt.sb, " (_ BitVec 64))\n(define-const ");
+            rsmt_put_w(&g_rsmt.sb, i);
+            seed_buf_puts(&g_rsmt.sb, " (_ BitVec 256) ((_ zero_extend 192) pin");
+            seed_buf_put_u64(&g_rsmt.sb, (uint64_t)i);
+            seed_buf_puts(&g_rsmt.sb, "))\n");
+            g_r1cs_u64_proved[i] = 1U;
+            if (g_r1cs_bool_proved[i] == 2U) {
+                seed_buf_puts(&g_rsmt.sb, "(assert (or (= pin");
+                seed_buf_put_u64(&g_rsmt.sb, (uint64_t)i);
+                seed_buf_puts(&g_rsmt.sb, " #x0000000000000000) (= pin");
+                seed_buf_put_u64(&g_rsmt.sb, (uint64_t)i);
+                seed_buf_puts(&g_rsmt.sb, " #x0000000000000001)))\n");
+                g_r1cs_bool_proved[i] = 1U;
+            }
+        } else if (g_r1cs_bool_proved[i] == 2U) {
+            seed_buf_puts(&g_rsmt.sb, "(declare-const p");
+            seed_buf_put_u64(&g_rsmt.sb, (uint64_t)i);
+            seed_buf_puts(&g_rsmt.sb, " Bool)\n(define-const ");
+            rsmt_put_w(&g_rsmt.sb, i);
+            seed_buf_puts(&g_rsmt.sb, " (_ BitVec 256) (ite p");
+            seed_buf_put_u64(&g_rsmt.sb, (uint64_t)i);
+            seed_buf_putc(&g_rsmt.sb, ' ');
+            rsmt_bn254_put_u64(&g_rsmt.sb, UINT64_C(1));
+            seed_buf_putc(&g_rsmt.sb, ' ');
+            rsmt_bn254_put_u64(&g_rsmt.sb, UINT64_C(0));
+            seed_buf_puts(&g_rsmt.sb, "))\n");
+            g_r1cs_bool_proved[i] = 1U;
+            g_r1cs_u64_proved[i] = 1U;
+        } else {
+            seed_buf_puts(&g_rsmt.sb, "(declare-const ");
+            rsmt_put_w(&g_rsmt.sb, i);
+            seed_buf_puts(&g_rsmt.sb, " (_ BitVec 256))\n(assert (bvult ");
+            rsmt_put_w(&g_rsmt.sb, i);
+            seed_buf_putc(&g_rsmt.sb, ' ');
+            rsmt_put_fr256(&g_rsmt.sb, k_bn254_r);
+            seed_buf_puts(&g_rsmt.sb, "))\n");
+        }
+    }
+
+    for (uint32_t i = 0U; i < sys->con_count; ++i) {
+        uint32_t bw = 0U;
+        if (rsmt_is_bool_con(sys, &sys->cons[i], &bw)) {
+            continue;
+        }
+        rsmt_bn254_emit_con_assert(sys, &sys->cons[i], g_r1cs_bool_proved, g_r1cs_u64_proved,
+                                   true, &g_rsmt.sb);
+    }
+
+    /* Independently evaluate SDAG 64-bit semantics on input wires */
+    uint32_t sargs[SEED_MAX_PARAMS];
+    for (uint32_t i = 0U; i < sys->param_count; ++i) {
+        uint32_t sid = g_rsmt.next_id++;
+        seed_buf_puts(&g_rsmt.sb, "(define-const ");
+        rsmt_put_s(&g_rsmt.sb, sid);
+        seed_buf_puts(&g_rsmt.sb, " (_ BitVec 64) pin");
+        seed_buf_put_u64(&g_rsmt.sb, (uint64_t)(i + 1U));
+        seed_buf_puts(&g_rsmt.sb, ")\n");
+        sargs[i] = sid;
+    }
+    uint32_t sdag_out = 0U;
+    if (!rsmt_eval_fn(&g_rsmt, u, fn, sargs, sys->param_count, 0U, &sdag_out)) {
+        return 2;
+    }
+    seed_buf_puts(&g_rsmt.sb, "(assert (not (= ");
+    rsmt_put_w(&g_rsmt.sb, sys->out_wire);
+    seed_buf_puts(&g_rsmt.sb, " ((_ zero_extend 192) ");
+    rsmt_put_s(&g_rsmt.sb, sdag_out);
+    seed_buf_puts(&g_rsmt.sb, "))))\n(check-sat)\n");
+    if (g_rsmt.sb.overflow) return 2;
+    return r1cs_run_z3(g_rsmt.sb.buf, g_rsmt.sb.len);
+}
+
+static int32_t r1cs_prove_bn254_completeness(const r1cs_sys_t *sys) {
+    seed_buf_t sb;
+    seed_buf_init(&sb, g_r1cs_aux_buf, sizeof(g_r1cs_aux_buf));
+    rsmt_prelude(&sb);
+
+    for (uint32_t i = 0U; i < sys->var_count; ++i) {
+        g_r1cs_bool_proved[i] = 0U;
+        g_r1cs_u64_proved[i] = 1U; /* Every constructive witness wire is in [0, 2^64-1] */
+    }
+    g_r1cs_bool_proved[0] = 1U;
+
+    for (uint32_t i = 0U; i < sys->var_count; ++i) {
+        rsmt_emit_witness_def(sys, i, &sb);
+    }
+
+    if (sys->con_count == 0U) {
+        seed_buf_puts(&sb, "(assert false)\n(check-sat)\n");
+    } else {
+        seed_buf_puts(&sb, "(assert (or\n");
+        for (uint32_t i = 0U; i < sys->con_count; ++i) {
+            seed_buf_puts(&sb, "  (not ");
+            rsmt_bn254_emit_con_assert(sys, &sys->cons[i], g_r1cs_bool_proved, g_r1cs_u64_proved,
+                                       false, &sb);
+            seed_buf_puts(&sb, ")\n");
+        }
+        seed_buf_puts(&sb, "))\n(check-sat)\n");
+    }
+    if (sb.overflow) return 2;
+    return r1cs_run_z3(sb.buf, sb.len);
+}
+
+int seed_r1cs_verify_bn254_equiv(const seed_unit_t *u, const char *fn_name, seed_buf_t *report) {
+    if (!u || !fn_name || !report) return 2;
+    int32_t fi = -1;
+    if (!r1cs_build_fn_mode(&g_r1cs, u, fn_name, true, &fi)) {
+        seed_buf_puts(report, "R1CS_BN254_VERIFY_FAIL fn=");
+        seed_buf_puts(report, fn_name);
+        seed_buf_puts(report, " reason=UNSUPPORTED_OR_NOT_FOUND\n");
+        return 2;
+    }
+    const r1cs_sys_t *sys = &g_r1cs;
+    const seed_fn_decl_t *fn = &u->fns[(uint32_t)fi];
+
+    int32_t snd = r1cs_prove_bn254_soundness(sys, u, fn);
+    int32_t cmp = r1cs_prove_bn254_completeness(sys);
+    if (snd == 0 && cmp == 0) {
+        seed_buf_puts(report, "R1CS_BN254_VERIFY_OK fn=");
+        seed_buf_puts(report, fn_name);
+        seed_buf_puts(report, " vars=");
+        seed_buf_put_u64(report, (uint64_t)sys->var_count);
+        seed_buf_puts(report, " cons=");
+        seed_buf_put_u64(report, (uint64_t)sys->con_count);
+        seed_buf_puts(report, " soundness=PROVED completeness=PROVED under_constrained=0\n");
+        return 0;
+    }
+    seed_buf_puts(report, "R1CS_BN254_VERIFY_FAIL fn=");
     seed_buf_puts(report, fn_name);
     seed_buf_puts(report, " vars=");
     seed_buf_put_u64(report, (uint64_t)sys->var_count);

@@ -31,6 +31,7 @@
 #define A64_MAX_PATCHES    16384U
 #define A64_MAX_WS_PATCHES 1024U
 #define A64_MAX_LOCALS     64U
+#define A64_MAX_SCOPE_UNDO 1024U
 #define A64_MAX_FRAME_B    65536U
 #define A64_PAGE_SZ        UINT32_C(4096)
 #define A64_SEG_ALIGN      UINT32_C(16384) /* 0x4000 macOS ARM64 segment align */
@@ -106,6 +107,15 @@ typedef struct {
 } a64_local_t;
 
 typedef struct {
+    uint8_t lv;
+    uint8_t kind;
+    uint8_t elem_ty;
+    uint8_t is_alias;
+    uint32_t type_idx;
+    uint32_t size;
+} a64_scope_undo_t;
+
+typedef struct {
     uint32_t code[A64_MAX_INSNS];
     uint32_t count;
     uint32_t fn_off[SEED_MAX_FNS]; /* word offset in code[] */
@@ -119,7 +129,11 @@ typedef struct {
     a64_patch_t patches[A64_MAX_PATCHES];
     uint32_t patch_cnt;
     a64_local_t locals[A64_MAX_LOCALS];
+    uint8_t local_kind_mask[A64_MAX_LOCALS];
+    uint32_t local_max_size[A64_MAX_LOCALS];
     uint32_t local_uses[A64_MAX_LOCALS];
+    a64_scope_undo_t scope_undo[A64_MAX_SCOPE_UNDO];
+    uint32_t scope_sp;
     uint32_t local_top;
     uint32_t max_local_top;
     uint32_t temp_base;
@@ -771,6 +785,91 @@ static void a64_add_use(a64_ctx_t *c, uint32_t lv, uint32_t w) {
     else c->local_uses[lv] += w;
 }
 
+static uint32_t a64_scope_mark(const a64_ctx_t *c) {
+    return c->scope_sp;
+}
+
+static void a64_scope_bind(a64_ctx_t *c, uint32_t lv, uint8_t kind, uint8_t elem_ty,
+                           uint8_t is_alias, uint32_t type_idx, uint32_t size) {
+    if (lv >= A64_MAX_LOCALS) return;
+    if (c->scope_sp >= A64_MAX_SCOPE_UNDO) {
+        c->overflow = 1U;
+        return;
+    }
+    a64_scope_undo_t *u = &c->scope_undo[c->scope_sp++];
+    u->lv = (uint8_t)lv;
+    u->kind = c->locals[lv].kind;
+    u->elem_ty = c->locals[lv].elem_ty;
+    u->is_alias = c->locals[lv].is_alias;
+    u->type_idx = c->locals[lv].type_idx;
+    u->size = c->locals[lv].size;
+    c->locals[lv].kind = kind;
+    c->locals[lv].elem_ty = elem_ty;
+    c->locals[lv].is_alias = is_alias;
+    c->locals[lv].type_idx = type_idx;
+    c->locals[lv].size = size;
+}
+
+static void a64_scope_restore(a64_ctx_t *c, uint32_t mark) {
+    while (c->scope_sp > mark) {
+        const a64_scope_undo_t *u = &c->scope_undo[--c->scope_sp];
+        uint32_t lv = (uint32_t)u->lv;
+        c->locals[lv].kind = u->kind;
+        c->locals[lv].elem_ty = u->elem_ty;
+        c->locals[lv].is_alias = u->is_alias;
+        c->locals[lv].type_idx = u->type_idx;
+        c->locals[lv].size = u->size;
+    }
+}
+
+static bool a64_expr_is_struct(const a64_ctx_t *c, uint32_t node, uint32_t *out_ti);
+static bool a64_expr_is_slice(const a64_ctx_t *c, uint32_t node, uint8_t *out_et);
+static bool a64_expr_is_r4(const a64_ctx_t *c, uint32_t node);
+
+static void a64_classify_let(const a64_ctx_t *c, const seed_skel_node_t *n,
+                             uint8_t *out_kind, uint8_t *out_et,
+                             uint32_t *out_ti, uint32_t *out_sz) {
+    uint8_t kind = 0U, et = 0U;
+    uint32_t ti = 0U, sz = 0U;
+    if (n->slot_idx > 0U && n->slot_idx < c->u->slot_count) {
+        const seed_slot_rec_t *sr = &c->u->slots[n->slot_idx];
+        if (sr->type_kind == (uint8_t)SEED_TY_ARENA) {
+            kind = 3U;
+            et = (uint8_t)SEED_TY_U8;
+            sz = sr->aux ? sr->aux : 64U;
+        } else if (sr->type_kind == (uint8_t)SEED_TY_SLICE) {
+            kind = 2U;
+            et = sr->pad0 ? sr->pad0 : (uint8_t)SEED_TY_U8;
+        } else if ((sr->type_kind == (uint8_t)SEED_TY_STRUCT || sr->type_kind == (uint8_t)SEED_TY_CELL64) &&
+                   sr->aux < c->u->type_count && !c->u->types[sr->aux].is_alias) {
+            kind = 1U;
+            ti = sr->aux;
+            sz = c->u->types[sr->aux].byte_size;
+        } else if (sr->type_kind == (uint8_t)SEED_TY_R4) {
+            kind = 4U;
+            sz = 16U;
+        }
+    }
+    if (kind == 0U) {
+        uint32_t sti = UINT32_C(0xFFFFFFFF);
+        if (a64_expr_is_struct(c, n->b, &sti)) {
+            kind = 1U;
+            ti = sti;
+            sz = c->u->types[sti].byte_size;
+        } else if (a64_expr_is_r4(c, n->b)) {
+            kind = 4U;
+            sz = 16U;
+        } else if (a64_expr_is_slice(c, n->b, &et)) {
+            kind = 2U;
+            if (!et) et = (uint8_t)SEED_TY_U8;
+        }
+    }
+    *out_kind = kind;
+    *out_et = et;
+    *out_ti = ti;
+    *out_sz = sz;
+}
+
 static bool a64_is_pure_inline_body(const seed_unit_t *u, uint32_t node,
                                     uint32_t *ncnt, uint32_t *max_lv, uint32_t depth) {
     if (!u || node == 0U || node >= u->skel_count || depth > 32U || *ncnt > 24U) return false;
@@ -886,9 +985,6 @@ static bool a64_can_inline_callee(const seed_unit_t *u, uint32_t cfi, uint32_t c
 }
 
 /* Pre-scan local & buffer layout (relative to fixed bases after prologue sizing) */
-static bool a64_expr_is_struct(const a64_ctx_t *c, uint32_t node, uint32_t *out_ti);
-static bool a64_expr_is_slice(const a64_ctx_t *c, uint32_t node, uint8_t *out_et);
-static bool a64_expr_is_r4(const a64_ctx_t *c, uint32_t node);
 
 static void a64_prescan_node(a64_ctx_t *c, uint32_t node, uint32_t depth, uint32_t loop_depth) {
     if (!c->u || node == 0U || node >= c->u->skel_count || depth > 200U) return;
@@ -900,6 +996,7 @@ static void a64_prescan_node(a64_ctx_t *c, uint32_t node, uint32_t depth, uint32
         return;
     }
     if (op == (uint8_t)SEED_OP_BLOCK) {
+        uint32_t smark = a64_scope_mark(c);
         uint32_t stmts[256];
         uint32_t cnt = 0U;
         uint32_t cur = node;
@@ -911,6 +1008,7 @@ static void a64_prescan_node(a64_ctx_t *c, uint32_t node, uint32_t depth, uint32
         for (uint32_t si = cnt; si > 0U; --si) {
             a64_prescan_node(c, stmts[si - 1U], depth + 1U, loop_depth);
         }
+        a64_scope_restore(c, smark);
         return;
     }
     if (op == (uint8_t)SEED_OP_CALL) {
@@ -981,44 +1079,13 @@ static void a64_prescan_node(a64_ctx_t *c, uint32_t node, uint32_t depth, uint32
         if (lv < A64_MAX_LOCALS) {
             a64_add_use(c, lv, w);
             if (lv + 1U > c->local_top) c->local_top = lv + 1U;
-            if (n->slot_idx > 0U && n->slot_idx < c->u->slot_count) {
-                const seed_slot_rec_t *sr = &c->u->slots[n->slot_idx];
-                if (sr->type_kind == (uint8_t)SEED_TY_ARENA) {
-                    c->locals[lv].kind = 3U;
-                    c->locals[lv].elem_ty = (uint8_t)SEED_TY_U8;
-                    c->locals[lv].size = sr->aux ? sr->aux : 64U;
-                } else if (sr->type_kind == (uint8_t)SEED_TY_SLICE) {
-                    c->locals[lv].kind = 2U;
-                    c->locals[lv].elem_ty = sr->pad0 ? sr->pad0 : (uint8_t)SEED_TY_U8;
-                } else if ((sr->type_kind == (uint8_t)SEED_TY_STRUCT || sr->type_kind == (uint8_t)SEED_TY_CELL64) &&
-                           sr->aux < c->u->type_count && !c->u->types[sr->aux].is_alias) {
-                    c->locals[lv].kind = 1U;
-                    c->locals[lv].type_idx = sr->aux;
-                    c->locals[lv].size = c->u->types[sr->aux].byte_size;
-                } else if (sr->type_kind == (uint8_t)SEED_TY_R4) {
-                    c->locals[lv].kind = 4U;
-                    c->locals[lv].size = 16U;
-                    c->has_r4 = 1U;
-                }
-            }
-            if (c->locals[lv].kind == 0U) {
-                uint32_t sti = UINT32_C(0xFFFFFFFF);
-                if (a64_expr_is_struct(c, n->b, &sti)) {
-                    c->locals[lv].kind = 1U;
-                    c->locals[lv].type_idx = sti;
-                    c->locals[lv].size = c->u->types[sti].byte_size;
-                } else if (a64_expr_is_r4(c, n->b)) {
-                    c->locals[lv].kind = 4U;
-                    c->locals[lv].size = 16U;
-                    c->has_r4 = 1U;
-                } else {
-                    uint8_t et = 0U;
-                    if (a64_expr_is_slice(c, n->b, &et)) {
-                        c->locals[lv].kind = 2U;
-                        c->locals[lv].elem_ty = et ? et : (uint8_t)SEED_TY_U8;
-                    }
-                }
-            }
+            uint8_t kind = 0U, et = 0U;
+            uint32_t ti = 0U, sz = 0U;
+            a64_classify_let(c, n, &kind, &et, &ti, &sz);
+            if (kind == 4U) c->has_r4 = 1U;
+            c->local_kind_mask[lv] |= (uint8_t)(1U << kind);
+            if (sz > c->local_max_size[lv]) c->local_max_size[lv] = sz;
+            a64_scope_bind(c, lv, kind, et, 0U, ti, sz);
         }
         return;
     }
@@ -1033,18 +1100,26 @@ static void a64_prescan_node(a64_ctx_t *c, uint32_t node, uint32_t depth, uint32
     }
     if (op == (uint8_t)SEED_OP_STEP) {
         uint32_t lv = n->c & 0xFFFFU;
+        if ((n->flags & 1U) != 0U && n->slot_idx > 0U) a64_prescan_node(c, n->slot_idx, depth + 1U, loop_depth);
+        uint32_t smark = a64_scope_mark(c);
         if (lv < A64_MAX_LOCALS) {
             if (lv + 1U > c->local_top) c->local_top = lv + 1U;
             a64_add_use(c, lv, (w > UINT32_MAX / 2U) ? UINT32_MAX : (w * 2U));
+            c->local_kind_mask[lv] |= 1U;
+            a64_scope_bind(c, lv, 0U, 0U, 0U, 0U, 0U);
         }
-        if ((n->flags & 1U) != 0U && n->slot_idx > 0U) a64_prescan_node(c, n->slot_idx, depth + 1U, loop_depth);
         a64_prescan_node(c, n->b, depth + 1U, loop_depth + 1U);
+        a64_scope_restore(c, smark);
         return;
     }
     if (op == (uint8_t)SEED_OP_IF) {
         a64_prescan_node(c, n->a, depth + 1U, loop_depth);
+        uint32_t smark = a64_scope_mark(c);
         a64_prescan_node(c, n->b, depth + 1U, loop_depth);
+        a64_scope_restore(c, smark);
+        smark = a64_scope_mark(c);
         a64_prescan_node(c, n->c & 0xFFFFU, depth + 1U, loop_depth);
+        a64_scope_restore(c, smark);
         return;
     }
     if (op == (uint8_t)SEED_OP_MATCH) {
@@ -1054,7 +1129,9 @@ static void a64_prescan_node(a64_ctx_t *c, uint32_t node, uint32_t depth, uint32
     }
     if (op == (uint8_t)SEED_OP_MATCH_ARM) {
         if ((n->flags & 8U) != 0U) a64_prescan_node(c, n->a, depth + 1U, loop_depth);
+        uint32_t smark = a64_scope_mark(c);
         a64_prescan_node(c, n->b, depth + 1U, loop_depth);
+        a64_scope_restore(c, smark);
         a64_prescan_node(c, n->c, depth + 1U, loop_depth);
         return;
     }
@@ -1097,7 +1174,11 @@ static void a64_prescan_node(a64_ctx_t *c, uint32_t node, uint32_t depth, uint32
         return;
     case SEED_OP_PROVIDE_SCOPE:
         a64_prescan_node(c, n->b, depth + 1U, loop_depth);
-        a64_prescan_node(c, n->c, depth + 1U, loop_depth);
+        {
+            uint32_t smark = a64_scope_mark(c);
+            a64_prescan_node(c, n->c, depth + 1U, loop_depth);
+            a64_scope_restore(c, smark);
+        }
         return;
     case SEED_OP_FIELD_SET:
         a64_prescan_node(c, n->a, depth + 1U, loop_depth);
@@ -1647,9 +1728,12 @@ static void a64_emit_r4_into(a64_ctx_t *c, uint32_t node, uint32_t dst, uint32_t
         if (n->a > 0U) a64_emit_r4_into(c, n->a, dst, depth + 1U);
         else a64_emit(c, a64_veor_16b(dst, dst, dst));
         return;
-    case SEED_OP_PROVIDE_SCOPE:
+    case SEED_OP_PROVIDE_SCOPE: {
+        uint32_t smark = a64_scope_mark(c);
         a64_emit_r4_into(c, n->c, dst, depth + 1U);
+        a64_scope_restore(c, smark);
         return;
+    }
     case SEED_OP_BVAR:
         if (n->a < A64_MAX_LOCALS && c->locals[n->a].kind == 4U) {
             if (c->locals[n->a].vreg != 0xFFU) {
@@ -1664,6 +1748,7 @@ static void a64_emit_r4_into(a64_ctx_t *c, uint32_t node, uint32_t dst, uint32_t
         }
         return;
     case SEED_OP_BLOCK: {
+        uint32_t smark = a64_scope_mark(c);
         uint32_t stmts[256];
         uint32_t cnt = 0U;
         uint32_t cur = node;
@@ -1677,6 +1762,7 @@ static void a64_emit_r4_into(a64_ctx_t *c, uint32_t node, uint32_t dst, uint32_t
             a64_emit_node(c, stmts[si - 1U], depth + 1U);
         }
         a64_emit_r4_into(c, stmts[0], dst, depth + 1U);
+        a64_scope_restore(c, smark);
         return;
     }
     case SEED_OP_LET:
@@ -1709,11 +1795,16 @@ static void a64_emit_r4_into(a64_ctx_t *c, uint32_t node, uint32_t dst, uint32_t
         a64_emit_node(c, n->a, depth + 1U);
         uint32_t el = n->c & 0xFFFFU;
         uint32_t p_cbz = a64_add_patch(c, PATCH_CBZ, (uint8_t)X9, 0U);
+        uint32_t smark = a64_scope_mark(c);
         a64_emit_r4_into(c, n->b, dst, depth + 1U);
+        a64_scope_restore(c, smark);
         uint32_t p_end = a64_add_patch(c, PATCH_B, 0U, 0U);
         a64_set_patch_target(c, p_cbz, c->fn_len);
-        if (el != 0U) a64_emit_r4_into(c, el, dst, depth + 1U);
-        else a64_emit(c, a64_veor_16b(dst, dst, dst));
+        if (el != 0U) {
+            smark = a64_scope_mark(c);
+            a64_emit_r4_into(c, el, dst, depth + 1U);
+            a64_scope_restore(c, smark);
+        } else a64_emit(c, a64_veor_16b(dst, dst, dst));
         a64_set_patch_target(c, p_end, c->fn_len);
         return;
     }
@@ -1749,11 +1840,15 @@ static void a64_emit_r4_into(a64_ctx_t *c, uint32_t node, uint32_t dst, uint32_t
                 }
                 a64_emit(c, a64_cmp_reg(X9, X10));
                 uint32_t p_next = a64_add_patch(c, PATCH_BCOND, COND_NE, 0U);
+                uint32_t smark = a64_scope_mark(c);
                 a64_emit_r4_into(c, arm->b, dst, depth + 1U);
+                a64_scope_restore(c, smark);
                 if (ep_cnt < 64U) end_patches[ep_cnt++] = a64_add_patch(c, PATCH_B, 0U, 0U);
                 a64_set_patch_target(c, p_next, c->fn_len);
             } else {
+                uint32_t smark = a64_scope_mark(c);
                 a64_emit_r4_into(c, arm->b, dst, depth + 1U);
+                a64_scope_restore(c, smark);
                 matched_wild = true;
                 break;
             }
@@ -2132,6 +2227,7 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
         a64_load_local_scalar(c, X9, n->a);
         return;
     case SEED_OP_BLOCK: {
+        uint32_t smark = a64_scope_mark(c);
         uint32_t stmts[256];
         uint32_t cnt = 0U;
         uint32_t cur = node;
@@ -2143,6 +2239,7 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
         for (uint32_t si = cnt; si > 0U; --si) {
             a64_emit_node(c, stmts[si - 1U], depth + 1U);
         }
+        a64_scope_restore(c, smark);
         return;
     }
     case SEED_OP_LET: {
@@ -2152,10 +2249,18 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
             a64_emit_node(c, n->b, depth + 1U);
             return;
         }
-        if (!c->inline_active && c->locals[lv].kind == 3U) {
-            /* Arena<N>: local slot already holds (data_ptr, size); zero-init backing buffer */
+        if (c->inline_active) {
+            a64_emit_node(c, n->b, depth + 1U);
+            a64_store_local_scalar(c, X9, lv);
+            return;
+        }
+        uint8_t kind = 0U, et = 0U;
+        uint32_t ti = 0U, sz = 0U;
+        a64_classify_let(c, n, &kind, &et, &ti, &sz);
+        if (kind == 3U) {
+            /* Arena<N>: local slot holds (data_ptr, size); zero-init backing buffer */
+            a64_scope_bind(c, lv, kind, et, 0U, ti, sz);
             uint32_t boff = c->locals[lv].data_off;
-            uint32_t sz = c->locals[lv].size;
             a64_add_sp_off(c, X11, boff);
             a64_zero_bytes(c, X11, sz);
             a64_str_sp(c, X11, c->locals[lv].off);
@@ -2164,32 +2269,37 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
             a64_emit(c, a64_movz(X9, 0U, 0U));
             return;
         }
-        if (!c->inline_active && c->locals[lv].kind == 2U) {
+        if (kind == 2U) {
             a64_emit_slice_pair(c, n->b, depth + 1U);
+            a64_scope_bind(c, lv, kind, et, 0U, ti, sz);
             a64_str_sp(c, X9, c->locals[lv].off);
             a64_str_sp(c, X10, c->locals[lv].off + 8U);
             return;
         }
-        if (!c->inline_active && c->locals[lv].kind == 1U) {
+        if (kind == 1U) {
             a64_emit_node(c, n->b, depth + 1U); /* X9 = src struct ptr */
+            a64_scope_bind(c, lv, kind, et, 0U, ti, sz);
             a64_add_sp_off(c, X11, c->locals[lv].data_off);
-            a64_copy_bytes(c, X11, X9, c->locals[lv].size);
+            a64_copy_bytes(c, X11, X9, sz);
             a64_str_sp(c, X11, c->locals[lv].off);
             a64_emit(c, a64_mov_reg(X9, X11));
             return;
         }
-        if (!c->inline_active && c->locals[lv].kind == 4U) {
+        if (kind == 4U) {
             if (c->ring_vec != 0U) {
                 if (c->locals[lv].vreg != 0xFFU) {
                     a64_emit_r4_into(c, n->b, (uint32_t)c->locals[lv].vreg, depth + 1U);
+                    a64_scope_bind(c, lv, kind, et, 0U, ti, sz);
                 } else {
                     a64_emit_r4_into(c, n->b, V24, depth + 1U);
+                    a64_scope_bind(c, lv, kind, et, 0U, ti, sz);
                     a64_add_sp_off(c, X11, c->locals[lv].data_off);
                     a64_emit(c, a64_str_q(V24, X11));
                     a64_str_sp(c, X11, c->locals[lv].off);
                 }
             } else {
                 a64_emit_node(c, n->b, depth + 1U);
+                a64_scope_bind(c, lv, kind, et, 0U, ti, sz);
                 a64_add_sp_off(c, X11, c->locals[lv].data_off);
                 a64_copy_bytes(c, X11, X9, 16U);
                 a64_str_sp(c, X11, c->locals[lv].off);
@@ -2198,6 +2308,7 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
             return;
         }
         a64_emit_node(c, n->b, depth + 1U);
+        a64_scope_bind(c, lv, 0U, 0U, 0U, 0U, 0U);
         a64_store_local_scalar(c, X9, lv);
         return;
     }
@@ -2613,18 +2724,25 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
         if (hs > 0U && hs < 64U) a64_emit(c, a64_lsl_imm(X9, X9, hs));
         return;
     }
-    case SEED_OP_PROVIDE_SCOPE:
+    case SEED_OP_PROVIDE_SCOPE: {
+        uint32_t smark = a64_scope_mark(c);
         a64_emit_node(c, n->c, depth + 1U);
+        a64_scope_restore(c, smark);
         return;
+    }
     case SEED_OP_IF: {
         a64_emit_node(c, n->a, depth + 1U);
         uint32_t el = n->c & 0xFFFFU;
         uint32_t p_cbz = a64_add_patch(c, PATCH_CBZ, (uint8_t)X9, 0U);
+        uint32_t smark = a64_scope_mark(c);
         a64_emit_node(c, n->b, depth + 1U);
+        a64_scope_restore(c, smark);
         if (el != 0U) {
             uint32_t p_end = a64_add_patch(c, PATCH_B, 0U, 0U);
             a64_set_patch_target(c, p_cbz, c->fn_len);
+            smark = a64_scope_mark(c);
             a64_emit_node(c, el, depth + 1U);
+            a64_scope_restore(c, smark);
             a64_set_patch_target(c, p_end, c->fn_len);
         } else {
             a64_set_patch_target(c, p_cbz, c->fn_len);
@@ -2663,11 +2781,15 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
                 }
                 a64_emit(c, a64_cmp_reg(X9, X10));
                 uint32_t p_next = a64_add_patch(c, PATCH_BCOND, COND_NE, 0U);
+                uint32_t smark = a64_scope_mark(c);
                 a64_emit_node(c, arm->b, depth + 1U);
+                a64_scope_restore(c, smark);
                 if (ep_cnt < 64U) end_patches[ep_cnt++] = a64_add_patch(c, PATCH_B, 0U, 0U);
                 a64_set_patch_target(c, p_next, c->fn_len);
             } else {
+                uint32_t smark = a64_scope_mark(c);
                 a64_emit_node(c, arm->b, depth + 1U);
+                a64_scope_restore(c, smark);
                 matched_wild = true;
                 break;
             }
@@ -2713,6 +2835,8 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
                 a64_str_sp(c, X9, tlim);
             }
         }
+        uint32_t smark = a64_scope_mark(c);
+        a64_scope_bind(c, lv, 0U, 0U, 0U, 0U, 0U);
         a64_store_local_scalar(c, XZR, lv);
         uint32_t hdr = c->fn_len;
         uint32_t cnt_r = (c->locals[lv].kind == 0U && c->locals[lv].reg != 0xFFU)
@@ -2741,6 +2865,7 @@ static void a64_emit_node(a64_ctx_t *c, uint32_t node, uint32_t depth) {
         (void)a64_add_patch(c, PATCH_B, 0U, hdr);
         a64_set_patch_target(c, p_exit, c->fn_len);
         if (where_expr > 0U) a64_set_patch_target(c, p_wexit, c->fn_len);
+        a64_scope_restore(c, smark);
         if (!imm_lim && c->temp_top >= c->temp_base + 8U) c->temp_top -= 8U;
         a64_emit(c, a64_movz(X9, 0U, 0U));
         return;
@@ -3529,7 +3654,10 @@ static bool a64_emit_function(a64_ctx_t *c, uint32_t fi) {
     c->ret_struct_ti = UINT32_C(0xFFFFFFFF);
     c->ret_struct_sz = 0U;
     seed_memset_s(c->locals, 0U, sizeof(c->locals));
+    seed_memset_s(c->local_kind_mask, 0U, sizeof(c->local_kind_mask));
+    seed_memset_s(c->local_max_size, 0U, sizeof(c->local_max_size));
     seed_memset_s(c->local_uses, 0U, sizeof(c->local_uses));
+    c->scope_sp = 0U;
     for (uint32_t i = 0U; i < A64_MAX_LOCALS; ++i) {
         c->locals[i].reg = 0xFFU;
         c->locals[i].vreg = 0xFFU;
@@ -3557,6 +3685,10 @@ static bool a64_emit_function(a64_ctx_t *c, uint32_t fi) {
                 c->has_r4 = 1U;
             }
         }
+        c->local_kind_mask[pi] |= (uint8_t)(1U << c->locals[pi].kind);
+        if (c->locals[pi].size > c->local_max_size[pi]) {
+            c->local_max_size[pi] = c->locals[pi].size;
+        }
     }
     if (!fn->is_test && !fn->is_prop && fn->ret_slot < c->u->slot_count) {
         const seed_slot_rec_t *rs = &c->u->slots[fn->ret_slot];
@@ -3572,6 +3704,7 @@ static bool a64_emit_function(a64_ctx_t *c, uint32_t fi) {
     }
 
     a64_prescan_node(c, fn->body_root, 0U, 0U);
+    a64_scope_restore(c, 0U);
     uint32_t save_buf_end = c->buf_top;
     c->buf_top = 0U; /* reset for actual emission allocation */
 
@@ -3590,7 +3723,7 @@ static bool a64_emit_function(a64_ctx_t *c, uint32_t fi) {
         uint32_t best_lv = A64_MAX_LOCALS;
         uint32_t best_uses = 0U;
         for (uint32_t lv = 0U; lv < c->local_top && lv < A64_MAX_LOCALS; ++lv) {
-            if (c->locals[lv].kind == 0U && c->locals[lv].reg == 0xFFU &&
+            if (c->local_kind_mask[lv] == 1U && c->locals[lv].reg == 0xFFU &&
                 c->local_uses[lv] > best_uses) {
                 best_uses = c->local_uses[lv];
                 best_lv = lv;
@@ -3616,7 +3749,8 @@ static bool a64_emit_function(a64_ctx_t *c, uint32_t fi) {
             uint32_t best_lv = A64_MAX_LOCALS;
             uint32_t best_uses = 0U;
             for (uint32_t lv = 0U; lv < c->local_top && lv < A64_MAX_LOCALS; ++lv) {
-                if (c->locals[lv].kind == 4U && c->locals[lv].is_alias == 0U &&
+                if (c->local_kind_mask[lv] == (uint8_t)(1U << 4U) &&
+                    c->locals[lv].is_alias == 0U &&
                     c->locals[lv].vreg == 0xFFU && c->local_uses[lv] > best_uses) {
                     best_uses = c->local_uses[lv];
                     best_lv = lv;
@@ -3637,7 +3771,8 @@ static bool a64_emit_function(a64_ctx_t *c, uint32_t fi) {
     uint32_t loc_off = c->temp_limit;
     for (uint32_t lv = 0U; lv < c->local_top && lv < A64_MAX_LOCALS; ++lv) {
         c->locals[lv].off = loc_off;
-        loc_off += (c->locals[lv].kind == 2U || c->locals[lv].kind == 3U) ? 16U : 8U;
+        bool is_pair = ((c->local_kind_mask[lv] & (uint8_t)((1U << 2U) | (1U << 3U))) != 0U);
+        loc_off += is_pair ? 16U : 8U;
     }
     c->fail_flag_off = loc_off;
     if (c->is_test) loc_off += 8U;
@@ -3649,11 +3784,13 @@ static bool a64_emit_function(a64_ctx_t *c, uint32_t fi) {
     /* Assign backing buffers after locals (skip mut struct/r4 params: aliased by caller ptr!) */
     uint32_t buf_base = a64_align8(loc_off);
     for (uint32_t lv = 0U; lv < c->local_top && lv < A64_MAX_LOCALS; ++lv) {
-        if (c->locals[lv].is_alias == 0U &&
-            (c->locals[lv].kind == 1U || c->locals[lv].kind == 3U ||
-             (c->locals[lv].kind == 4U && c->locals[lv].vreg == 0xFFU))) {
-            if (c->locals[lv].kind == 4U) buf_base = a64_align16(buf_base);
-            uint32_t need = a64_align8(c->locals[lv].size ? c->locals[lv].size : 8U);
+        uint8_t km = c->local_kind_mask[lv];
+        bool needs_buf = ((km & (uint8_t)((1U << 1U) | (1U << 3U))) != 0U) ||
+                         (((km & (uint8_t)(1U << 4U)) != 0U) && c->locals[lv].vreg == 0xFFU);
+        if (c->locals[lv].is_alias == 0U && needs_buf) {
+            if ((km & (uint8_t)(1U << 4U)) != 0U) buf_base = a64_align16(buf_base);
+            uint32_t msz = c->local_max_size[lv];
+            uint32_t need = a64_align8(msz ? msz : 8U);
             if (need > A64_MAX_FRAME_B || buf_base > A64_MAX_FRAME_B - need) {
                 c->overflow = 1U;
                 return false;
@@ -3795,7 +3932,8 @@ static bool a64_emit_function(a64_ctx_t *c, uint32_t fi) {
     if (!c->is_test && !fn->is_prop && a64_fn_uses_secret(c->u, fn)) {
         uint32_t wiped_mask = 0U;
         for (uint32_t lv = 0U; lv < c->local_top && lv < A64_MAX_LOCALS; ++lv) {
-            if (c->locals[lv].kind == 0U) {
+            uint8_t km = c->local_kind_mask[lv];
+            if ((km & 1U) != 0U) {
                 a64_str_sp(c, XZR, c->locals[lv].off);
                 uint8_t r = c->locals[lv].reg;
                 if (((r >= 1U && r <= 8U) || r == 16U || r == 17U) &&
@@ -3803,7 +3941,8 @@ static bool a64_emit_function(a64_ctx_t *c, uint32_t fi) {
                     a64_emit(c, a64_mov_reg((uint32_t)r, XZR));
                     wiped_mask |= (UINT32_C(1) << r);
                 }
-            } else if (c->locals[lv].kind == 4U) {
+            }
+            if ((km & (uint8_t)(1U << 4U)) != 0U) {
                 if (c->ring_vec != 0U && c->locals[lv].vreg != 0xFFU) {
                     uint32_t vr = (uint32_t)c->locals[lv].vreg;
                     a64_emit(c, a64_veor_16b(vr, vr, vr));
@@ -4028,7 +4167,7 @@ size_t seed_emit_arm64_obj(const seed_unit_t *u, uint8_t *out, size_t cap) {
     a64_put_le32(out, &p, UINT32_C(1));          /* MH_OBJECT */
     a64_put_le32(out, &p, UINT32_C(3));          /* ncmds */
     a64_put_le32(out, &p, sizeofcmds);
-    a64_put_le32(out, &p, UINT32_C(0x00002000)); /* MH_SUBSECTIONS_VIA_SYMBOLS */
+    a64_put_le32(out, &p, UINT32_C(0));          /* 0: intra-object bl uses PC-relative offsets without relocs */
     a64_put_le32(out, &p, UINT32_C(0));          /* reserved */
 
     /* LC_SEGMENT_64 (72 B) + section_64 (80 B) */

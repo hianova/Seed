@@ -16,16 +16,16 @@ SEED_SRCS := compiler/seed_sdag.c compiler/seed_lens.c compiler/seed_air.c \
              compiler/seed_runner.c compiler/seed_interp.c compiler/seed_synth.c \
              compiler/seed_egraph.c compiler/seed_smt.c compiler/seed_cegar.c \
              compiler/seed_evidence.c compiler/seed_causal.c compiler/seed_rev.c \
-             compiler/seed_thermo.c compiler/seed_cli.c
+             compiler/seed_thermo.c compiler/seed_discover.c compiler/seed_cli.c
 SEED_OBJS := $(patsubst compiler/%.c,$(OBJ_DIR)/%.o,$(SEED_SRCS))
 
 PREFIX ?= /usr/local
-.PHONY: all fast verify-all test verify verify-v02 verify-v05 verify-v06 verify-v07 verify-v08 verify-v10 verify-v20 verify-v21 verify-v22 verify-v30 verify-v31 verify-v40 verify-v50 verify-v51 verify-v52 verify-v53 verify-v54 verify-consensus verify-v60 audit-host fuzz install poc selfhost selfhost-sdag selfhost-zero-c clean
+.PHONY: all fast verify-all test verify verify-v02 verify-v05 verify-v06 verify-v07 verify-v08 verify-v10 verify-v20 verify-v21 verify-v22 verify-v30 verify-v31 verify-v40 verify-v50 verify-v51 verify-v52 verify-v53 verify-v54 verify-consensus verify-v60 verify-v70 audit-host fuzz install poc dogfood-sdag clean
 
 all: $(BUILD)/seed
 
-$(BUILD)/sdag_codec_gen.h: $(BUILD)/seed selfhost/sdag_codec.seed
-	./$(BUILD)/seed build selfhost/sdag_codec.seed -o $@ --with-pod
+$(BUILD)/sdag_codec_gen.h: $(BUILD)/seed apps/sdag_decoder_seed/sdag_codec.seed
+	./$(BUILD)/seed build apps/sdag_decoder_seed/sdag_codec.seed -o $@ --with-pod
 
 $(BUILD) $(OBJ_DIR):
 	@mkdir -p $@
@@ -66,7 +66,7 @@ fast: $(BUILD)/seed
 	@./$(BUILD)/seed cegar guard tests/adversarial_prove/25_false_property_int64_min.seed
 
 verify-all:
-	$(MAKE) -j$(NCPU) verify verify-v02 verify-v05 verify-v06 verify-v07 verify-v08 verify-v10 verify-v20 verify-v21 verify-v22 verify-v30 verify-v31 verify-v40 verify-v50 verify-v51 verify-v52 verify-v53 verify-v54 verify-consensus verify-v60 selfhost selfhost-sdag
+	$(MAKE) -j$(NCPU) verify verify-v02 verify-v05 verify-v06 verify-v07 verify-v08 verify-v10 verify-v20 verify-v21 verify-v22 verify-v30 verify-v31 verify-v40 verify-v50 verify-v51 verify-v52 verify-v53 verify-v54 verify-consensus verify-v60 verify-v70 dogfood-sdag
 
 test: all
 	@./$(BUILD)/seed >/dev/null 2>&1 || true
@@ -165,14 +165,14 @@ verify-v06: all test
 	./$(BUILD)/seed audit-bin --wasm --ring0 --no-path-leaks --strict $(BUILD)/sdag_verify.wasm
 
 verify-v07: all test $(BUILD)/sdag_codec_gen.h
-	./$(BUILD)/seed check --agent selfhost/sdag_codec.seed
-	./$(BUILD)/seed test selfhost/sdag_codec.seed
+	./$(BUILD)/seed check --agent apps/sdag_decoder_seed/sdag_codec.seed
+	./$(BUILD)/seed test apps/sdag_decoder_seed/sdag_codec.seed
 	./$(BUILD)/seed check --agent apps/stream_codec/codec.seed
 	./$(BUILD)/seed test apps/stream_codec/codec.seed
 	./$(BUILD)/seed run apps/stream_codec/codec.seed
 	./$(BUILD)/seed phase tests/legacy/info_unitary.seed
 	./$(BUILD)/seed phase tests/legacy/sound_epistemic.seed
-	./$(BUILD)/seed phase selfhost/sdag_codec.seed
+	./$(BUILD)/seed phase apps/sdag_decoder_seed/sdag_codec.seed
 	./$(BUILD)/seed phase apps/stream_codec/codec.seed
 	@OUT19=$$(./$(BUILD)/seed check --agent tests/adversarial/19_immutable_slice_write.seed 2>&1 || true); \
 	 echo "$$OUT19" | grep -q "E0304" || (echo "FAIL: expected E0304: $$OUT19"; exit 1)
@@ -306,7 +306,7 @@ verify-v21: all test $(BUILD)/seed_diff_fuzz
 
 verify-v22: all test
 	@echo "=== v2.2 Pillar 1: Lean 4 struct/cell64 Pure-Init Projection ==="
-	@for f in std/core/adelic_crt.seed tests/legacy/jet2.seed tests/legacy/searu.seed tests/valid/v10_wasm_arena_struct.seed bench/riemann/riemann_siegel.seed selfhost/sdag_codec.seed; do \
+	@for f in std/core/adelic_crt.seed tests/legacy/jet2.seed tests/legacy/searu.seed tests/valid/v10_wasm_arena_struct.seed bench/riemann/riemann_siegel.seed apps/sdag_decoder_seed/sdag_codec.seed; do \
 		bn=$$(basename "$$f" .seed); \
 		./$(BUILD)/seed emit-lean "$$f" -o "$(BUILD)/v22_$${bn}.lean"; \
 	done
@@ -404,19 +404,9 @@ verify-v60: all test
 	@echo "=== Seed v6.0.0 Core Slimdown x R1CS x Exact Geom x Reversible CRDT x Policy Sheaf ==="
 	@bash tests/test_v60.sh
 
-selfhost-zero-c: all
-	./$(BUILD)/seed emit-arm64 selfhost/seedc.seed --exec --fn main -o $(BUILD)/seedc_stage1
-	codesign --verify --verbose $(BUILD)/seedc_stage1
-	./$(BUILD)/seedc_stage1 < selfhost/seedc.seed > $(BUILD)/seedc_stage2
-	chmod +x $(BUILD)/seedc_stage2
-	codesign --verify --verbose $(BUILD)/seedc_stage2
-	./$(BUILD)/seedc_stage2 < selfhost/seedc.seed > $(BUILD)/seedc_stage3
-	chmod +x $(BUILD)/seedc_stage3
-	codesign --verify --verbose $(BUILD)/seedc_stage3
-	@H2=$$(shasum -a 256 $(BUILD)/seedc_stage2 | awk '{print $$1}'); \
-	 H3=$$(shasum -a 256 $(BUILD)/seedc_stage3 | awk '{print $$1}'); \
-	 echo "STAGE2=$$H2"; echo "STAGE3=$$H3"; test "$$H2" = "$$H3"
-	./$(BUILD)/seed audit-bin --arm64 --pure-gpr --zero-undef --no-path-leaks --strict $(BUILD)/seedc_stage3
+verify-v70: all test
+	@echo "=== Seed v7.0.0 Discovery Engine x Measurement Interface x BN254 Groth16 ==="
+	@bash tests/test_v70.sh
 
 install: $(BUILD)/seed
 	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/seed/spec $(DESTDIR)$(PREFIX)/share/seed/std
@@ -424,12 +414,12 @@ install: $(BUILD)/seed
 	install -m 644 spec/agent_card.md $(DESTDIR)$(PREFIX)/share/seed/spec/agent_card.md
 	cp -R std/. $(DESTDIR)$(PREFIX)/share/seed/std/
 
-selfhost-sdag: $(BUILD)/seed $(BUILD)/sdag_codec_gen.h
+dogfood-sdag: $(BUILD)/seed $(BUILD)/sdag_codec_gen.h
 	$(CC) $(CFLAGS) -DSEED_USE_SEED_SDAG $(SEED_SRCS) -o $(BUILD)/seed_dogfood
 	./$(BUILD)/seed lens to-sdag tests/legacy/sound_epistemic.seed -o $(BUILD)/dog_ref_sound.sdgc --col --with-decls
 	./$(BUILD)/seed_dogfood lens to-sdag tests/legacy/sound_epistemic.seed -o $(BUILD)/dog_new_sound.sdgc --col --with-decls
-	./$(BUILD)/seed lens to-sdag selfhost/sdag_codec.seed -o $(BUILD)/dog_ref_codec.sdgc --col --with-decls
-	./$(BUILD)/seed_dogfood lens to-sdag selfhost/sdag_codec.seed -o $(BUILD)/dog_new_codec.sdgc --col --with-decls
+	./$(BUILD)/seed lens to-sdag apps/sdag_decoder_seed/sdag_codec.seed -o $(BUILD)/dog_ref_codec.sdgc --col --with-decls
+	./$(BUILD)/seed_dogfood lens to-sdag apps/sdag_decoder_seed/sdag_codec.seed -o $(BUILD)/dog_new_codec.sdgc --col --with-decls
 	@R1=$$(shasum -a 256 $(BUILD)/dog_ref_sound.sdgc | awk '{print $$1}'); \
 	 N1=$$(shasum -a 256 $(BUILD)/dog_new_sound.sdgc | awk '{print $$1}'); \
 	 R2=$$(shasum -a 256 $(BUILD)/dog_ref_codec.sdgc | awk '{print $$1}'); \
@@ -440,18 +430,6 @@ selfhost-sdag: $(BUILD)/seed $(BUILD)/sdag_codec_gen.h
 
 poc: $(BUILD)/riemann_verifier
 	./$(BUILD)/riemann_verifier 10000
-
-selfhost: $(BUILD)/seed
-	./$(BUILD)/seed build selfhost/seed_mini.seed -o $(BUILD)/seed_mini_gen.h
-	$(CC) $(CFLAGS) -DSEED_STAGE_HDR='"../build/seed_mini_gen.h"' selfhost/stage_main.c -o $(BUILD)/seed_stage1
-	./$(BUILD)/seed_stage1 selfhost/seed_mini.seed $(BUILD)/seed_stage2.c
-	$(CC) $(CFLAGS) -DSEED_STAGE_HDR='"../build/seed_mini_gen.h"' selfhost/stage_main.c $(BUILD)/seed_stage2.c -o $(BUILD)/seed_stage2
-	./$(BUILD)/seed_stage2 selfhost/seed_mini.seed $(BUILD)/seed_stage3.c
-	$(CC) $(CFLAGS) -DSEED_STAGE_HDR='"../build/seed_mini_gen.h"' selfhost/stage_main.c $(BUILD)/seed_stage3.c -o $(BUILD)/seed_stage3
-	./$(BUILD)/seed_stage3 selfhost/seed_mini.seed $(BUILD)/seed_stage4.c
-	@H3=$$(shasum -a 256 $(BUILD)/seed_stage3.c | awk '{print $$1}'); \
-	 H4=$$(shasum -a 256 $(BUILD)/seed_stage4.c | awk '{print $$1}'); \
-	 echo "STAGE3=$$H3"; echo "STAGE4=$$H4"; test "$$H3" = "$$H4"
 
 clean:
 	rm -rf $(BUILD)
